@@ -17,7 +17,6 @@
 package dejavu
 
 import (
-	"errors"
 	"path/filepath"
 	"sync"
 	"time"
@@ -58,12 +57,11 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 	}
 
 	// 从云端获取最新索引
-	length, cloudLatest, err := repo.downloadCloudLatest(context)
-	if nil != err {
-		if !errors.Is(err, cloud.ErrCloudObjectNotFound) {
-			logging.LogErrorf("download cloud latest failed: %s", err)
-			return
-		}
+	var base cloudSyncBase
+	length, cloudLatest, err := repo.downloadCloudLatest0(context, false, &base)
+	if err != nil {
+		logging.LogErrorf("download cloud latest failed: %s", err)
+		return
 	}
 	trafficStat.DownloadFileCount++
 	trafficStat.DownloadBytes += length
@@ -252,14 +250,14 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 
 	// 数据变更后还原文件
 	if repo.usesAssetDownloads() {
-		err = repo.finishAssetSync(mergeResult, localChanged, false, latest, cloudLatest, cloudChunkIDs, trafficStat, context, ignoredAssets, links, len(downloadPaths.targets) > 0)
+		err = repo.finishAssetSync(mergeResult, localChanged, false, latest, cloudLatest, cloudChunkIDs, trafficStat, context, ignoredAssets, links, len(downloadPaths.targets) > 0, base)
 		if err == nil {
 			go repo.cloud.AddTraffic(&cloud.Traffic{DownloadBytes: trafficStat.DownloadBytes, APIGet: trafficStat.APIGet})
 			gulu.File.RemoveEmptyDirs(repo.DataPath, removeEmptyDirExcludes...)
 		}
 		return
 	}
-	err = repo.restoreFiles(mergeResult, context)
+	err = repo.restoreFiles(mergeResult, base, context)
 	if nil != err {
 		logging.LogErrorf("restore files failed: %s", err)
 		return
@@ -267,7 +265,7 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 
 	// 处理合并
 	applied := repo.downloadPathIndex(downloadPaths, latestFiles, mergeResult)
-	err = repo.mergeSync(mergeResult, localChanged, false, latest, cloudLatest, applied, cloudChunkIDs, trafficStat, context, links)
+	err = repo.mergeSync(mergeResult, localChanged, false, latest, cloudLatest, applied, cloudChunkIDs, trafficStat, context, links, base)
 	if nil != err {
 		logging.LogErrorf("merge sync failed: %s", err)
 		return
@@ -312,12 +310,11 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 	}
 
 	// 从云端获取最新索引
-	length, cloudLatest, err := repo.downloadCloudLatest(context)
-	if nil != err {
-		if !errors.Is(err, cloud.ErrCloudObjectNotFound) {
-			logging.LogErrorf("download cloud latest failed: %s", err)
-			return
-		}
+	var base cloudSyncBase
+	length, cloudLatest, err := repo.downloadCloudLatest0(context, false, &base)
+	if err != nil {
+		logging.LogErrorf("download cloud latest failed: %s", err)
+		return
 	}
 	trafficStat.DownloadFileCount++
 	trafficStat.DownloadBytes += length
@@ -411,7 +408,7 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 	trafficStat.APIPut += trafficStat.UploadChunkCount
 
 	// 更新云端索引信息
-	err = repo.updateCloudIndexes(latest, trafficStat, context, links)
+	err = repo.updateCloudIndexes(latest, trafficStat, context, links, base)
 	if nil != err {
 		logging.LogErrorf("update cloud indexes failed: %s", err)
 		return

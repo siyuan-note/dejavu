@@ -23,10 +23,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/88250/gulu"
 	"github.com/siyuan-note/dejavu/cloud"
+	"github.com/siyuan-note/dejavu/util"
 	"github.com/siyuan-note/eventbus"
 	"github.com/siyuan-note/logging"
 )
@@ -34,11 +36,32 @@ import (
 var (
 	ErrLockCloudFailed = errors.New("lock cloud repo failed")
 	ErrCloudLocked     = errors.New("cloud repo is locked")
+	// ErrCloudSyncChanged 表示本轮同步的云端版本或锁已变化，需要重新同步。
+	ErrCloudSyncChanged = errors.New("cloud sync changed; retry sync")
 )
 
 const (
-	lockSyncKey = "lock-sync"
+	lockSyncKey  = "lock-sync"
+	cloudLockTTL = 65 * time.Second
 )
+
+type cloudLockRecord struct {
+	DeviceID string `json:"deviceID"`
+	Time     int64  `json:"time"`
+	LeaseID  string `json:"leaseID,omitempty"`
+}
+
+func (record cloudLockRecord) expired() bool {
+	// 按绝对时间检查，覆盖系统挂起期间未执行续期的时间。
+	return record.Time <= time.Now().Add(-cloudLockTTL).UnixMilli()
+}
+
+type cloudSyncLease struct {
+	mu     sync.Mutex
+	record cloudLockRecord
+	stop   chan struct{}
+	done   chan struct{}
+}
 
 // cloudLockError 保留错误链供调用方分类，默认文本不包含请求凭据或签名地址。
 type cloudLockError struct {
@@ -58,7 +81,10 @@ func (err *cloudLockError) Is(target error) bool {
 }
 
 func (repo *Repo) unlockCloud(context map[string]interface{}) {
-	endRefreshLock <- true
+	lease := repo.cloudLease
+	close(lease.stop)
+	<-lease.done
+	repo.cloudLease = nil
 	// 清理云端锁必须独立于用户取消；后续仓库阶段仍使用原取消信号。
 	if backend, ok := repo.cloud.(interface{ SetContext(stdcontext.Context) }); ok {
 		ctx, cancel := stdcontext.WithTimeout(stdcontext.Background(), 5*time.Second)
@@ -69,6 +95,12 @@ func (repo *Repo) unlockCloud(context map[string]interface{}) {
 	var err error
 	for i := 0; i < 3; i++ {
 		eventbus.Publish(eventbus.EvtCloudUnlock, context)
+		if err = repo.checkCloudLock(lease.record); err != nil {
+			if errors.Is(err, ErrCloudSyncChanged) {
+				return
+			}
+			break
+		}
 		err = repo.cloud.RemoveObject(lockSyncKey)
 		if nil == err {
 			return
@@ -82,8 +114,6 @@ func (repo *Repo) unlockCloud(context map[string]interface{}) {
 	logging.LogErrorf("unlock cloud repo failed: %s", err)
 	return
 }
-
-var endRefreshLock = make(chan bool)
 
 func (repo *Repo) tryLockCloud(currentDeviceID string, context map[string]interface{}) (err error) {
 	for i := 0; i < 3; i++ {
@@ -106,69 +136,115 @@ func (repo *Repo) tryLockCloud(currentDeviceID string, context map[string]interf
 			return
 		}
 
-		// 锁定成功，定时刷新锁
-		go func() {
-			ticker := time.NewTicker(30 * time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-endRefreshLock:
-					return
-				case <-ticker.C:
-					if refershErr := repo.lockCloud0(currentDeviceID); nil != refershErr {
-						logging.LogErrorf("refresh cloud repo lock failed: %s", refershErr)
-					}
-				}
-			}
-		}()
+		go repo.refreshCloudLock(repo.cloudLease)
 
 		return
 	}
 	return
 }
 
-// lockCloud 锁定云端仓库，不要单独调用，应该调用 tryLockCloud，否则解锁时 endRefreshLock 会阻塞。
+func (repo *Repo) refreshCloudLock(lease *cloudSyncLease) {
+	defer close(lease.done)
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-lease.stop:
+			return
+		case <-ticker.C:
+			err := repo.renewCloudLock(lease)
+			if errors.Is(err, ErrCloudSyncChanged) {
+				return
+			}
+			if err != nil {
+				logging.LogErrorf("refresh cloud repo lock failed: %s", err)
+			}
+		}
+	}
+}
+
+func (repo *Repo) renewCloudLock(lease *cloudSyncLease) error {
+	lease.mu.Lock()
+	defer lease.mu.Unlock()
+	next := lease.record
+	next.Time = time.Now().UnixMilli()
+	if err := repo.checkCloudLock(lease.record); err != nil {
+		return err
+	}
+	if err := repo.uploadCloudLock(next); err != nil {
+		return err
+	}
+	lease.record = next
+	return nil
+}
+
+func (repo *Repo) checkCloudLease() error {
+	lease := repo.cloudLease
+	if lease == nil {
+		return ErrCloudSyncChanged
+	}
+	lease.mu.Lock()
+	defer lease.mu.Unlock()
+	return repo.checkCloudLock(lease.record)
+}
+
+func (repo *Repo) checkCloudLock(record cloudLockRecord) error {
+	if record.expired() {
+		return ErrCloudSyncChanged
+	}
+	current, err := repo.readCloudLock()
+	if errors.Is(err, cloud.ErrCloudObjectNotFound) {
+		return ErrCloudSyncChanged
+	}
+	if err != nil {
+		return err
+	}
+	if current != record || record.expired() {
+		return ErrCloudSyncChanged
+	}
+	return nil
+}
+
+// lockCloud 获取云端锁，tryLockCloud 负责续期和清理。
 func (repo *Repo) lockCloud(currentDeviceID string, context map[string]interface{}) (err error) {
 	eventbus.Publish(eventbus.EvtCloudLock, context)
-	data, err := repo.cloud.DownloadObject(lockSyncKey)
-	if errors.Is(err, cloud.ErrCloudObjectNotFound) {
-		err = repo.lockCloud0(currentDeviceID)
-		return
+	leaseID := util.RandHash()
+	if currentDeviceID == "" {
+		currentDeviceID = leaseID
 	}
-	if nil != err {
-		return
+	current, err := repo.readCloudLock()
+	if err != nil && !errors.Is(err, cloud.ErrCloudObjectNotFound) {
+		return err
 	}
-
-	content := struct {
-		DeviceID string `json:"deviceID"`
-		Time     *int64 `json:"time"`
-	}{}
-	err = gulu.JSON.UnmarshalJSON(data, &content)
-	if nil != err {
-		logging.LogErrorf("unmarshal lock sync failed: %s", err)
-		return
+	if err == nil && !current.expired() && current.DeviceID != currentDeviceID {
+		lockTime := time.UnixMilli(current.Time)
+		logging.LogWarnf("cloud repo is locked by device [%s] at [%s]", current.DeviceID, lockTime.Format("2006-01-02 15:04:05"))
+		return ErrCloudLocked
 	}
-	// 无法确认锁的持有者和时间时保留云端原件，避免覆盖其他设备的锁。
-	if "" == content.DeviceID || nil == content.Time || 0 >= *content.Time {
-		return errors.New("invalid cloud sync lock")
+	record := cloudLockRecord{DeviceID: currentDeviceID, Time: time.Now().UnixMilli(), LeaseID: leaseID}
+	if err = repo.uploadCloudLock(record); err != nil {
+		return err
 	}
-
-	deviceID := content.DeviceID
-	t := *content.Time
-	now := time.Now()
-	lockTime := time.UnixMilli(t)
-	if now.After(lockTime.Add(65*time.Second)) || deviceID == currentDeviceID {
-		// 云端锁超时过期或者就是当前设备锁的，那么当前设备可以继续直接锁
-		err = repo.lockCloud0(currentDeviceID)
-		return
-	}
-
-	logging.LogWarnf("cloud repo is locked by device [%s] at [%s], will retry after 30s", deviceID, lockTime.Format("2006-01-02 15:04:05"))
-	err = ErrCloudLocked
-	return
+	repo.cloudLease = &cloudSyncLease{record: record, stop: make(chan struct{}), done: make(chan struct{})}
+	return nil
 }
 
-func (repo *Repo) lockCloud0(currentDeviceID string) (err error) {
+func (repo *Repo) readCloudLock() (record cloudLockRecord, err error) {
+	data, err := repo.cloud.DownloadObject(lockSyncKey)
+	if err != nil {
+		return record, err
+	}
+	if err = gulu.JSON.UnmarshalJSON(data, &record); err != nil {
+		logging.LogErrorf("unmarshal lock sync failed: %s", err)
+		return record, err
+	}
+	if record.DeviceID == "" || record.Time <= 0 {
+		return record, errors.New("invalid cloud sync lock")
+	}
+	return record, nil
+}
+
+func (repo *Repo) uploadCloudLock(record cloudLockRecord) (err error) {
 	if !gulu.File.IsDir(repo.Path) {
 		if err = os.MkdirAll(repo.Path, 0755); nil != err {
 			logging.LogErrorf("create repo dir failed: %s", err)
@@ -177,11 +253,7 @@ func (repo *Repo) lockCloud0(currentDeviceID string) (err error) {
 	}
 
 	lockSyncPath := filepath.Join(repo.Path, lockSyncKey)
-	content := map[string]interface{}{
-		"deviceID": currentDeviceID,
-		"time":     time.Now().UnixMilli(),
-	}
-	data, err := gulu.JSON.MarshalJSON(content)
+	data, err := gulu.JSON.MarshalJSON(record)
 	if nil != err {
 		logging.LogErrorf("marshal lock sync failed: %s", err)
 		err = &cloudLockError{cause: err}

@@ -31,7 +31,7 @@ func TestCloudLockUploadErrorCause(t *testing.T) {
 	} {
 		t.Run(cause.Error(), func(t *testing.T) {
 			repo := &Repo{Path: t.TempDir(), cloud: &failingLockCloud{err: cause}}
-			err := repo.lockCloud0("self")
+			err := repo.uploadCloudLock(cloudLockRecord{DeviceID: "self"})
 			if !errors.Is(err, ErrLockCloudFailed) || !errors.Is(err, cause) || errors.Is(err, ErrCloudLocked) {
 				t.Fatalf("lost lock failure or original cause: %v", err)
 			}
@@ -64,7 +64,7 @@ func TestCloudLockUploadKnownErrors(t *testing.T) {
 	} {
 		t.Run(tc.cause.Error(), func(t *testing.T) {
 			repo := &Repo{Path: t.TempDir(), cloud: &failingLockCloud{err: tc.cause}}
-			if err := repo.lockCloud0("self"); !errors.Is(err, tc.want) || errors.Is(err, ErrCloudLocked) {
+			if err := repo.uploadCloudLock(cloudLockRecord{DeviceID: "self"}); !errors.Is(err, tc.want) || errors.Is(err, ErrCloudLocked) {
 				t.Fatalf("unexpected classified error: %v", err)
 			}
 		})
@@ -77,7 +77,7 @@ func TestCloudLockLocalWriteFailure(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(repo.Path, lockSyncKey), 0755); nil != err {
 		t.Fatal(err)
 	}
-	err := repo.lockCloud0("self")
+	err := repo.uploadCloudLock(cloudLockRecord{DeviceID: "self"})
 	if !errors.Is(err, ErrLockCloudFailed) || errors.Is(err, ErrCloudLocked) {
 		t.Fatalf("local write failure was classified as another device's lock: %v", err)
 	}

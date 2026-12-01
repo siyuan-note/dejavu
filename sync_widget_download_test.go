@@ -46,7 +46,15 @@ func uploadWidgetDownloadFixture(t *testing.T, repo *Repo, entries map[string]st
 	if err = repo.UpdateLatest(&index); err != nil {
 		t.Fatal(err)
 	}
-	if err = repo.updateCloudIndexes(&index, traffic, nil, buildSyncLinkView(nil, nil)); err != nil {
+	if err = repo.tryLockCloud(repo.DeviceID, nil); err != nil {
+		t.Fatal(err)
+	}
+	defer repo.unlockCloud(nil)
+	var base cloudSyncBase
+	if _, _, err = repo.downloadCloudLatest0(nil, false, &base); err != nil {
+		t.Fatal(err)
+	}
+	if err = repo.updateCloudIndexes(&index, traffic, nil, buildSyncLinkView(nil, nil), base); err != nil {
 		t.Fatal(err)
 	}
 	return &index

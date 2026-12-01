@@ -841,7 +841,7 @@ func (repo *Repo) matchesFileAt(absPath string, expected *entity.File) (bool, er
 
 func (repo *Repo) finishAssetSync(merge *MergeResult, localChanged, publish bool, latest, cloudLatest *entity.Index,
 	cloudChunks []string, traffic *TrafficStat, context map[string]interface{}, ignoredAssets map[string]bool,
-	links syncLinkView, repairedPaths bool) error {
+	links syncLinkView, repairedPaths bool, base cloudSyncBase) error {
 	files, err := repo.getFiles(latest.Files)
 	if err != nil {
 		return err
@@ -889,6 +889,9 @@ func (repo *Repo) finishAssetSync(merge *MergeResult, localChanged, publish bool
 			return err
 		}
 	}
+	if err = repo.checkCloudSyncBase(base, context); err != nil {
+		return err
+	}
 	repo.assetDownloads.state.Pending = pending
 	if err = repo.saveAssetState(); err != nil {
 		repo.assetDownloads.state.Pending = nil
@@ -901,7 +904,7 @@ func (repo *Repo) finishAssetSync(merge *MergeResult, localChanged, publish bool
 		if err = repo.uploadCloud(context, target, cloudLatest, cloudChunks, traffic); err != nil {
 			return err
 		}
-		if err = repo.updateCloudIndexes(target, traffic, context, links); err != nil {
+		if err = repo.updateCloudIndexes(target, traffic, context, links, base); err != nil {
 			return err
 		}
 	}

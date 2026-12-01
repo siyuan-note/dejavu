@@ -1,0 +1,105 @@
+package dejavu
+
+import (
+	"errors"
+	"strings"
+
+	"github.com/siyuan-note/dejavu/cloud"
+	"github.com/siyuan-note/eventbus"
+)
+
+const cloudLatestRef = "refs/latest"
+
+type cloudSyncRef struct {
+	id     string
+	etag   string
+	exists bool
+}
+
+type cloudSyncSequence struct {
+	id     string
+	number int
+	refs   []string
+	err    error
+}
+
+type cloudSyncBase struct {
+	ref      cloudSyncRef
+	sequence cloudSyncSequence
+}
+
+type conditionalCloudRef interface {
+	DownloadObjectIfChanged(key, etag string) ([]byte, string, bool, error)
+	UploadBytesIfUnchanged(key string, data []byte, etag string, exists bool) (int64, error)
+}
+
+func (repo *Repo) readCloudSyncRef(context map[string]interface{}, versioned bool) (ref cloudSyncRef, err error) {
+	if err = repo.checkoutCanceled(); err != nil {
+		return
+	}
+	eventbus.Publish(eventbus.EvtCloudBeforeDownloadRef, context, cloudLatestRef)
+	var data []byte
+	if backend, ok := repo.cloud.(conditionalCloudRef); versioned && ok {
+		data, ref.etag, _, err = backend.DownloadObjectIfChanged(cloudLatestRef, "")
+	} else {
+		data, err = repo.cloud.DownloadObject(cloudLatestRef)
+	}
+	if canceled := repo.checkoutCanceled(); canceled != nil {
+		return ref, canceled
+	}
+	if errors.Is(err, cloud.ErrCloudObjectNotFound) {
+		return cloudSyncRef{}, nil
+	}
+	if err != nil {
+		return ref, err
+	}
+	ref.id = strings.TrimSpace(string(data))
+	ref.exists = true
+	return ref, nil
+}
+
+// checkCloudSyncBase 在跨过下载、编辑确认或上传阶段后核对用于合并的云端版本。
+func (repo *Repo) checkCloudSyncBase(base cloudSyncBase, context map[string]interface{}) error {
+	if repo.isCloudS3() || repo.isCloudSiYuan() {
+		sequence := repo.getSeqNumLatest()
+		if sequence.err != nil {
+			return sequence.err
+		}
+		if sequence.number != base.sequence.number || sequence.id != base.sequence.id {
+			return ErrCloudSyncChanged
+		}
+	}
+	ref, err := repo.readCloudSyncRef(context, true)
+	if err != nil {
+		return err
+	}
+	if ref != base.ref {
+		return ErrCloudSyncChanged
+	}
+	return repo.checkCloudLease()
+}
+
+func (repo *Repo) publishCloudSyncRef(base cloudSyncBase, id string, localRef bool, context map[string]interface{}) (int64, error) {
+	eventbus.Publish(eventbus.EvtCloudBeforeUploadRef, context, cloudLatestRef)
+	if err := repo.checkCloudSyncBase(base, context); err != nil {
+		return 0, err
+	}
+	data := []byte(id)
+	if backend, ok := repo.cloud.(conditionalCloudRef); ok {
+		length, err := backend.UploadBytesIfUnchanged(cloudLatestRef, data, base.ref.etag, base.ref.exists)
+		if errors.Is(err, cloud.ErrCloudObjectChanged) {
+			return 0, ErrCloudSyncChanged
+		}
+		if !errors.Is(err, cloud.ErrCloudConditionalWriteUnsupported) {
+			return length, err
+		}
+		// 兼容不支持条件 PUT 的 S3 服务，重试前再次核对云端版本和锁。
+		if err = repo.checkCloudSyncBase(base, context); err != nil {
+			return 0, err
+		}
+	}
+	if localRef {
+		return repo.cloud.UploadObject(cloudLatestRef, true)
+	}
+	return repo.cloud.UploadBytes(cloudLatestRef, data, true)
+}

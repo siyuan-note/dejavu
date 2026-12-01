@@ -121,3 +121,62 @@ func TestS3ConditionalDownload(t *testing.T) {
 		})
 	}
 }
+
+func TestS3UploadBytesIfUnchanged(t *testing.T) {
+	for _, tc := range []struct {
+		name, etag, code string
+		exists           bool
+		status           int
+		want             error
+	}{
+		{name: "create", status: http.StatusOK},
+		{name: "replace", exists: true, etag: `"old"`, status: http.StatusOK},
+		{name: "missing validator", exists: true, want: ErrCloudConditionalWriteUnsupported},
+		{name: "precondition failed", exists: true, etag: `"old"`, status: http.StatusPreconditionFailed, code: "PreconditionFailed", want: ErrCloudObjectChanged},
+		{name: "conflict", status: http.StatusConflict, code: "ConditionalRequestConflict", want: ErrCloudObjectChanged},
+		{name: "not implemented", status: http.StatusBadRequest, code: "NotImplemented", want: ErrCloudConditionalWriteUnsupported},
+		{name: "access denied", status: http.StatusForbidden, code: "AccessDenied"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			client := &http.Client{Transport: conditionalTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.Method != http.MethodPut || r.Header.Get("If-Match") != tc.etag ||
+					(r.Header.Get("If-None-Match") == "*") == tc.exists {
+					t.Fatalf("unexpected conditional request: %s %v", r.Method, r.Header)
+				}
+				body := ""
+				if tc.code != "" {
+					body = "<Error><Code>" + tc.code + "</Code><Message>test</Message></Error>"
+				}
+				return &http.Response{StatusCode: tc.status, Header: http.Header{"Content-Type": {"application/xml"}},
+					Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+			})}
+			s3 := NewS3(&BaseCloud{Conf: &Conf{S3: &ConfS3{Bucket: "bucket", Timeout: 5}}}, client)
+			s3.service = as3.New(as3.Options{Region: "us-east-1", BaseEndpoint: aws.String("http://localhost"),
+				UsePathStyle: true, Credentials: aws.AnonymousCredentials{}, HTTPClient: client, RetryMaxAttempts: 1})
+			length, err := s3.UploadBytesIfUnchanged("refs/latest", []byte("new"), tc.etag, tc.exists)
+			switch {
+			case tc.want != nil:
+				if !errors.Is(err, tc.want) || length != 0 {
+					t.Fatalf("want %v, got (%d, %v)", tc.want, length, err)
+				}
+			case tc.status == http.StatusForbidden:
+				if err == nil || errors.Is(err, ErrCloudConditionalWriteUnsupported) || errors.Is(err, ErrCloudObjectChanged) {
+					t.Fatalf("access denial was classified as a retry: %v", err)
+				}
+			default:
+				if err != nil || length != 3 {
+					t.Fatalf("unexpected upload result (%d, %v)", length, err)
+				}
+			}
+			wantCalls := 1
+			if tc.status == 0 {
+				wantCalls = 0
+			}
+			if calls != wantCalls {
+				t.Fatalf("got %d requests, want %d", calls, wantCalls)
+			}
+		})
+	}
+}

@@ -249,12 +249,11 @@ func (repo *Repo) sync(context map[string]interface{}) (mergeResult *MergeResult
 	}
 
 	// 从云端获取最新索引
-	length, cloudLatest, err := repo.downloadCloudLatest(context)
-	if nil != err {
-		if !errors.Is(err, cloud.ErrCloudObjectNotFound) {
-			logging.LogErrorf("download cloud latest failed: %s", err)
-			return
-		}
+	var base cloudSyncBase
+	length, cloudLatest, err := repo.downloadCloudLatest0(context, false, &base)
+	if err != nil {
+		logging.LogErrorf("download cloud latest failed: %s", err)
+		return
 	}
 	trafficStat.DownloadFileCount++
 	trafficStat.DownloadBytes += length
@@ -301,7 +300,7 @@ func (repo *Repo) sync(context map[string]interface{}) (mergeResult *MergeResult
 	trafficStat.PeerFallbackCount += downloadStat.PeerFallbackCount
 
 	// 执行数据同步
-	err = repo.sync0(context, cloudLatest, latest, mergeResult, trafficStat, false)
+	err = repo.sync0(context, base, cloudLatest, latest, mergeResult, trafficStat, false)
 	return
 }
 
@@ -311,7 +310,7 @@ func (repo *Repo) sync(context map[string]interface{}) (mergeResult *MergeResult
 // latest 本地最新索引
 // mergeResult 待返回的同步合并结果
 // trafficStat 待返回的流量统计
-func (repo *Repo) sync0(context map[string]interface{}, cloudLatest *entity.Index, latest *entity.Index, mergeResult *MergeResult,
+func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, cloudLatest *entity.Index, latest *entity.Index, mergeResult *MergeResult,
 	trafficStat *TrafficStat, rechecked bool) (err error) {
 	// 组装还原云端最新文件列表
 	cloudLatestFiles, err := repo.getFiles(cloudLatest.Files)
@@ -575,7 +574,7 @@ func (repo *Repo) sync0(context map[string]interface{}, cloudLatest *entity.Inde
 		}
 		if fresh.ID != latest.ID {
 			next := &MergeResult{Time: mergeResult.Time}
-			err = repo.sync0(context, cloudLatest, fresh, next, trafficStat, true)
+			err = repo.sync0(context, base, cloudLatest, fresh, next, trafficStat, true)
 			*mergeResult = *next
 			return
 		}
@@ -619,7 +618,7 @@ func (repo *Repo) sync0(context map[string]interface{}, cloudLatest *entity.Inde
 
 	// 数据变更后还原文件
 	if repo.usesAssetDownloads() {
-		err = repo.finishAssetSync(mergeResult, localChanged, true, latest, cloudLatest, cloudChunkIDs, trafficStat, context, ignoredAssets, links, len(downloadPaths.targets) > 0)
+		err = repo.finishAssetSync(mergeResult, localChanged, true, latest, cloudLatest, cloudChunkIDs, trafficStat, context, ignoredAssets, links, len(downloadPaths.targets) > 0, base)
 		if err == nil {
 			go repo.cloud.AddTraffic(&cloud.Traffic{UploadBytes: trafficStat.UploadBytes, DownloadBytes: trafficStat.DownloadBytes,
 				APIGet: trafficStat.APIGet, APIPut: trafficStat.APIPut})
@@ -627,7 +626,7 @@ func (repo *Repo) sync0(context map[string]interface{}, cloudLatest *entity.Inde
 		}
 		return
 	}
-	err = repo.restoreFiles(mergeResult, context)
+	err = repo.restoreFiles(mergeResult, base, context)
 	if nil != err {
 		logging.LogErrorf("restore files failed: %s", err)
 		return
@@ -641,7 +640,7 @@ func (repo *Repo) sync0(context map[string]interface{}, cloudLatest *entity.Inde
 			return err
 		}
 	}
-	err = repo.mergeSync(mergeResult, localChanged, true, latest, cloudLatest, applied, cloudChunkIDs, trafficStat, context, links)
+	err = repo.mergeSync(mergeResult, localChanged, true, latest, cloudLatest, applied, cloudChunkIDs, trafficStat, context, links, base)
 	if nil != err {
 		logging.LogErrorf("merge sync failed: %s", err)
 		return
@@ -771,7 +770,7 @@ func (repo *Repo) checkoutTree(file *entity.File, checkoutDir string, luteEngine
 	return
 }
 
-func (repo *Repo) restoreFiles(mergeResult *MergeResult, context map[string]interface{}) (err error) {
+func (repo *Repo) restoreFiles(mergeResult *MergeResult, base cloudSyncBase, context map[string]interface{}) (err error) {
 	if !mergeResult.DataChanged() {
 		return repo.checkoutCanceled()
 	}
@@ -807,6 +806,9 @@ func (repo *Repo) restoreFiles(mergeResult *MergeResult, context map[string]inte
 		}
 	}
 	if err = repo.preflightCheckout(mergeResult.Upserts, mergeResult.Removes, context); err != nil {
+		return
+	}
+	if err = repo.checkCloudSyncBase(base, context); err != nil {
 		return
 	}
 	err = repo.checkoutFiles(mergeResult.Upserts, context, before)
@@ -845,7 +847,7 @@ func (repo *Repo) newSyncMergeIndex(files map[string]*entity.File) *entity.Index
 	return index
 }
 
-func (repo *Repo) mergeSync(mergeResult *MergeResult, localChanged, needSyncCloud bool, latest, cloudLatest, applied *entity.Index, cloudChunkIDs []string, trafficStat *TrafficStat, context map[string]interface{}, links syncLinkView) (err error) {
+func (repo *Repo) mergeSync(mergeResult *MergeResult, localChanged, needSyncCloud bool, latest, cloudLatest, applied *entity.Index, cloudChunkIDs []string, trafficStat *TrafficStat, context map[string]interface{}, links syncLinkView, base cloudSyncBase) (err error) {
 	if applied != nil {
 		latest = applied
 		if err = repo.store.PutIndex(latest); err != nil {
@@ -894,6 +896,12 @@ func (repo *Repo) mergeSync(mergeResult *MergeResult, localChanged, needSyncClou
 	if err = repo.UpdateLatest(latest); err != nil {
 		return
 	}
+	if mergeResult.DataChanged() && localChanged && needSyncCloud && cloudLatest.ID != "" {
+		// 保留已应用的云端合并基点，使发布被拒绝后的重试能区分同步结果和本地编辑。
+		if err = repo.updateLatestSyncSource(cloudLatest); err != nil {
+			return
+		}
+	}
 	repo.completeCheckout()
 	if mergeResult.DataChanged() && localChanged && needSyncCloud {
 		err = repo.uploadCloud(context, latest, cloudLatest, cloudChunkIDs, trafficStat)
@@ -903,7 +911,7 @@ func (repo *Repo) mergeSync(mergeResult *MergeResult, localChanged, needSyncClou
 	}
 
 	if (localChanged && needSyncCloud) || "" == cloudLatest.ID {
-		err = repo.updateCloudIndexes(latest, trafficStat, context, links)
+		err = repo.updateCloudIndexes(latest, trafficStat, context, links, base)
 		if nil != err {
 			logging.LogErrorf("update cloud indexes failed: %s", err)
 			return
@@ -919,7 +927,7 @@ func (repo *Repo) mergeSync(mergeResult *MergeResult, localChanged, needSyncClou
 	return
 }
 
-func (repo *Repo) updateCloudIndexes(latest *entity.Index, trafficStat *TrafficStat, context map[string]interface{}, links syncLinkView) (err error) {
+func (repo *Repo) updateCloudIndexes(latest *entity.Index, trafficStat *TrafficStat, context map[string]interface{}, links syncLinkView, base cloudSyncBase) (err error) {
 	// 生成校验索引
 	files, getErr := repo.getFiles(latest.Files)
 	if nil != getErr {
@@ -943,83 +951,55 @@ func (repo *Repo) updateCloudIndexes(latest *entity.Index, trafficStat *TrafficS
 		return
 	}
 
-	// 以下步骤是更新云端相关索引数据
+	// 校验索引与数据索引可先上传，只有成功发布主引用后才更新可见的辅助引用。
+	if err = repo.updateCloudCheckIndex(checkIndex, context); err != nil {
+		return
+	}
+	length, err := repo.uploadIndex(latest, context)
+	if err != nil {
+		return err
+	}
+	trafficStat.UploadFileCount++
+	trafficStat.UploadBytes += length
+	trafficStat.APIPut++
+
+	length, err = repo.publishCloudSyncRef(base, latest.ID, local == latest, context)
+	if err != nil {
+		return err
+	}
+	trafficStat.UploadFileCount++
+	trafficStat.UploadBytes += length
+	trafficStat.APIPut++
+	logging.LogInfof("uploaded cloud ref [%s, id=%s]", cloudLatestRef, latest.ID)
+
+	if err = repo.checkCloudLease(); err != nil {
+		// 主引用已成功提交，后续设备将使用自己的锁更新辅助信息。
+		logging.LogWarnf("cloud snapshot published, skip auxiliary indexes: %s", err)
+		return nil
+	}
 
 	var errs []error
 	errLock := sync.Mutex{}
 	waitGroup := &sync.WaitGroup{}
 
-	// 更新云端 latest
-	waitGroup.Add(1)
-	go func() {
-		defer waitGroup.Done()
-
-		// 上传索引和更新 refs/latest 两个操作需要保证顺序，否则可能会导致云端索引 和 refs/latest 不一致 https://github.com/siyuan-note/siyuan/issues/10111
-
-		// 上传索引
-		length, uploadErr := repo.uploadIndex(latest, context)
-		if nil != uploadErr {
-			logging.LogErrorf("upload latest index failed: %s", uploadErr)
-			errLock.Lock()
-			errs = append(errs, uploadErr)
-			errLock.Unlock()
-			return
-		}
-		trafficStat.m.Lock()
-		trafficStat.UploadFileCount++
-		trafficStat.UploadBytes += length
-		trafficStat.APIPut++
-		trafficStat.m.Unlock()
-
-		// 更新 refs/latest
-		if local == latest {
-			length, uploadErr = repo.updateCloudRef("refs/latest", context)
-		} else {
-			eventbus.Publish(eventbus.EvtCloudBeforeUploadRef, context, "refs/latest")
-			length, uploadErr = repo.cloud.UploadBytes("refs/latest", []byte(latest.ID), true)
-		}
-		if nil != uploadErr {
-			logging.LogErrorf("update cloud [refs/latest] failed: %s", uploadErr)
-			errLock.Lock()
-			errs = append(errs, uploadErr)
-			errLock.Unlock()
-			return
-		}
-		trafficStat.m.Lock()
-		trafficStat.UploadFileCount++
-		trafficStat.UploadBytes += length
-		trafficStat.APIPut++
-		trafficStat.m.Unlock()
-	}()
-
-	isS3OrSiYuan := repo.isCloudS3() || repo.isCloudSiYuan()
-	if isS3OrSiYuan {
-		// 上传最新索引列表 https://github.com/siyuan-note/siyuan/issues/12991
-		// 上传 refs/latest 后可能存在缓存导致后续下载 refs/latest 时返回的是旧数据，所以这里还需要再上传 refs/latest-seqNum-id，
-		// 后续下载 latest 时使用 list 接口返回前缀为 refs/latest- 的对象，然后取最新的一个和下载到的 latest 对比，
-		// 如果不一致则重现下载 refs/latest 进行确认，具体细节参考 downloadCloudLatest()
+	if repo.isCloudS3() || repo.isCloudSiYuan() {
+		// 序号用于让读取方识别缓存中的旧引用 https://github.com/siyuan-note/siyuan/issues/12991
 		waitGroup.Add(1)
 		go func() {
 			defer waitGroup.Done()
-
-			_, maxSeqNum, seqNumLatests := repo.getSeqNumLatest()
-			seqNum := maxSeqNum + 1
+			seqNum := base.sequence.number + 1
 			_, uploadErr := repo.cloud.UploadBytes("refs/latest-"+strconv.Itoa(seqNum)+"-"+latest.ID, []byte(latest.ID), true)
-			if nil != uploadErr {
+			if uploadErr != nil {
 				logging.LogErrorf("update cloud [refs/latest-%d] failed: %s", seqNum, uploadErr)
 				errLock.Lock()
 				errs = append(errs, uploadErr)
 				errLock.Unlock()
 				return
 			}
-
-			// 删除旧的 refs/latest-*
 			go func() {
-				for _, seqNumLatest := range seqNumLatests {
-					deleteErr := repo.cloud.RemoveObject(seqNumLatest)
-					if nil != deleteErr {
-						logging.LogWarnf("delete cloud [%s] failed: %s", seqNumLatest, deleteErr)
-						continue
+				for _, seqRef := range base.sequence.refs {
+					if deleteErr := repo.cloud.RemoveObject(seqRef); deleteErr != nil {
+						logging.LogWarnf("delete cloud [%s] failed: %s", seqRef, deleteErr)
 					}
 				}
 			}()
@@ -1048,21 +1028,6 @@ func (repo *Repo) updateCloudIndexes(latest *entity.Index, trafficStat *TrafficS
 		trafficStat.APIGet++
 		trafficStat.APIPut++
 		trafficStat.m.Unlock()
-	}()
-
-	// 上传校验索引
-	waitGroup.Add(1)
-	go func() {
-		defer waitGroup.Done()
-
-		uploadErr := repo.updateCloudCheckIndex(checkIndex, context)
-		if nil != uploadErr {
-			logging.LogErrorf("update cloud check index failed: %s", uploadErr)
-			errLock.Lock()
-			errs = append(errs, uploadErr)
-			errLock.Unlock()
-			return
-		}
 	}()
 
 	// 尝试上传修复云端缺失的数据对象
@@ -2197,14 +2162,14 @@ func (repo *Repo) downloadCloudIndex(id string, context map[string]interface{}) 
 var downloadCloudLatestLock = sync.Mutex{}
 
 func (repo *Repo) downloadCloudLatest(context map[string]interface{}) (downloadBytes int64, index *entity.Index, err error) {
-	return repo.downloadCloudLatest0(context, false)
+	return repo.downloadCloudLatest0(context, false, nil)
 }
 
 func (repo *Repo) downloadCloudLatestFast(context map[string]interface{}) (downloadBytes int64, index *entity.Index, err error) {
-	return repo.downloadCloudLatest0(context, true)
+	return repo.downloadCloudLatest0(context, true, nil)
 }
 
-func (repo *Repo) downloadCloudLatest0(context map[string]interface{}, reuseLocalIndex bool) (downloadBytes int64, index *entity.Index, err error) {
+func (repo *Repo) downloadCloudLatest0(context map[string]interface{}, reuseLocalIndex bool, base *cloudSyncBase) (downloadBytes int64, index *entity.Index, err error) {
 	downloadCloudLatestLock.Lock()
 	defer downloadCloudLatestLock.Unlock()
 
@@ -2216,38 +2181,50 @@ func (repo *Repo) downloadCloudLatest0(context map[string]interface{}, reuseLoca
 		localLatest, _ = repo.Latest()
 	}
 
-	var seqNumLatestIDCh chan string
+	var sequenceCh chan cloudSyncSequence
 	startGetSeqNumLatest := func() {
-		seqNumLatestIDCh = make(chan string, 1)
+		sequenceCh = make(chan cloudSyncSequence, 1)
 		go func() {
 			// 确认下载到的是最新索引 https://github.com/siyuan-note/siyuan/issues/12991
-			seqNumLatestID, _, _ := repo.getSeqNumLatest()
-			seqNumLatestIDCh <- seqNumLatestID
+			sequenceCh <- repo.getSeqNumLatest()
 		}()
 	}
-	if isS3OrSiYuan && nil != localLatest {
+	if isS3OrSiYuan && localLatest != nil {
 		startGetSeqNumLatest()
 	}
 
-	key := path.Join("refs", "latest")
-	eventbus.Publish(eventbus.EvtCloudBeforeDownloadRef, context, "refs/latest")
-	data, err := repo.downloadCloudObject(key)
-	if nil != err {
-		if errors.Is(err, cloud.ErrCloudObjectNotFound) {
-			logging.LogWarnf("not found cloud latest")
-			err = nil
-			return
-		}
-
+	ref, err := repo.readCloudSyncRef(context, base != nil)
+	if err != nil {
 		logging.LogErrorf("download cloud latest failed: %s", err)
 		return
 	}
-
-	latestID := strings.TrimSpace(string(data))
-	if 40 != len(latestID) {
-		err = cloud.ErrCloudObjectNotFound
-		logging.LogWarnf("got empty cloud latest")
-		return
+	latestID := ref.id
+	var sequence cloudSyncSequence
+	if base != nil {
+		base.ref = ref
+	}
+	if len(latestID) != 40 {
+		if base != nil && isS3OrSiYuan {
+			startGetSeqNumLatest()
+			sequence = <-sequenceCh
+			sequenceCh = nil
+			base.sequence = sequence
+			if sequence.err != nil {
+				return 0, index, sequence.err
+			}
+			latestID = sequence.id
+		}
+		if len(latestID) != 40 {
+			if ref.exists {
+				logging.LogWarnf("got empty cloud latest")
+				if base == nil {
+					err = cloud.ErrCloudObjectNotFound
+				}
+			} else {
+				logging.LogWarnf("not found cloud latest")
+			}
+			return
+		}
 	}
 	if !util.IsValidID(latestID) {
 		err = errInvalidIndexID
@@ -2255,30 +2232,38 @@ func (repo *Repo) downloadCloudLatest0(context map[string]interface{}, reuseLoca
 		return
 	}
 
-	if isS3OrSiYuan && nil == seqNumLatestIDCh {
+	if isS3OrSiYuan && sequenceCh == nil && sequence.id == "" {
 		startGetSeqNumLatest()
 	}
 	downloadBytes, index, err = repo.downloadCloudIndexOrReuseLocal(latestID, localLatest, context)
-
-	var seqNumLatestID string
-	if isS3OrSiYuan {
-		seqNumLatestID = <-seqNumLatestIDCh
+	if sequenceCh != nil {
+		sequence = <-sequenceCh
+	}
+	if base != nil {
+		base.sequence = sequence
+		if err != nil {
+			return
+		}
+		if sequence.err != nil {
+			return downloadBytes, index, sequence.err
+		}
 	}
 
-	if isS3OrSiYuan && ("" != seqNumLatestID && "" != index.ID && latestID != seqNumLatestID) {
-		logging.LogWarnf("cloud latest [%s] not match seq num latest [%s]", latestID, seqNumLatestID)
+	if sequence.id != "" && index.ID != "" && latestID != sequence.id {
+		logging.LogWarnf("cloud latest [%s] not match seq num latest [%s]", latestID, sequence.id)
 		// 以时间较新的为准
-		length, seqNumLatest, downloadErr := repo.downloadCloudIndexOrReuseLocal(seqNumLatestID, localLatest, context)
+		length, seqNumLatest, downloadErr := repo.downloadCloudIndexOrReuseLocal(sequence.id, localLatest, context)
 		downloadBytes += length
-		if nil != downloadErr {
-			logging.LogWarnf("download seq num latest [%s] failed: %s", seqNumLatestID, downloadErr)
-		} else {
-			if seqNumLatest.Created > index.Created {
-				logging.LogWarnf("use seq num latest [%s] instead of cloud latest [%s]", seqNumLatest, index)
-				index = seqNumLatest
-			} else {
-				logging.LogWarnf("still use cloud latest [%s] rather than seq num latest [%s]", index, seqNumLatest)
+		if downloadErr != nil {
+			logging.LogWarnf("download seq num latest [%s] failed: %s", sequence.id, downloadErr)
+			if base != nil {
+				return downloadBytes, index, downloadErr
 			}
+		} else if seqNumLatest.Created > index.Created {
+			logging.LogWarnf("use seq num latest [%s] instead of cloud latest [%s]", seqNumLatest, index)
+			index = seqNumLatest
+		} else {
+			logging.LogWarnf("still use cloud latest [%s] rather than seq num latest [%s]", index, seqNumLatest)
 		}
 	}
 
@@ -2300,13 +2285,14 @@ func (repo *Repo) downloadCloudIndexOrReuseLocal(id string, localLatest *entity.
 	return repo.downloadCloudIndex(id, context)
 }
 
-func (repo *Repo) getSeqNumLatest() (id string, maxSeqNum int, seqNumLatests []string) {
+func (repo *Repo) getSeqNumLatest() (sequence cloudSyncSequence) {
 	refs, listErr := repo.cloud.ListObjects("refs/")
 	if repo.onCloudIndexList != nil {
 		repo.onCloudIndexList(listErr)
 	}
 	if nil != listErr {
 		logging.LogErrorf("list refs failed: %s", listErr)
+		sequence.err = listErr
 		return
 	}
 	for _, ref := range refs {
@@ -2317,7 +2303,7 @@ func (repo *Repo) getSeqNumLatest() (id string, maxSeqNum int, seqNumLatests []s
 		p := strings.TrimPrefix(ref.Path, "latest-")
 		parts := strings.Split(p, "-")
 		if 2 > len(parts) {
-			repo.cloud.RemoveObject("refs/" + ref.Path)
+			sequence.refs = append(sequence.refs, "refs/"+ref.Path)
 			continue
 		}
 		if !util.IsValidID(parts[1]) {
@@ -2326,12 +2312,12 @@ func (repo *Repo) getSeqNumLatest() (id string, maxSeqNum int, seqNumLatests []s
 		}
 
 		seqNum, _ := strconv.Atoi(parts[0])
-		if seqNum > maxSeqNum {
-			maxSeqNum = seqNum
-			id = parts[1]
+		if seqNum > sequence.number || (seqNum > 0 && seqNum == sequence.number && parts[1] > sequence.id) {
+			sequence.number = seqNum
+			sequence.id = parts[1]
 		}
 
-		seqNumLatests = append(seqNumLatests, "refs/"+ref.Path)
+		sequence.refs = append(sequence.refs, "refs/"+ref.Path)
 	}
 	return
 }

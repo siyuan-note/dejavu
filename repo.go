@@ -68,9 +68,10 @@ type Repo struct {
 	repairWidgetPathsOnDownload    bool
 	preferCanonicalPathsOnDownload bool
 
-	store    *Store      // 仓库的存储
-	chunkPol chunker.Pol // 文件分块多项式值
-	cloud    cloud.Cloud // 云端存储服务
+	store      *Store      // 仓库的存储
+	chunkPol   chunker.Pol // 文件分块多项式值
+	cloud      cloud.Cloud // 云端存储服务
+	cloudLease *cloudSyncLease
 
 	chunkSource    ChunkSource     // 同步时可选的只读分块来源
 	assetDownloads *assetDownloads // 当前设备的资源下载状态

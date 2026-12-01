@@ -2,6 +2,7 @@ package dejavu
 
 import (
 	"errors"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -18,17 +19,18 @@ type purgeResultCloud struct {
 	removed    []string
 }
 
-func (c *purgeResultCloud) DownloadObject(string) ([]byte, error) {
-	return nil, cloud.ErrCloudObjectNotFound
-}
-
-func (c *purgeResultCloud) UploadObject(string, bool) (int64, error) {
-	return 0, nil
+func newPurgeResultRepo(t *testing.T, backend *purgeResultCloud) *Repo {
+	t.Helper()
+	root := t.TempDir()
+	repoPath := filepath.Join(root, "repo")
+	backend.Cloud = cloud.NewLocal(&cloud.BaseCloud{Conf: &cloud.Conf{Dir: "test", RepoPath: repoPath,
+		Local: &cloud.ConfLocal{Endpoint: filepath.Join(root, "cloud")}}})
+	return &Repo{Path: repoPath, cloud: backend}
 }
 
 func (c *purgeResultCloud) RemoveObject(key string) error {
 	c.removed = append(c.removed, key)
-	return nil
+	return c.Cloud.RemoveObject(key)
 }
 
 func (c *purgeResultCloud) ListObjects(prefix string) (map[string]*entity.ObjectInfo, error) {
@@ -56,7 +58,7 @@ func TestPurgeCloudSkippedResult(t *testing.T) {
 			if tc.indexes {
 				backend.indexes = map[string]*entity.ObjectInfo{"index": {Size: 4}}
 			}
-			repo := &Repo{Path: t.TempDir(), cloud: backend}
+			repo := newPurgeResultRepo(t, backend)
 			stat, err := repo.PurgeCloud()
 			if err != nil || stat == nil || *stat != (entity.PurgeStat{}) {
 				t.Fatalf("expected zero purge statistics, got stat=%+v err=%v", stat, err)
@@ -73,7 +75,7 @@ func TestPurgeCloudListErrorRemainsFailure(t *testing.T) {
 		t.Run(prefix, func(t *testing.T) {
 			cause := errors.New("listing failed")
 			backend := &purgeResultCloud{failPrefix: prefix, err: cause}
-			repo := &Repo{Path: t.TempDir(), cloud: backend}
+			repo := newPurgeResultRepo(t, backend)
 			_, err := repo.PurgeCloud()
 			if !errors.Is(err, cause) {
 				t.Fatalf("listing error was lost: %v", err)
