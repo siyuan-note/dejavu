@@ -24,7 +24,7 @@ import (
 )
 
 // diffUpsertRemove 比较 left 多于/变动 right 的文件以及 left 少于 right 的文件。
-func (repo *Repo) diffUpsertRemove(left, right []*entity.File, log bool) (upserts, removes []*entity.File) {
+func (repo *Repo) diffUpsertRemove(left, right []*entity.File, logUpdates bool) (upserts, removes []*entity.File) {
 	l := map[string]*entity.File{}
 	r := map[string]*entity.File{}
 	for _, f := range left {
@@ -37,17 +37,13 @@ func (repo *Repo) diffUpsertRemove(left, right []*entity.File, log bool) (upsert
 	for lPath, lFile := range l {
 		rFile := r[lPath]
 		if nil == rFile {
-			upserts = append(upserts, l[lPath])
-			if log {
-				logging.LogInfof("upsert [%s, %s, %s]", l[lPath].ID, l[lPath].Path, time.UnixMilli(l[lPath].Updated).Format("2006-01-02 15:04:05"))
-			}
-
+			upserts = append(upserts, lFile)
 			continue
 		}
 		if !equalFile(lFile, rFile) {
-			if log {
+			if logUpdates && len(upserts) < syncLogSampleSize {
 				logging.LogInfof("upsert [lID=%s, lPath=%s, lUpdated=%s, rID=%s, rPath=%s, rUpdated=%s]",
-					l[lPath].ID, l[lPath].Path, time.UnixMilli(l[lPath].Updated).Format("2006-01-02 15:04:05"),
+					lFile.ID, lFile.Path, time.UnixMilli(lFile.Updated).Format("2006-01-02 15:04:05"),
 					rFile.ID, rFile.Path, time.UnixMilli(rFile.Updated).Format("2006-01-02 15:04:05"))
 			}
 			upserts = append(upserts, l[lPath])
@@ -59,9 +55,6 @@ func (repo *Repo) diffUpsertRemove(left, right []*entity.File, log bool) (upsert
 		lFile := l[rPath]
 		if nil == lFile {
 			removes = append(removes, r[rPath])
-			if log {
-				logging.LogInfof("remove [%s, %s, %s]", r[rPath].ID, r[rPath].Path, time.UnixMilli(r[rPath].Updated).Format("2006-01-02 15:04:05"))
-			}
 			continue
 		}
 	}

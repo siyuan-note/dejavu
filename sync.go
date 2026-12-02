@@ -426,19 +426,10 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 		cloudUpserts, cloudRemoves = repo.diffUpsertRemove(cloudLatestFiles, latestFiles, true)
 	}
 
-	// 增加一些诊断日志 https://ld246.com/article/1698370932077
-	for _, c := range cloudUpserts {
-		logging.LogInfof("cloud upsert [%s, %s, %s]", c.ID, c.Path, time.UnixMilli(c.Updated).Format("2006-01-02 15:04:05"))
-	}
-	for _, r := range cloudRemoves {
-		logging.LogInfof("cloud remove [%s, %s, %s]", r.ID, r.Path, time.UnixMilli(r.Updated).Format("2006-01-02 15:04:05"))
-	}
-	for _, c := range localUpserts {
-		logging.LogInfof("local upsert [%s, %s, %s]", c.ID, c.Path, time.UnixMilli(c.Updated).Format("2006-01-02 15:04:05"))
-	}
-	for _, r := range localRemoves {
-		logging.LogInfof("local remove [%s, %s, %s]", r.ID, r.Path, time.UnixMilli(r.Updated).Format("2006-01-02 15:04:05"))
-	}
+	logSyncFiles("cloud upsert", cloudUpserts)
+	logSyncFiles("cloud remove", cloudRemoves)
+	logSyncFiles("local upsert", localUpserts)
+	logSyncFiles("local remove", localRemoves)
 
 	nowStr := mergeResult.Time.Format("2006-01-02-150405")
 	cloudMergeFiles := cloudLatestFiles
@@ -512,13 +503,13 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 		if nil == versions.Cloud {
 			if nil != versions.Local {
 				mergeResult.Removes = append(mergeResult.Removes, versions.Local)
-				logging.LogInfof("sync merge remove [%s, %s, %s]", versions.Local.ID, versions.Local.Path, time.UnixMilli(versions.Local.Updated).Format("2006-01-02 15:04:05"))
 			}
 			continue
 		}
 		mergeResult.Upserts = append(mergeResult.Upserts, versions.Cloud)
-		logging.LogInfof("sync merge upsert [%s, %s, %s]", versions.Cloud.ID, versions.Cloud.Path, time.UnixMilli(versions.Cloud.Updated).Format("2006-01-02 15:04:05"))
 	}
+	logSyncFiles("sync merge upsert", mergeResult.Upserts)
+	logSyncFiles("sync merge remove", mergeResult.Removes)
 	// 云端如果更新了忽略文件则使用其规则过滤 remove，避免后面误删本地文件 https://github.com/siyuan-note/siyuan/issues/5497
 	var ignoreLines []string
 	if nil != cloudUpsertIgnore {
@@ -657,6 +648,20 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 	// 移除空目录
 	gulu.File.RemoveEmptyDirs(repo.DataPath, removeEmptyDirExcludes...)
 	return
+}
+
+const syncLogSampleSize = 5
+
+func logSyncFiles(action string, files []*entity.File) {
+	if len(files) == 0 {
+		return
+	}
+	limit := min(len(files), syncLogSampleSize)
+	sample := make([]string, 0, limit)
+	for _, file := range files[:limit] {
+		sample = append(sample, fmt.Sprintf("[%s, %s, %s]", file.ID, file.Path, time.UnixMilli(file.Updated).Format("2006-01-02 15:04:05")))
+	}
+	logging.LogInfof("%s [total=%d]: %s", action, len(files), strings.Join(sample, ", "))
 }
 
 func (repo *Repo) ignoreLocalUpsert(localUpsert, latestSyncFile *entity.File, now string, context map[string]interface{}) bool {
@@ -870,12 +875,8 @@ func (repo *Repo) mergeSync(mergeResult *MergeResult, localChanged, needSyncClou
 				err = mergeIndexErr
 				return
 			}
-			for _, add := range diff.AddsLeft {
-				logging.LogInfof("merge index add [%s, %s, %s]", add.ID, add.Path, time.UnixMilli(add.Updated).Format("2006-01-02 15:04:05"))
-			}
-			for _, update := range diff.UpdatesLeft {
-				logging.LogInfof("merge index update [%s, %s, %s]", update.ID, update.Path, time.UnixMilli(update.Updated).Format("2006-01-02 15:04:05"))
-			}
+			logSyncFiles("merge index add", diff.AddsLeft)
+			logSyncFiles("merge index update", diff.UpdatesLeft)
 
 			latest = mergedLatest
 			mergeElapsed := time.Since(mergeStart)

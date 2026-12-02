@@ -53,7 +53,50 @@ func stampFile(path string, info os.FileInfo) fileStamp {
 }
 
 func (repo *Repo) fileStatePath() string {
-	return filepath.Join(repo.Path, "file-state-v1.json")
+	return filepath.Join(repo.Path, fileStateName)
+}
+
+const fileStateName = "file-state-v1.json"
+
+// ForgetFileObservations 在批量替换工作空间文件前清除对应的持久化校验记录，重启后也会重新校验内容。
+// paths 使用数据目录下的相对路径，调用方在文件替换完成前应阻止快照和同步。
+func ForgetFileObservations(repoDir string, paths []string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	lock.Lock()
+	defer lock.Unlock()
+	name := filepath.Join(repoDir, fileStateName)
+	data, err := os.ReadFile(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var state localFileState
+	if json.Unmarshal(data, &state) != nil || state.Version != 1 {
+		return nil
+	}
+	before := len(state.Files)
+	changed := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		changed[downloadPathKey("/"+filepath.ToSlash(p))] = true
+	}
+	// 大小写或 Unicode 形式不同的路径在部分文件系统上指向同一文件。
+	for p := range state.Files {
+		if changed[downloadPathKey(p)] {
+			delete(state.Files, p)
+		}
+	}
+	if len(state.Files) == before {
+		return nil
+	}
+	data, err = json.Marshal(&state)
+	if err != nil {
+		return err
+	}
+	return writeFileState(name, data)
 }
 
 func (repo *Repo) newFileState() *localFileState {
