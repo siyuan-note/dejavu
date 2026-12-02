@@ -22,7 +22,6 @@ import (
 	"path"
 	"strings"
 
-	"github.com/88250/gulu"
 	"github.com/siyuan-note/dejavu/entity"
 	"github.com/siyuan-note/logging"
 )
@@ -131,6 +130,10 @@ func (repo *Repo) UploadTagIndex(tag, id string, context map[string]interface{})
 	lock.Lock()
 	defer lock.Unlock()
 
+	if err = repo.tryLockCloud("", context); err != nil {
+		return
+	}
+	defer repo.unlockCloud(context)
 	uploadFileCount, uploadChunkCount, uploadBytes, err = repo.uploadTagIndex(tag, id, context)
 	if e, ok := err.(*os.PathError); ok && os.IsNotExist(err) {
 		p := e.Path
@@ -208,8 +211,12 @@ func (repo *Repo) uploadTagIndex(tag, id string, context map[string]interface{})
 		apiGet += len(refs) + 1
 
 		// 计算云端缺失的文件
+		remote := make(map[string]bool, len(cloudFileIDs))
+		for _, id := range cloudFileIDs {
+			remote[id] = true
+		}
 		for _, localFileID := range index.Files {
-			if !gulu.Str.Contains(localFileID, cloudFileIDs) {
+			if !remote[localFileID] {
 				var uploadFile *entity.File
 				uploadFile, err = repo.store.GetFile(localFileID)
 				if nil != err {
@@ -262,6 +269,9 @@ func (repo *Repo) uploadTagIndex(tag, id string, context map[string]interface{})
 	uploadBytes += length
 	apiPut++
 
+	if err = repo.checkCloudLease(); err != nil {
+		return
+	}
 	// 上传标签
 	length, err = repo.updateCloudRef("refs/tags/"+tag, context)
 	if nil != err {

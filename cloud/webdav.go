@@ -181,6 +181,98 @@ func (webdav *WebDAV) DownloadObject(filePath string) (data []byte, err error) {
 	return
 }
 
+// 每次条件请求复制客户端，只给目标方法附加条件头，其他并发传输继续使用原客户端。
+func (webdav *WebDAV) conditionalClient(method, header, value string) *gowebdav.Client {
+	client := *webdav.Client
+	client.SetInterceptor(func(m string, req *http.Request) {
+		*req = *req.WithContext(webdav.Context())
+		if m == method {
+			req.Header.Set(header, value)
+		}
+	})
+	return &client
+}
+
+func (webdav *WebDAV) objectETag(key string) string {
+	info, err := webdav.Client.Stat(key)
+	if err != nil {
+		return ""
+	}
+	file, ok := info.(interface{ ETag() string })
+	if !ok {
+		return ""
+	}
+	etag := file.ETag()
+	if len(etag) < 2 || etag[0] != '"' || etag[len(etag)-1] != '"' || strings.ContainsAny(etag, "\r\n") {
+		return ""
+	}
+	return etag
+}
+
+func (webdav *WebDAV) DownloadObjectIfChanged(filePath, previous string) ([]byte, string, bool, error) {
+	key := path.Join(webdav.Dir, "siyuan", "repo", filePath)
+	etag := webdav.objectETag(key)
+	if etag == "" {
+		data, err := webdav.DownloadObject(filePath)
+		return data, "", false, err
+	}
+	if etag == previous {
+		return nil, etag, true, nil
+	}
+	data, err := webdav.conditionalClient(http.MethodGet, "If-Match", etag).Read(key)
+	if gowebdav.IsErrCode(err, http.StatusPreconditionFailed) {
+		return nil, "", false, ErrCloudObjectChanged
+	}
+	if gowebdav.IsErrCode(err, http.StatusBadRequest) || gowebdav.IsErrCode(err, http.StatusMethodNotAllowed) || gowebdav.IsErrCode(err, http.StatusNotImplemented) {
+		data, err = webdav.DownloadObject(filePath)
+		return data, "", false, err
+	}
+	if err != nil {
+		return nil, "", false, webdav.parseErr(err)
+	}
+	if strings.HasPrefix(filePath, "refs/") && webDAVHTML(data) {
+		return nil, "", false, ErrWebDAVInvalidResponse
+	}
+	if current := webdav.objectETag(key); current != etag {
+		return nil, "", false, ErrCloudObjectChanged
+	}
+	return data, etag, false, nil
+}
+
+func (webdav *WebDAV) UploadBytesIfUnchanged(filePath string, data []byte, etag string, exists bool) (int64, error) {
+	key := path.Join(webdav.Dir, "siyuan", "repo", filePath)
+	header, value := "If-None-Match", "*"
+	if exists {
+		if etag == "" {
+			return 0, ErrCloudConditionalWriteUnsupported
+		}
+		header, value = "If-Match", etag
+	}
+	if err := webdav.mkdirAll(path.Dir(key)); err != nil {
+		return 0, err
+	}
+	err := webdav.conditionalClient(http.MethodPut, header, value).Write(key, data, 0644)
+	if err != nil {
+		webdav.clearDirs()
+		switch {
+		case gowebdav.IsErrCode(err, http.StatusPreconditionFailed):
+			return 0, ErrCloudObjectChanged
+		case gowebdav.IsErrCode(err, http.StatusNotImplemented), gowebdav.IsErrCode(err, http.StatusMethodNotAllowed), gowebdav.IsErrCode(err, http.StatusBadRequest):
+			return 0, ErrCloudConditionalWriteUnsupported
+		default:
+			return 0, webdav.parseErr(err)
+		}
+	}
+	got, err := webdav.DownloadObject(filePath)
+	if err != nil {
+		return 0, err
+	}
+	if !bytes.Equal(got, data) {
+		return 0, ErrCloudObjectChanged
+	}
+	return int64(len(data)), nil
+}
+
 func (webdav *WebDAV) RemoveObject(filePath string) (err error) {
 	defer webdav.clearDirs()
 	key := path.Join(webdav.Dir, "siyuan", "repo", filePath)
@@ -332,34 +424,35 @@ func (webdav *WebDAV) GetConcurrentReqs() (ret int) {
 	return
 }
 
-func (webdav *WebDAV) ListObjects(pathPrefix string) (ret map[string]*entity.ObjectInfo, err error) {
-	ret = map[string]*entity.ObjectInfo{}
-
-	endWithSlash := strings.HasSuffix(pathPrefix, "/")
-	pathPrefix = path.Join(webdav.Dir, "siyuan", "repo", pathPrefix)
-	if endWithSlash {
-		pathPrefix += "/"
-	}
-
-	infos, err := webdav.Client.ReadDir(pathPrefix)
-	if nil != err {
-		logging.LogErrorf("list objects [%s] failed: %s", pathPrefix, err)
-		return
-	}
-
-	for _, entry := range infos {
-		filePath := entry.Name()
-		ret[filePath] = &entity.ObjectInfo{
-			Path: filePath,
-			Size: entry.Size(),
+func (webdav *WebDAV) ListObjects(pathPrefix string) (map[string]*entity.ObjectInfo, error) {
+	objects := map[string]*entity.ObjectInfo{}
+	root := path.Join(webdav.Dir, "siyuan", "repo", pathPrefix)
+	dirs := []string{""}
+	for len(dirs) > 0 {
+		dir := dirs[len(dirs)-1]
+		dirs = dirs[:len(dirs)-1]
+		entries, err := webdav.Client.ReadDir(path.Join(root, dir) + "/")
+		if err != nil {
+			err = webdav.parseErr(err)
+			if dir == "" && errors.Is(err, ErrCloudObjectNotFound) {
+				return objects, nil
+			}
+			return nil, err
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if name == "." || !fs.ValidPath(name) || strings.ContainsAny(name, "/\\") {
+				return nil, ErrWebDAVInvalidResponse
+			}
+			rel := path.Join(dir, name)
+			if entry.IsDir() {
+				dirs = append(dirs, rel)
+			} else {
+				objects[rel] = &entity.ObjectInfo{Path: rel, Size: entry.Size()}
+			}
 		}
 	}
-
-	if nil != err {
-		logging.LogErrorf("list objects failed: %s", err)
-		return
-	}
-	return
+	return objects, nil
 }
 
 func (webdav *WebDAV) listRepoRefs(refPrefix string) (ret []*Ref, err error) {

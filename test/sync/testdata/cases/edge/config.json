@@ -109,21 +109,22 @@
     }
   },
   {
-    "name": "stale local update does not replace unchanged cloud version",
+    "name": "one-sided local edit keeps its content despite an older timestamp",
     "seed": {
       "doc.txt": "base\n"
     },
-    "clients": ["a"],
+    "clients": ["a", "b"],
     "steps": [
       {"client": "a", "op": "write", "path": "doc.txt", "content": "stale local\n", "minutes": -10},
       {"client": "a", "op": "index", "memo": "a stale local edit"},
-      {"client": "a", "op": "sync", "want": {"upserts": 1, "removes": 0, "conflicts": 0, "historyPaths": ["/doc.txt"]}},
-      {"client": "a", "op": "assert", "path": "doc.txt", "content": "base\n"},
-      {"client": "a", "op": "assert_history", "path": "doc.txt", "content": "stale local\n"}
+      {"client": "a", "op": "sync", "want": {"upserts": 0, "removes": 0, "conflicts": 0}},
+      {"client": "a", "op": "assert", "path": "doc.txt", "content": "stale local\n"},
+      {"client": "b", "op": "sync", "want": {"upserts": 1, "removes": 0, "conflicts": 0}},
+      {"client": "b", "op": "assert", "path": "doc.txt", "content": "stale local\n"}
     ]
   },
   {
-    "name": "stale cloud update does not replace unchanged local version",
+    "name": "one-sided cloud edit replaces unchanged local content despite a newer local timestamp",
     "seed": {
       "doc.txt": "base\n"
     },
@@ -134,11 +135,10 @@
       {"client": "a", "op": "write", "path": "doc.txt", "content": "stale cloud\n", "minutes": 10},
       {"client": "a", "op": "index", "memo": "a stale cloud edit"},
       {"client": "a", "op": "sync", "want": {"upserts": 0, "removes": 0, "conflicts": 0}},
-      {"client": "b", "op": "sync", "want": {"upserts": 0, "removes": 0, "conflicts": 0, "historyPaths": ["/doc.txt"]}},
-      {"client": "b", "op": "assert", "path": "doc.txt", "content": "base\n"},
-      {"client": "b", "op": "assert_history", "path": "doc.txt", "content": "stale cloud\n"},
-      {"client": "a", "op": "sync", "want": {"upserts": 1, "removes": 0, "conflicts": 0}},
-      {"client": "a", "op": "assert", "path": "doc.txt", "content": "base\n"}
+      {"client": "b", "op": "sync", "want": {"upserts": 1, "removes": 0, "conflicts": 0}},
+      {"client": "b", "op": "assert", "path": "doc.txt", "content": "stale cloud\n"},
+      {"client": "a", "op": "sync", "want": {"upserts": 0, "removes": 0, "conflicts": 0}},
+      {"client": "a", "op": "assert", "path": "doc.txt", "content": "stale cloud\n"}
     ]
   },
   {
@@ -149,8 +149,7 @@
     "clients": ["a"],
     "steps": [
       {"client": "a", "op": "remove_cloud_latest"},
-      {"client": "a", "op": "sync", "want": {"upserts": 0, "removes": 0, "conflicts": 0}},
-      {"client": "a", "op": "assert_cloud_latest"},
+      {"client": "a", "op": "sync_missing_cloud_latest"},
       {"client": "a", "op": "assert", "path": "doc.txt", "content": "base\n"}
     ]
   }

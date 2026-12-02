@@ -45,7 +45,7 @@ func TestCheckoutPreflightRejectsWholeSyncBatch(t *testing.T) {
 				writeAssetTestFile(t, source, removed, "keep until accepted", 2)
 				syncAssetTestRepo(t, source)
 				syncAssetTestRepo(t, target)
-				previous := target.latestSync().ID
+				previous := requireSyncBaseline(t, target).ID
 				writeAssetTestFile(t, source, config, `{"documentAddressingVersion":2}`, 3)
 				writeAssetTestFile(t, source, document, "new document", 3)
 				writeAssetTestFile(t, source, created, "new child", 3)
@@ -86,7 +86,7 @@ func TestCheckoutPreflightRejectsWholeSyncBatch(t *testing.T) {
 				} else {
 					_, _, err = target.Sync(nil)
 				}
-				if !errors.Is(err, expected) || calls != 1 || target.latestSync().ID != previous {
+				if !errors.Is(err, expected) || calls != 1 || requireSyncBaseline(t, target).ID != previous {
 					t.Fatalf("preflight rejection applied changes or advanced sync: calls=%d err=%v", calls, err)
 				}
 				if _, err = savedPlan.ReadFile(config); err == nil {

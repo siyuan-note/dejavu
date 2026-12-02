@@ -40,7 +40,7 @@ func (repo *Repo) diffUpsertRemove(left, right []*entity.File, logUpdates bool) 
 			upserts = append(upserts, lFile)
 			continue
 		}
-		if !equalFile(lFile, rFile) {
+		if !equalSyncFileVersion(lFile, rFile) {
 			if logUpdates && len(upserts) < syncLogSampleSize {
 				logging.LogInfof("upsert [lID=%s, lPath=%s, lUpdated=%s, rID=%s, rPath=%s, rUpdated=%s]",
 					lFile.ID, lFile.Path, time.UnixMilli(lFile.Updated).Format("2006-01-02 15:04:05"),
@@ -115,7 +115,7 @@ func (repo *Repo) diffIndex(leftIndex, rightIndex *entity.Index) (ret *LeftRight
 			ret.AddsLeft = append(ret.AddsLeft, l[lPath])
 			continue
 		}
-		if !equalFile(lFile, rFile) {
+		if !equalSyncFileVersion(lFile, rFile) {
 			ret.UpdatesLeft = append(ret.UpdatesLeft, l[lPath])
 			ret.UpdatesRight = append(ret.UpdatesRight, r[lPath])
 			continue

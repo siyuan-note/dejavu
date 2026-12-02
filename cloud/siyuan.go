@@ -171,29 +171,34 @@ func (siyuan *SiYuan) UploadBytes(filePath string, data []byte, overwrite bool) 
 }
 
 func (siyuan *SiYuan) DownloadObject(filePath string) (ret []byte, err error) {
-	key := path.Join("siyuan", siyuan.Conf.UserID, "repo", siyuan.Conf.Dir, filePath)
-	resp, err := httpclient.NewCloudFileRequest2m().SetContext(siyuan.Context()).Get(siyuan.Endpoint + key)
-	if nil != err {
-		err = fmt.Errorf("download object [%s] failed: %s", key, err)
-		return
-	}
-	if 200 != resp.StatusCode {
-		if 404 == resp.StatusCode {
-			err = ErrCloudObjectNotFound
-			return
-		}
-		err = fmt.Errorf("download object [%s] failed [%d]", key, resp.StatusCode)
-		return
-	}
-
-	ret, err = resp.ToBytes()
-	if nil != err {
-		err = fmt.Errorf("download read data failed: %s", err)
-		return
-	}
-
-	//logging.LogInfof("downloaded object [%s]", key)
+	ret, _, _, err = siyuan.DownloadObjectIfChanged(filePath, "")
 	return
+}
+
+func (siyuan *SiYuan) DownloadObjectIfChanged(filePath, etag string) ([]byte, string, bool, error) {
+	key := path.Join("siyuan", siyuan.Conf.UserID, "repo", siyuan.Conf.Dir, filePath)
+	request := httpclient.NewCloudFileRequest2m().SetContext(siyuan.Context())
+	if etag != "" {
+		request.SetHeader("If-None-Match", etag)
+	}
+	resp, err := request.Get(siyuan.Endpoint + key)
+	if err != nil {
+		return nil, "", false, fmt.Errorf("download object [%s] failed: %w", key, err)
+	}
+	switch resp.StatusCode {
+	case 304:
+		if etag == "" {
+			return nil, "", false, ErrCloudCheckFailed
+		}
+		return nil, etag, true, nil
+	case 404:
+		return nil, "", false, ErrCloudObjectNotFound
+	case 200:
+		data, readErr := resp.ToBytes()
+		return data, resp.Header.Get("ETag"), false, readErr
+	default:
+		return nil, "", false, fmt.Errorf("download object [%s] failed [%d]", key, resp.StatusCode)
+	}
 }
 
 func (siyuan *SiYuan) RemoveObject(filePath string) (err error) {
@@ -264,20 +269,24 @@ func (siyuan *SiYuan) ListObjects(pathPrefix string) (objInfos map[string]*entit
 		return
 	}
 
-	retData := result.Data.(map[string]interface{})
-	retObjects := retData["objects"].([]interface{})
-	for _, retObj := range retObjects {
-		data, marshalErr := gulu.JSON.MarshalJSON(retObj)
-		if nil != marshalErr {
-			logging.LogErrorf("marshal obj failed: %s", marshalErr)
-			continue
+	retData, ok := result.Data.(map[string]interface{})
+	if !ok {
+		return nil, ErrCloudCheckFailed
+	}
+	items, ok := retData["objects"].([]interface{})
+	if !ok {
+		return nil, ErrCloudCheckFailed
+	}
+	for _, item := range items {
+		data, err := gulu.JSON.MarshalJSON(item)
+		if err != nil {
+			return nil, err
 		}
-		obj := &entity.ObjectInfo{}
-		if unmarshalErr := gulu.JSON.UnmarshalJSON(data, obj); nil != unmarshalErr {
-			logging.LogErrorf("unmarshal obj failed: %s", unmarshalErr)
-			continue
+		var obj entity.ObjectInfo
+		if err := gulu.JSON.UnmarshalJSON(data, &obj); err != nil || obj.Path == "" || obj.Size < 0 || objInfos[obj.Path] != nil {
+			return nil, ErrCloudCheckFailed
 		}
-		objInfos[obj.Path] = obj
+		objInfos[obj.Path] = &obj
 	}
 	return
 }

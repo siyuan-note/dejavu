@@ -100,7 +100,7 @@ func TestCheckoutCancellationKeepsCompletedFilesAndSyncPoint(t *testing.T) {
 				if _, _, err := target.SyncDownload(nil); err != nil {
 					t.Fatal(err)
 				}
-				previous := target.latestSync().ID
+				previous := requireSyncBaseline(t, target).ID
 				writeAssetTestFile(t, source, "/one.txt", "one", 3)
 				writeAssetTestFile(t, source, "/two.txt", "two", 3)
 				syncAssetTestRepo(t, source)
@@ -115,7 +115,7 @@ func TestCheckoutCancellationKeepsCompletedFilesAndSyncPoint(t *testing.T) {
 				if _, _, err := target.SyncDownload(nil); !errors.Is(err, context.Canceled) {
 					t.Fatalf("wrong cancellation: %v", err)
 				}
-				if len(completed) != cancelAfter || target.latestSync().ID != previous {
+				if len(completed) != cancelAfter || requireSyncBaseline(t, target).ID != previous {
 					t.Fatalf("lost completed files or advanced sync point: %v", completed)
 				}
 				if _, err := os.Stat(target.absPath(completed[0].Path)); err != nil {

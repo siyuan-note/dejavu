@@ -221,8 +221,11 @@ func runSyncScenarioStep(t *testing.T, client *syncScenarioClient, stepNum int, 
 		client.removeFile(step.Path)
 	case "remove_cloud_latest":
 		client.removeCloudLatest()
-	case "assert_cloud_latest":
-		client.assertCloudLatest()
+	case "sync_missing_cloud_latest":
+		if _, _, err := client.repo.Sync(nil); !errors.Is(err, cloud.ErrCloudCheckFailed) {
+			t.Fatalf("sync with missing head: %v", err)
+		}
+		client.assertCloudLatestMissing()
 	case "index":
 		memo := step.Memo
 		if memo == "" {
@@ -410,12 +413,12 @@ func (client *syncScenarioClient) removeCloudLatest() {
 	}
 }
 
-func (client *syncScenarioClient) assertCloudLatest() {
+func (client *syncScenarioClient) assertCloudLatestMissing() {
 	client.env.t.Helper()
 
 	latestPath := filepath.Join(client.env.cloudEndpoint, syncScenarioCloudDir, "refs", "latest")
-	if _, err := os.Stat(latestPath); err != nil {
-		client.env.t.Fatalf("[%s] stat cloud latest failed: %s", client.name, err)
+	if _, err := os.Stat(latestPath); !errors.Is(err, os.ErrNotExist) {
+		client.env.t.Fatalf("[%s] expected missing cloud latest, got %v", client.name, err)
 	}
 }
 

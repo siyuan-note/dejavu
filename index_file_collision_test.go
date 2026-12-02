@@ -11,6 +11,7 @@ import (
 
 	"github.com/restic/chunker"
 	"github.com/siyuan-note/dejavu/entity"
+	"github.com/siyuan-note/dejavu/util"
 )
 
 func TestIndexReusedFileTimestamp(t *testing.T) {
@@ -46,7 +47,7 @@ func testIndexReusedFileTimestamp(t *testing.T, size int) {
 		t.Fatalf("snapshot reused stale content: %v", err)
 	}
 	info, err := os.Stat(repo.absPath(p))
-	if err != nil || info.ModTime().UnixMilli() != file.Updated || file.ID != entity.NewFile(p, file.Size, file.Updated).ID {
+	if err != nil || info.ModTime().UnixMilli() != file.Updated || file.ID != file.ContentID() || info.ModTime().Unix() != 1700000010 {
 		t.Fatalf("snapshot identity does not match disk: %+v %v", file, err)
 	}
 	stable, err := repo.Index("unchanged", true, nil)
@@ -110,13 +111,18 @@ func TestIndexReusedTimestampPreservesConcurrentEdit(t *testing.T) {
 		t.Fatal(err)
 	}
 	previous := assetTestFile(t, repo, p)
+	info, err := os.Stat(repo.absPath(p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp := stampFile(repo.absPath(p), info)
 	candidate := *previous
 	candidate.Chunks = []string{strings.Repeat("0", 40)}
 	writeAssetTestFile(t, repo, p, "edited", 20)
-	if err := repo.putIndexedFile(&candidate); !errors.Is(err, ErrIndexFileChanged) {
+	if err := repo.putIndexedFile(&candidate, stamp); !errors.Is(err, ErrIndexFileChanged) {
 		t.Fatalf("concurrent edit not rejected: %v", err)
 	}
-	info, err := os.Stat(repo.absPath(p))
+	info, err = os.Stat(repo.absPath(p))
 	if err != nil || info.ModTime().Unix() != 1700000020 {
 		t.Fatalf("concurrent edit timestamp overwritten: %v", err)
 	}
@@ -154,7 +160,8 @@ func TestIndexReusedTimestampPreservesCorruptObject(t *testing.T) {
 	p := "/plugins/corrupt/plugin.json"
 	writeAssetTestFile(t, repo, p, "package", 10)
 	file := entity.NewFile(p, 7, time.Unix(1700000010, 0).UnixMilli())
-	_, object := repo.store.AbsPath(file.ID)
+	file.Chunks = []string{util.Hash([]byte("package"))}
+	_, object := repo.store.AbsPath(file.ContentID())
 	if err := os.MkdirAll(filepath.Dir(object), 0755); err != nil {
 		t.Fatal(err)
 	}

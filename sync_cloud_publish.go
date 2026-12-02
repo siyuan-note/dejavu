@@ -1,6 +1,7 @@
 package dejavu
 
 import (
+	"bytes"
 	"errors"
 	"strings"
 
@@ -93,13 +94,27 @@ func (repo *Repo) publishCloudSyncRef(base cloudSyncBase, id string, localRef bo
 		if !errors.Is(err, cloud.ErrCloudConditionalWriteUnsupported) {
 			return length, err
 		}
-		// 兼容不支持条件 PUT 的 S3 服务，重试前再次核对云端版本和锁。
+		// 服务不支持条件 PUT 时，重试前再次核对用于合并的版本和锁。
 		if err = repo.checkCloudSyncBase(base, context); err != nil {
 			return 0, err
 		}
 	}
+	var length int64
+	var err error
 	if localRef {
-		return repo.cloud.UploadObject(cloudLatestRef, true)
+		length, err = repo.cloud.UploadObject(cloudLatestRef, true)
+	} else {
+		length, err = repo.cloud.UploadBytes(cloudLatestRef, data, true)
 	}
-	return repo.cloud.UploadBytes(cloudLatestRef, data, true)
+	if err != nil {
+		return length, err
+	}
+	got, err := repo.cloud.DownloadObject(cloudLatestRef)
+	if err != nil {
+		return length, err
+	}
+	if !bytes.Equal(data, got) {
+		return length, ErrCloudSyncChanged
+	}
+	return length, repo.checkCloudLease()
 }

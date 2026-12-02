@@ -99,10 +99,10 @@ func TestDecideSyncFile(t *testing.T) {
 		{name: "local metadata", base: base, local: newTestSyncFile("base", 1), cloud: base, winner: syncFileWinnerLocal, publishLocal: true},
 		{name: "cloud metadata", base: base, local: base, cloud: newTestSyncFile("base", 1), winner: syncFileWinnerCloud},
 		{name: "local update cloud metadata", base: base, local: newTestSyncFile("local", 1), cloud: newTestSyncFile("base", 2), winner: syncFileWinnerLocal, publishLocal: true},
-		{name: "stale local update cloud metadata", base: base, local: newTestSyncFile("local", 1), cloud: newTestSyncFile("base", 10), winner: syncFileWinnerCloud, history: newTestSyncFile("local", 1)},
+		{name: "stale local update cloud metadata", base: base, local: newTestSyncFile("local", 1), cloud: newTestSyncFile("base", 10), winner: syncFileWinnerLocal, publishLocal: true},
 		{name: "local metadata cloud update", base: base, local: newTestSyncFile("base", 1), cloud: newTestSyncFile("cloud", 2), winner: syncFileWinnerCloud},
-		{name: "stale local update", base: base, local: newTestSyncFile("local", -10), cloud: base, winner: syncFileWinnerCloud, history: newTestSyncFile("local", -10)},
-		{name: "stale cloud update", base: base, local: newTestSyncFile("base", 10), cloud: newTestSyncFile("cloud", 1), winner: syncFileWinnerLocal, history: newTestSyncFile("cloud", 1), publishLocal: true},
+		{name: "stale local update", base: base, local: newTestSyncFile("local", -10), cloud: base, winner: syncFileWinnerLocal, publishLocal: true},
+		{name: "stale cloud update", base: base, local: newTestSyncFile("base", 10), cloud: newTestSyncFile("cloud", 1), winner: syncFileWinnerCloud},
 	}
 
 	for _, test := range tests {

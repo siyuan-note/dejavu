@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -161,64 +162,35 @@ func (local *Local) RemoveObject(filePath string) (err error) {
 	return
 }
 
-func (local *Local) ListObjects(pathPrefix string) (objects map[string]*entity.ObjectInfo, err error) {
-	objects = map[string]*entity.ObjectInfo{}
-	// objects/ 为两级目录 objects/XX/<id>，需递归列出以匹配 PurgeCloud 与 S3 的路径格式
-	isObjectsDir := strings.HasPrefix(pathPrefix, "objects")
-	absPathPrefix := path.Join(local.getCurrentRepoDirPath(), pathPrefix)
-	entries, err := os.ReadDir(absPathPrefix)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return
-		}
-		logging.LogErrorf("list objects [%s] failed: %s", absPathPrefix, err)
-		return
-	}
-
-	for _, entry := range entries {
-		if isObjectsDir && entry.IsDir() {
-			subDir := path.Join(absPathPrefix, entry.Name())
-			subEntries, subErr := os.ReadDir(subDir)
-			if subErr != nil {
-				err = subErr
-				logging.LogErrorf("list objects [%s] failed: %s", subDir, err)
-				return
+func (local *Local) ListObjects(pathPrefix string) (map[string]*entity.ObjectInfo, error) {
+	objects := map[string]*entity.ObjectInfo{}
+	root := filepath.Join(local.getCurrentRepoDirPath(), pathPrefix)
+	err := filepath.WalkDir(root, func(name string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			if name == root && errors.Is(err, fs.ErrNotExist) {
+				return nil
 			}
-			for _, subEntry := range subEntries {
-				if subEntry.IsDir() {
-					continue
-				}
-				subInfo, subInfoErr := subEntry.Info()
-				if subInfoErr != nil {
-					err = subInfoErr
-					logging.LogErrorf("get object [%s] info failed: %s", path.Join(subDir, subEntry.Name()), err)
-					return
-				}
-				relPath := path.Join(entry.Name(), subEntry.Name())
-				objects[relPath] = &entity.ObjectInfo{
-					Path: relPath,
-					Size: subInfo.Size(),
-				}
-			}
-			continue
+			return err
 		}
-
-		entryInfo, infoErr := entry.Info()
-		if infoErr != nil {
-			err = infoErr
-			logging.LogErrorf("get object [%s] info failed: %s", path.Join(absPathPrefix, entry.Name()), err)
-			return
+		if entry.IsDir() {
+			return nil
 		}
-
-		filePath := entry.Name()
-		objects[filePath] = &entity.ObjectInfo{
-			Path: filePath,
-			Size: entryInfo.Size(),
+		if !entry.Type().IsRegular() {
+			return &fs.PathError{Op: "list objects", Path: name, Err: fs.ErrInvalid}
 		}
-	}
-
-	//logging.LogInfof("list objects [%s]", pathPrefix)
-	return
+		rel, err := filepath.Rel(root, name)
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		key := filepath.ToSlash(rel)
+		objects[key] = &entity.ObjectInfo{Path: key, Size: info.Size()}
+		return nil
+	})
+	return objects, err
 }
 
 func (local *Local) GetTags() (tags []*Ref, err error) {

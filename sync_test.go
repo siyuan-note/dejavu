@@ -109,8 +109,12 @@ func TestSyncCloudLockFastPath(t *testing.T) {
 	}
 
 	localCloud.lockUploads.Store(0)
+	localCloud.indexDownloads.Store(0)
 	if _, _, err = repo.Sync(map[string]interface{}{}); nil != err {
 		t.Fatal(err)
+	}
+	if localCloud.indexDownloads.Load() != 1 {
+		t.Fatal("storage without a version validator must read the current cloud index")
 	}
 	if 0 != localCloud.lockUploads.Load() {
 		t.Fatalf("unchanged sync uploaded cloud lock [%d] times", localCloud.lockUploads.Load())
@@ -339,7 +343,7 @@ func TestGetCloudLatestFastPathDoesNotWaitForSequenceRefsOnInvalidLatest(t *test
 	}()
 	select {
 	case latestErr := <-result:
-		if cloud.ErrCloudObjectNotFound != latestErr {
+		if latestErr != errInvalidIndexID {
 			t.Fatalf("unexpected cloud latest error [%v]", latestErr)
 		}
 	case <-time.After(time.Second):

@@ -17,7 +17,6 @@
 package dejavu
 
 import (
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -28,6 +27,7 @@ import (
 	"github.com/88250/gulu"
 	"github.com/siyuan-note/dejavu/cloud"
 	"github.com/siyuan-note/dejavu/entity"
+	"github.com/siyuan-note/dejavu/util"
 	"github.com/siyuan-note/filelock"
 	"github.com/siyuan-note/logging"
 	"github.com/vmihailenco/msgpack/v5"
@@ -37,44 +37,50 @@ var ErrNotFoundIndex = errors.New("not found index")
 
 func (repo *Repo) Latest() (ret *entity.Index, err error) {
 	latest := filepath.Join(repo.Path, "refs", "latest")
-	if !filelock.IsExist(latest) {
-		err = ErrNotFoundIndex
-		return
-	}
-
 	data, err := os.ReadFile(latest)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, ErrNotFoundIndex
+	}
 	if nil != err {
 		logging.LogErrorf("read latest index [%s] failed: %s", latest, err)
 		return
 	}
-	hash := string(data)
-	// 引用必须包含完整的十六进制索引 ID，校验通过后才读取索引或尝试云端恢复。
-	if len(hash) != 40 {
-		return nil, fmt.Errorf("%w: invalid latest index ID length [%d] in [%s]", ErrRepoFatal, len(hash), latest)
+	return repo.refIndex(string(data), nil)
+}
+
+// refIndex 只从云端补回引用指定的快照。已有索引损坏或验证失败时保留现场。
+func (repo *Repo) refIndex(id string, context map[string]interface{}) (*entity.Index, error) {
+	if !util.IsValidID(id) {
+		return nil, fmt.Errorf("%w: invalid index ID %q", ErrRepoFatal, id)
 	}
-	if _, err = hex.DecodeString(hash); err != nil {
-		return nil, fmt.Errorf("%w: invalid latest index ID in [%s]: %v", ErrRepoFatal, latest, err)
+	_, file := repo.store.IndexAbsPath(id)
+	var index *entity.Index
+	_, err := os.Stat(file)
+	if err == nil {
+		index, err = repo.store.GetIndex(id)
 	}
-	ret, err = repo.store.GetIndex(hash)
 	if errors.Is(err, os.ErrNotExist) {
-		// 引用存在时只恢复其指向的索引，避免将已有仓库当作首次创建。
 		if repo.cloud == nil {
-			return nil, fmt.Errorf("%w: missing latest index [%s]: %v", ErrRepoFatal, hash, err)
+			return nil, fmt.Errorf("%w: missing referenced index %s", ErrRepoFatal, id)
 		}
-		_, ret, err = repo.downloadCloudIndex(hash, nil)
+		_, index, err = repo.downloadCloudIndex(id, context)
 		if errors.Is(err, cloud.ErrCloudObjectNotFound) {
-			return nil, fmt.Errorf("%w: missing latest index [%s]: %v", ErrRepoFatal, hash, err)
+			return nil, fmt.Errorf("%w: missing referenced index %s", ErrRepoFatal, id)
 		}
 		if err == nil {
-			err = repo.store.PutIndex(ret)
+			err = repo.store.PutIndex(index)
 		}
 	}
-	if nil != err {
-		logging.LogErrorf("get latest index [%s] failed: %s", hash, err)
-		return
+	if err != nil {
+		return nil, err
 	}
-	//logging.LogInfof("got local latest [%s]", ret.String())
-	return
+	if index.ID != id {
+		return nil, fmt.Errorf("%w: referenced index mismatch %s", ErrRepoFatal, id)
+	}
+	if !index.VerifyAESKey(repo.store.AesKey) {
+		return nil, cloud.ErrDecryptFailed
+	}
+	return index, nil
 }
 
 // FullIndex 描述了完整的索引结构。

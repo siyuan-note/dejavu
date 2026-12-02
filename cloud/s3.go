@@ -325,14 +325,16 @@ func (s3 *S3) ListObjects(pathPrefix string) (ret map[string]*entity.ObjectInfo,
 	}
 
 	for _, entry := range entries {
-		if nil == entry.Key {
-			logging.LogWarnf("skip object with nil key")
-			continue
+		if entry.Key == nil || !strings.HasPrefix(*entry.Key, pathPrefix) {
+			return nil, fmt.Errorf("object not listed under requested prefix %q: %w", pathPrefix, ErrCloudCheckFailed)
 		}
 		filePath := strings.TrimPrefix(*entry.Key, pathPrefix)
-		if "" == filePath {
-			logging.LogWarnf("skip empty file path for key [%s]", *entry.Key)
+		// S3 控制台创建的空目录占位对象不属于仓库数据。
+		if strings.HasSuffix(*entry.Key, "/") && aws.ToInt64(entry.Size) == 0 {
 			continue
+		}
+		if filePath == "" || ret[filePath] != nil {
+			return nil, ErrCloudCheckFailed
 		}
 
 		size := int64(0)

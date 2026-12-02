@@ -45,6 +45,22 @@ func NewFile(path string, size int64, updated int64) (ret *File) {
 	return
 }
 
+// ContentID 将新文件记录绑定到路径、毫秒时间、大小和有序分块；历史记录继续使用索引保存的 ID。
+func (f *File) ContentID() string {
+	var buf bytes.Buffer
+	buf.WriteString("file-v2\x00")
+	buf.WriteString(f.Path)
+	buf.WriteByte(0)
+	buf.WriteString(strconv.FormatInt(f.Updated, 10))
+	buf.WriteByte(0)
+	buf.WriteString(strconv.FormatInt(f.Size, 10))
+	for _, chunk := range f.Chunks {
+		buf.WriteByte(0)
+		buf.WriteString(chunk)
+	}
+	return util.Hash(buf.Bytes())
+}
+
 func (f *File) SecUpdated() int64 {
 	return f.Updated / 1000
 }

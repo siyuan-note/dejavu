@@ -190,13 +190,10 @@ func (repo *Repo) Sync(context map[string]interface{}) (mergeResult *MergeResult
 			err = latestErr
 			return
 		}
-		length, cloudLatest, latestErr := repo.downloadCloudLatest(context)
-		if nil != latestErr {
-			if !errors.Is(latestErr, cloud.ErrCloudObjectNotFound) {
-				logging.LogErrorf("download cloud latest failed: %s", latestErr)
-				err = latestErr
-				return
-			}
+		length, cloudLatest, latestErr := repo.downloadCloudLatest0(context, cloudIndexVerified, nil)
+		if latestErr != nil {
+			logging.LogErrorf("download cloud latest failed: %s", latestErr)
+			return mergeResult, trafficStat, latestErr
 		}
 		trafficStat.DownloadFileCount++
 		trafficStat.DownloadBytes += length
@@ -250,7 +247,7 @@ func (repo *Repo) sync(context map[string]interface{}) (mergeResult *MergeResult
 
 	// 从云端获取最新索引
 	var base cloudSyncBase
-	length, cloudLatest, err := repo.downloadCloudLatest0(context, false, &base)
+	length, cloudLatest, err := repo.downloadCloudLatest0(context, cloudIndexFresh, &base)
 	if err != nil {
 		logging.LogErrorf("download cloud latest failed: %s", err)
 		return
@@ -394,7 +391,10 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 		return
 	}
 	logging.LogInfof("got local latest [%s] files [%d]", latest.ID, len(latestFiles))
-	latestSync := repo.latestSync()
+	latestSync, err := repo.latestSync(context)
+	if err != nil {
+		return
+	}
 	latestSyncFiles, err := repo.getFiles(latestSync.Files)
 	if nil != err {
 		logging.LogErrorf("get latest sync files failed: %s", err)
@@ -440,6 +440,7 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 	versionsList := classifySyncFileVersions(latestSyncFiles, latestFiles, cloudMergeFiles)
 	localChanged := false
 	var historyFiles []*entity.File
+	legacyTimes := map[string]int64{}
 	var cloudUpsertIgnore *entity.File
 	for _, versions := range versionsList {
 		if links.paths[versions.Path] {
@@ -464,19 +465,8 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 			logging.LogWarnf("ignored tmp file [%s]", versions.Path)
 		}
 		decision = resolvedDecision
-		if "" == decision.ConflictType && decision.HistoryFile == versions.Local &&
-			syncFileWinnerCloud == decision.Winner &&
-			syncFileVersionTooOld(versions.Local, versions.Cloud) {
-			logging.LogWarnf("ignored local upsert [%s, %s, %s] because cloud file is newer", versions.Local.ID,
-				versions.Local.Path, time.UnixMilli(versions.Local.Updated).Format("2006-01-02 15:04:05"))
-		} else if "" == decision.ConflictType && decision.HistoryFile == versions.Cloud &&
-			syncFileWinnerLocal == decision.Winner &&
-			syncFileVersionTooOld(versions.Cloud, versions.Local) {
-			logging.LogWarnf("ignored cloud upsert [%s, %s, %s] because local file is newer", versions.Cloud.ID,
-				versions.Cloud.Path, time.UnixMilli(versions.Cloud.Updated).Format("2006-01-02 15:04:05"))
-		}
 		if nil != decision.HistoryFile {
-			historyFiles = appendUniqueSyncFile(historyFiles, decision.HistoryFile)
+			historyFiles = append(historyFiles, decision.HistoryFile)
 		}
 		if "" != decision.ConflictType {
 			detail := &ConflictDetail{
@@ -495,6 +485,7 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 		}
 
 		if decision.PublishLocal {
+			recordLegacyDownloadTime(legacyTimes, versions.Local, versions.Cloud)
 			localChanged = true
 		}
 		if syncFileWinnerCloud != decision.Winner || equalSyncFileVersion(versions.Local, versions.Cloud) {
@@ -607,6 +598,21 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 		}
 	}
 
+	if len(legacyTimes) != 0 {
+		var adjusted []*entity.File
+		latest, adjusted, err = repo.adjustLegacyDownloadTimes(latest, latestFiles, legacyTimes)
+		if err != nil {
+			return err
+		}
+		length, uploadErr := repo.uploadFiles(adjusted, context)
+		if uploadErr != nil {
+			return uploadErr
+		}
+		trafficStat.UploadFileCount += len(adjusted)
+		trafficStat.UploadBytes += length
+		trafficStat.APIPut += len(adjusted)
+	}
+
 	// 数据变更后还原文件
 	if repo.usesAssetDownloads() {
 		err = repo.finishAssetSync(mergeResult, localChanged, true, latest, cloudLatest, cloudChunkIDs, trafficStat, context, ignoredAssets, links, len(downloadPaths.targets) > 0, base)
@@ -625,7 +631,7 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 
 	// 处理合并
 	applied := repo.downloadPathIndex(downloadPaths, latestFiles, mergeResult)
-	if rechecked && localChanged && !mergeResult.DataChanged() && len(downloadPaths.targets) > 0 {
+	if rechecked && localChanged && !mergeResult.DataChanged() {
 		// 复核后改用当前本地版本时，发布前补传编辑期间产生的对象。
 		if err = repo.uploadCloud(context, latest, cloudLatest, cloudChunkIDs, trafficStat); err != nil {
 			return err
@@ -648,6 +654,43 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 	// 移除空目录
 	gulu.File.RemoveEmptyDirs(repo.DataPath, removeEmptyDirExcludes...)
 	return
+}
+
+// 旧客户端按整秒和大小识别下载。正文变化时让同一路径的发布版本时间前进，离线跨过数版也能识别。
+func recordLegacyDownloadTime(times map[string]int64, local, remote *entity.File) {
+	if local != nil && remote != nil && local.SecUpdated() <= remote.SecUpdated() && !equalFileContent(local, remote) {
+		times[local.ID] = remote.Updated + 1000
+	}
+}
+
+func (repo *Repo) adjustLegacyDownloadTimes(index *entity.Index, files []*entity.File, times map[string]int64) (*entity.Index, []*entity.File, error) {
+	adjusted := make(map[string]string, len(times))
+	var changed []*entity.File
+	for i, original := range files {
+		if stamp, ok := times[original.ID]; ok {
+			file := *original
+			file.Updated = stamp
+			file.ID = file.ContentID()
+			if err := repo.store.PutFile(&file); err != nil {
+				return nil, nil, err
+			}
+			adjusted[original.ID] = file.ID
+			changed = append(changed, &file)
+			files[i] = &file
+		}
+	}
+	next := *index
+	next.ID, next.CheckIndexID = util.RandHash(), ""
+	next.Files = append([]string(nil), index.Files...)
+	for i, id := range next.Files {
+		if replacement, ok := adjusted[id]; ok {
+			next.Files[i] = replacement
+		}
+	}
+	if err := repo.UpdateLatest(&next); err != nil {
+		return nil, nil, err
+	}
+	return &next, changed, nil
 }
 
 const syncLogSampleSize = 5
@@ -1932,35 +1975,15 @@ func (repo *Repo) uploadCloud(context map[string]interface{},
 	return
 }
 
-func (repo *Repo) latestSync() (ret *entity.Index) {
-	ret = &entity.Index{} // 构造一个空的索引表示没有同步点
-
-	latestSync := filepath.Join(repo.Path, "refs", "latest-sync")
-	if !filelock.IsExist(latestSync) {
-		logging.LogInfof("latest sync index not found, return an empty index")
-		return
+func (repo *Repo) latestSync(context map[string]interface{}) (*entity.Index, error) {
+	data, err := filelock.ReadFile(filepath.Join(repo.Path, "refs", "latest-sync"))
+	if errors.Is(err, os.ErrNotExist) {
+		return &entity.Index{}, nil
 	}
-
-	data, err := filelock.ReadFile(latestSync)
-	if nil != err {
-		logging.LogWarnf("read latest sync index failed: %s", err)
-		return
+	if err != nil {
+		return nil, err
 	}
-	hash := string(data)
-	hash = strings.TrimSpace(hash)
-	if "" == hash {
-		logging.LogWarnf("read latest sync index hash is empty")
-		return
-	}
-
-	ret, err = repo.store.GetIndex(hash)
-	if nil != err {
-		logging.LogWarnf("get latest sync index failed: %s", err)
-		ret = &entity.Index{}
-		return
-	}
-	logging.LogInfof("got latest sync [%s]", ret.String())
-	return
+	return repo.refIndex(strings.TrimSpace(string(data)), context)
 }
 
 func (repo *Repo) downloadCloudChunk(id string, count, total int, context map[string]interface{}) (length int64, ret *entity.Chunk, err error) {
@@ -2032,7 +2055,7 @@ func (repo *Repo) downloadSourceFile(id string) (length int64, ret *entity.File,
 		if validateErr = gulu.JSON.UnmarshalJSON(data, file); nil != validateErr {
 			return
 		}
-		if file.ID != id || entity.NewFile(file.Path, file.Size, file.Updated).ID != id {
+		if file.ID != id || (file.ContentID() != id && entity.NewFile(file.Path, file.Size, file.Updated).ID != id) {
 			validateErr = fmt.Errorf("%w: source file [%s] ID mismatch", ErrRepoFatal, id)
 			return
 		}
@@ -2128,6 +2151,10 @@ func (repo *Repo) decodeDownloadedData(key string, data []byte) (ret []byte, err
 }
 
 func (repo *Repo) downloadCloudIndex(id string, context map[string]interface{}) (downloadBytes int64, index *entity.Index, err error) {
+	return repo.readCloudIndex(id, context, repo.cloud.DownloadObject)
+}
+
+func (repo *Repo) readCloudIndex(id string, context map[string]interface{}, fetch func(string) ([]byte, error)) (downloadBytes int64, index *entity.Index, err error) {
 	if !util.IsValidID(id) {
 		err = errInvalidIndexID
 		logging.LogErrorf("got invalid index ID [%s]", id)
@@ -2137,7 +2164,7 @@ func (repo *Repo) downloadCloudIndex(id string, context map[string]interface{}) 
 	index = &entity.Index{}
 
 	key := path.Join("indexes", id)
-	downloadBytes, err = repo.downloadCloudIndexData(key, func(data []byte) error {
+	downloadBytes, err = readCloudIndexData(key, fetch, func(data []byte) error {
 		parsed := &entity.Index{}
 		if parseErr := gulu.JSON.UnmarshalJSON(data, parsed); nil != parseErr {
 			return parseErr
@@ -2160,17 +2187,82 @@ func (repo *Repo) downloadCloudIndex(id string, context map[string]interface{}) 
 	return
 }
 
-var downloadCloudLatestLock = sync.Mutex{}
+type cloudIndexMode int
+
+const (
+	cloudIndexFresh cloudIndexMode = iota
+	cloudIndexPreview
+	cloudIndexVerified
+)
+
+var downloadCloudLatestLock sync.Mutex
+
+// 只保留最近一次通过 ID 和密钥校验的远端索引，由 downloadCloudLatestLock 保护。
+var verifiedHead struct {
+	owner *Store
+	scope string
+	id    string
+	etag  string
+	index *entity.Index
+}
+
+type conditionalCloudReader interface {
+	DownloadObjectIfChanged(key, etag string) ([]byte, string, bool, error)
+}
+
+func (repo *Repo) verifiedCloudIndex(id string, context map[string]interface{}) (int64, *entity.Index, error) {
+	reader, ok := repo.cloud.(conditionalCloudReader)
+	if !ok {
+		return repo.downloadCloudIndex(id, context)
+	}
+	scope := repo.store.cachePrefix + repo.syncSource
+	var etag string
+	if verifiedHead.id == id && verifiedHead.scope == scope && (repo.syncSource != "" || verifiedHead.owner == repo.store) {
+		etag = verifiedHead.etag
+	}
+	key := "indexes/" + id
+	data, current, unchanged, err := reader.DownloadObjectIfChanged(key, etag)
+	if err != nil {
+		return 0, nil, err
+	}
+	if unchanged {
+		if etag == "" || current != etag {
+			return 0, nil, cloud.ErrCloudCheckFailed
+		}
+		return 0, verifiedHead.index, nil
+	}
+	// 首次响应也走常规解析和重试；重试直接读取时丢弃已失效的版本标记。
+	first := true
+	length, index, err := repo.readCloudIndex(id, context, func(key string) ([]byte, error) {
+		if first {
+			first = false
+			return data, nil
+		}
+		current = ""
+		return repo.cloud.DownloadObject(key)
+	})
+	if err == nil {
+		verifiedHead.owner, verifiedHead.index, verifiedHead.etag = nil, nil, ""
+		if tag := usableCloudSnapshotETag(current); tag != "" && !strings.HasPrefix(tag, "W/") {
+			verifiedHead.scope, verifiedHead.id = scope, id
+			verifiedHead.etag, verifiedHead.index = tag, index
+			if repo.syncSource == "" {
+				verifiedHead.owner = repo.store
+			}
+		}
+	}
+	return length, index, err
+}
 
 func (repo *Repo) downloadCloudLatest(context map[string]interface{}) (downloadBytes int64, index *entity.Index, err error) {
-	return repo.downloadCloudLatest0(context, false, nil)
+	return repo.downloadCloudLatest0(context, cloudIndexFresh, nil)
 }
 
 func (repo *Repo) downloadCloudLatestFast(context map[string]interface{}) (downloadBytes int64, index *entity.Index, err error) {
-	return repo.downloadCloudLatest0(context, true, nil)
+	return repo.downloadCloudLatest0(context, cloudIndexPreview, nil)
 }
 
-func (repo *Repo) downloadCloudLatest0(context map[string]interface{}, reuseLocalIndex bool, base *cloudSyncBase) (downloadBytes int64, index *entity.Index, err error) {
+func (repo *Repo) downloadCloudLatest0(context map[string]interface{}, mode cloudIndexMode, base *cloudSyncBase) (downloadBytes int64, index *entity.Index, err error) {
 	downloadCloudLatestLock.Lock()
 	defer downloadCloudLatestLock.Unlock()
 
@@ -2178,7 +2270,7 @@ func (repo *Repo) downloadCloudLatest0(context map[string]interface{}, reuseLoca
 	index = &entity.Index{}
 	isS3OrSiYuan := repo.isCloudS3() || repo.isCloudSiYuan()
 	var localLatest *entity.Index
-	if reuseLocalIndex {
+	if mode == cloudIndexPreview {
 		localLatest, _ = repo.Latest()
 	}
 
@@ -2190,7 +2282,7 @@ func (repo *Repo) downloadCloudLatest0(context map[string]interface{}, reuseLoca
 			sequenceCh <- repo.getSeqNumLatest()
 		}()
 	}
-	if isS3OrSiYuan && localLatest != nil {
+	if isS3OrSiYuan && (localLatest != nil || mode == cloudIndexVerified) {
 		startGetSeqNumLatest()
 	}
 
@@ -2204,25 +2296,41 @@ func (repo *Repo) downloadCloudLatest0(context map[string]interface{}, reuseLoca
 	if base != nil {
 		base.ref = ref
 	}
-	if len(latestID) != 40 {
-		if base != nil && isS3OrSiYuan {
-			startGetSeqNumLatest()
+	if ref.exists && !util.IsValidID(latestID) {
+		return 0, index, errInvalidIndexID
+	}
+	if !ref.exists {
+		if isS3OrSiYuan {
+			if sequenceCh == nil {
+				startGetSeqNumLatest()
+			}
 			sequence = <-sequenceCh
 			sequenceCh = nil
-			base.sequence = sequence
+			if base != nil {
+				base.sequence = sequence
+			}
 			if sequence.err != nil {
 				return 0, index, sequence.err
 			}
 			latestID = sequence.id
 		}
-		if len(latestID) != 40 {
-			if ref.exists {
-				logging.LogWarnf("got empty cloud latest")
-				if base == nil {
-					err = cloud.ErrCloudObjectNotFound
+		if latestID == "" {
+			// 已发布的索引列表能区分丢失主引用与首次初始化或首次上传中断。
+			if base != nil {
+				data, listErr := repo.cloud.DownloadObject("indexes-v2.json")
+				if listErr == nil {
+					data, listErr = util.DecodeCloudMetadata(data)
+					var list *cloud.Indexes
+					if listErr == nil {
+						listErr = gulu.JSON.UnmarshalJSON(data, &list)
+					}
+					if listErr == nil && (list == nil || len(list.Indexes) != 0) {
+						listErr = fmt.Errorf("%w: cloud latest missing with existing indexes", cloud.ErrCloudCheckFailed)
+					}
 				}
-			} else {
-				logging.LogWarnf("not found cloud latest")
+				if listErr != nil && !errors.Is(listErr, cloud.ErrCloudObjectNotFound) {
+					return 0, index, listErr
+				}
 			}
 			return
 		}
@@ -2236,28 +2344,37 @@ func (repo *Repo) downloadCloudLatest0(context map[string]interface{}, reuseLoca
 	if isS3OrSiYuan && sequenceCh == nil && sequence.id == "" {
 		startGetSeqNumLatest()
 	}
-	downloadBytes, index, err = repo.downloadCloudIndexOrReuseLocal(latestID, localLatest, context)
+	readIndex := func(id string) (int64, *entity.Index, error) {
+		if localLatest != nil && localLatest.ID == id {
+			return 0, localLatest, nil
+		}
+		if mode == cloudIndexVerified {
+			return repo.verifiedCloudIndex(id, context)
+		}
+		return repo.downloadCloudIndex(id, context)
+	}
+	downloadBytes, index, err = readIndex(latestID)
 	if sequenceCh != nil {
 		sequence = <-sequenceCh
 	}
 	if base != nil {
 		base.sequence = sequence
-		if err != nil {
-			return
-		}
-		if sequence.err != nil {
-			return downloadBytes, index, sequence.err
-		}
+	}
+	if err != nil {
+		return
+	}
+	if sequence.err != nil && mode != cloudIndexPreview {
+		return downloadBytes, index, sequence.err
 	}
 
 	if sequence.id != "" && index.ID != "" && latestID != sequence.id {
 		logging.LogWarnf("cloud latest [%s] not match seq num latest [%s]", latestID, sequence.id)
 		// 以时间较新的为准
-		length, seqNumLatest, downloadErr := repo.downloadCloudIndexOrReuseLocal(sequence.id, localLatest, context)
+		length, seqNumLatest, downloadErr := readIndex(sequence.id)
 		downloadBytes += length
 		if downloadErr != nil {
 			logging.LogWarnf("download seq num latest [%s] failed: %s", sequence.id, downloadErr)
-			if base != nil {
+			if mode != cloudIndexPreview {
 				return downloadBytes, index, downloadErr
 			}
 		} else if seqNumLatest.Created > index.Created {
@@ -2276,14 +2393,6 @@ func (repo *Repo) downloadCloudLatest0(context map[string]interface{}, reuseLoca
 
 	logging.LogInfof("got cloud latest [%s], cost [%s]", index.String(), time.Since(start))
 	return
-}
-
-func (repo *Repo) downloadCloudIndexOrReuseLocal(id string, localLatest *entity.Index, context map[string]interface{}) (downloadBytes int64, index *entity.Index, err error) {
-	if nil != localLatest && id == localLatest.ID {
-		index = localLatest
-		return
-	}
-	return repo.downloadCloudIndex(id, context)
 }
 
 func (repo *Repo) getSeqNumLatest() (sequence cloudSyncSequence) {

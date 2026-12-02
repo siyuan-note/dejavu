@@ -162,15 +162,9 @@ func decideSyncFile(versions *syncFileVersions) syncFileDecision {
 	}
 
 	if localContentChanged {
-		if syncFileVersionTooOld(versions.Local, versions.Cloud) {
-			return syncFileDecision{Winner: syncFileWinnerCloud, HistoryFile: versions.Local}
-		}
 		return syncFileDecision{Winner: syncFileWinnerLocal, PublishLocal: true}
 	}
 
-	if syncFileVersionTooOld(versions.Cloud, versions.Local) {
-		return syncFileDecision{Winner: syncFileWinnerLocal, HistoryFile: versions.Cloud, PublishLocal: true}
-	}
 	return syncFileDecision{Winner: syncFileWinnerCloud}
 }
 
@@ -262,15 +256,6 @@ func conflictSide(winner syncFileWinner) ConflictSide {
 		return ConflictSideCloud
 	}
 	return ConflictSideLocal
-}
-
-func appendUniqueSyncFile(files []*entity.File, file *entity.File) []*entity.File {
-	for _, current := range files {
-		if current.ID == file.ID && current.Path == file.Path {
-			return files
-		}
-	}
-	return append(files, file)
 }
 
 func filesByPath(files []*entity.File) map[string]*entity.File {

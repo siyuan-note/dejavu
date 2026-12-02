@@ -42,15 +42,16 @@ var errInvalidObjectID = errors.New("invalid object ID")
 
 // Store 描述了存储库。
 type Store struct {
-	Path   string // 存储库文件夹的绝对路径，如：F:\\SiYuan\\repo\\
-	AesKey []byte
+	cachePrefix string
+	Path        string // 存储库文件夹的绝对路径，如：F:\\SiYuan\\repo\\
+	AesKey      []byte
 
 	compressEncoder *zstd.Encoder
 	compressDecoder *zstd.Decoder
 }
 
 func NewStore(path string, aesKey []byte) (ret *Store, err error) {
-	ret = &Store{Path: path, AesKey: aesKey}
+	ret = &Store{Path: path, AesKey: aesKey, cachePrefix: path + "\x00" + util.Hash(aesKey) + "\x00"}
 
 	ret.compressEncoder, err = zstd.NewWriter(nil,
 		zstd.WithEncoderLevel(zstd.SpeedDefault),
@@ -363,7 +364,7 @@ func (store *Store) PutIndex(index *entity.Index) (err error) {
 		logging.LogWarnf("change index [%s] time failed: %s", index.ID, err.Error())
 	}
 
-	indexCache.Set(index.ID, index, int64(len(data)))
+	indexCache.Set(store.cachePrefix+index.ID, index, int64(len(data)))
 	return
 }
 
@@ -373,7 +374,7 @@ func (store *Store) GetIndex(id string) (ret *entity.Index, err error) {
 		return
 	}
 
-	cached, _ := indexCache.Get(id)
+	cached, _ := indexCache.Get(store.cachePrefix + id)
 	if nil != cached {
 		ret = cached.(*entity.Index)
 		return
@@ -395,7 +396,7 @@ func (store *Store) GetIndex(id string) (ret *entity.Index, err error) {
 		return
 	}
 
-	indexCache.Set(id, ret, int64(len(data)))
+	indexCache.Set(store.cachePrefix+id, ret, int64(len(data)))
 	return
 }
 
@@ -424,12 +425,12 @@ func (store *Store) PutFile(file *entity.File) (err error) {
 		return errors.New("put file failed: " + err.Error())
 	}
 
-	fileCache.Set(file.ID, file, int64(len(data)))
+	fileCache.Set(store.cachePrefix+file.ID, file, int64(len(data)))
 	return
 }
 
 func (store *Store) GetFile(id string) (ret *entity.File, err error) {
-	cached, _ := fileCache.Get(id)
+	cached, _ := fileCache.Get(store.cachePrefix + id)
 	if nil != cached {
 		ret = cached.(*entity.File)
 		return
@@ -453,7 +454,7 @@ func (store *Store) GetFile(id string) (ret *entity.File, err error) {
 		return
 	}
 
-	fileCache.Set(id, ret, int64(len(data)))
+	fileCache.Set(store.cachePrefix+id, ret, int64(len(data)))
 	return
 }
 
@@ -593,5 +594,5 @@ var indexCache, _ = ristretto.NewCache(&ristretto.Config{
 })
 
 func (store *Store) cacheFile(file *entity.File) {
-	fileCache.Set(file.ID, file, 256 /* 直接使用合理的均值以免进行实际计算消耗性能 */)
+	fileCache.Set(store.cachePrefix+file.ID, file, 256 /* 直接使用合理的均值以免进行实际计算消耗性能 */)
 }

@@ -58,7 +58,7 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 
 	// 从云端获取最新索引
 	var base cloudSyncBase
-	length, cloudLatest, err := repo.downloadCloudLatest0(context, false, &base)
+	length, cloudLatest, err := repo.downloadCloudLatest0(context, cloudIndexFresh, &base)
 	if err != nil {
 		logging.LogErrorf("download cloud latest failed: %s", err)
 		return
@@ -145,7 +145,10 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 		logging.LogErrorf("get latest files failed: %s", err)
 		return
 	}
-	latestSync := repo.latestSync()
+	latestSync, err := repo.latestSync(context)
+	if err != nil {
+		return
+	}
 	latestSyncFiles, err := repo.getFiles(latestSync.Files)
 	if nil != err {
 		logging.LogErrorf("get latest sync files failed: %s", err)
@@ -212,8 +215,14 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 			logging.LogInfof("sync download conflict [%s, %s, %s]", localUpsert.ID, localUpsert.Path, time.UnixMilli(localUpsert.Updated).Format("2006-01-02 15:04:05"))
 		}
 	}
-	for _, file := range localPathConflicts {
-		mergeResult.Conflicts = appendUniqueSyncFile(mergeResult.Conflicts, file)
+	if len(localPathConflicts) > 0 {
+		seen := filesByPath(mergeResult.Conflicts)
+		for _, file := range localPathConflicts {
+			if existing := seen[file.Path]; existing == nil || existing.ID != file.ID {
+				mergeResult.Conflicts = append(mergeResult.Conflicts, file)
+				seen[file.Path] = file
+			}
+		}
 	}
 
 	// 冲突文件复制到数据历史文件夹
@@ -311,7 +320,7 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 
 	// 从云端获取最新索引
 	var base cloudSyncBase
-	length, cloudLatest, err := repo.downloadCloudLatest0(context, false, &base)
+	length, cloudLatest, err := repo.downloadCloudLatest0(context, cloudIndexFresh, &base)
 	if err != nil {
 		logging.LogErrorf("download cloud latest failed: %s", err)
 		return
@@ -362,10 +371,26 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 	}
 	links := buildSyncLinkView(cloudFiles, linked)
 
+	byPath := filesByPath(cloudFiles)
+	legacyTimes := map[string]int64{}
+	for _, local := range links.unlinked(localFiles) {
+		recordLegacyDownloadTime(legacyTimes, local, byPath[local.Path])
+	}
+	if len(legacyTimes) != 0 {
+		latest, _, err = repo.adjustLegacyDownloadTimes(latest, localFiles, legacyTimes)
+		if err != nil {
+			return
+		}
+	}
+
 	// 计算云端缺失的文件
+	remoteIDs := make(map[string]bool, len(cloudLatest.Files))
+	for _, id := range cloudLatest.Files {
+		remoteIDs[id] = true
+	}
 	var uploadFiles []*entity.File
 	for _, uploadFile := range links.unlinked(localFiles) {
-		if !gulu.Str.Contains(uploadFile.ID, cloudLatest.Files) {
+		if !remoteIDs[uploadFile.ID] {
 			uploadFiles = append(uploadFiles, uploadFile)
 		}
 	}
@@ -395,7 +420,7 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 	}
 	trafficStat.UploadChunkCount += len(uploadChunkIDs)
 	trafficStat.UploadBytes += length
-	trafficStat.APIPut += trafficStat.UploadChunkCount
+	trafficStat.APIPut += len(uploadChunkIDs)
 
 	// 上传文件
 	length, err = repo.uploadFiles(uploadFiles, context)
@@ -403,9 +428,9 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 		logging.LogErrorf("upload files failed: %s", err)
 		return
 	}
-	trafficStat.UploadChunkCount += len(uploadFiles)
+	trafficStat.UploadFileCount += len(uploadFiles)
 	trafficStat.UploadBytes += length
-	trafficStat.APIPut += trafficStat.UploadChunkCount
+	trafficStat.APIPut += len(uploadFiles)
 
 	// 更新云端索引信息
 	err = repo.updateCloudIndexes(latest, trafficStat, context, links, base)

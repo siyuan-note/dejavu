@@ -101,7 +101,7 @@ func TestSyncRejectsStaleSnapshotAndKeepsBothEdits(t *testing.T) {
 				if _, _, err := phone.Sync(nil); !errors.Is(err, ErrCloudSyncChanged) {
 					t.Fatalf("want retryable snapshot conflict, got %v", err)
 				}
-				if !advanced || !bytes.Equal(readRef(), desktopRef) || phone.latestSync().ID != string(oldRef) {
+				if !advanced || !bytes.Equal(readRef(), desktopRef) || requireSyncBaseline(t, phone).ID != string(oldRef) {
 					t.Fatal("stale sync replaced the cloud head or lost the applied cloud sync point")
 				}
 				if mode == "expired lease" {

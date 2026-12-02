@@ -137,7 +137,7 @@ func TestAssetDownloadsHydrationFailurePreservesSyncSource(t *testing.T) {
 				t.Fatal(err)
 			}
 			syncAssetTestRepo(t, partial)
-			previousBase := partial.latestSync()
+			previousBase := requireSyncBaseline(t, partial)
 			writeAssetTestFile(t, full, "/remote.txt", "remote", 33)
 			syncAssetTestRepo(t, full)
 			if mode == "merge" {

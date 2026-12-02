@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -438,5 +439,48 @@ func TestWebDAVUploadedLatestMustBeReadable(t *testing.T) {
 				t.Fatal("extra read for unrelated uploads")
 			}
 		})
+	}
+}
+
+func TestWebDAVConditionUsesExactStrongETag(t *testing.T) {
+	backend := &dav.Handler{FileSystem: dav.NewMemFS(), LockSystem: dav.NewMemLS()}
+	const expected = "\"version-1\""
+	var puts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "PROPFIND" && strings.HasSuffix(r.URL.Path, "/refs/latest") {
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(207)
+			fmt.Fprintf(w, "<multistatus xmlns=\"DAV:\"><response><href>%s</href><propstat><prop><getetag>%s</getetag><resourcetype/></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>", r.URL.Path, expected)
+			return
+		}
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/refs/latest") {
+			if r.Header.Get("If-Match") != expected {
+				t.Errorf("GET condition = %q", r.Header.Get("If-Match"))
+			}
+			_, _ = w.Write([]byte("content"))
+			return
+		}
+		if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/refs/latest") {
+			puts.Add(1)
+			if r.Header.Get("If-Match") != expected {
+				t.Errorf("PUT condition = %q", r.Header.Get("If-Match"))
+			}
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
+		backend.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	c := NewWebDAV(&BaseCloud{Conf: &Conf{Dir: "main", RepoPath: t.TempDir(), WebDAV: &ConfWebDAV{}}}, gowebdav.NewClient(server.URL, "", ""))
+	data, etag, unchanged, err := c.DownloadObjectIfChanged("refs/latest", "")
+	if err != nil || unchanged || etag != expected || string(data) != "content" {
+		t.Fatalf("read: %q %q %t %v", data, etag, unchanged, err)
+	}
+	data, _, unchanged, err = c.DownloadObjectIfChanged("refs/latest", etag)
+	if err != nil || !unchanged || data != nil {
+		t.Fatalf("unchanged read: %v %t %v", data, unchanged, err)
+	}
+	if _, err = c.UploadBytesIfUnchanged("refs/latest", []byte("new"), etag, true); !errors.Is(err, ErrCloudObjectChanged) || puts.Load() != 1 {
+		t.Fatalf("stale PUT: %v, writes %d", err, puts.Load())
 	}
 }

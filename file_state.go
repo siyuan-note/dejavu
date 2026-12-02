@@ -42,6 +42,7 @@ type localFileState struct {
 	DataPath string                     `json:"dataPath"`
 	DeviceID string                     `json:"deviceID"`
 	Files    map[string]fileObservation `json:"files"`
+	dirty    bool
 }
 
 func stampFile(path string, info os.FileInfo) fileStamp {
@@ -141,7 +142,11 @@ func (repo *Repo) rememberFile(file *entity.File, stamp fileStamp) {
 	if repo.fileState == nil {
 		repo.fileState = repo.newFileState()
 	}
-	repo.fileState.Files[file.Path] = fileObservation{ID: file.ID, fileStamp: stamp}
+	observed := fileObservation{ID: file.ID, fileStamp: stamp}
+	if repo.fileState.Files[file.Path] != observed {
+		repo.fileState.Files[file.Path] = observed
+		repo.fileState.dirty = true
+	}
 }
 
 // saveFileState 只发布已验证且属于目标快照的记录；缓存读写失败不影响已认证的快照。
@@ -149,7 +154,7 @@ func (repo *Repo) rememberFile(file *entity.File, stamp fileStamp) {
 func (repo *Repo) saveFileState(index *entity.Index) error {
 	repo.fileStateMu.Lock()
 	defer repo.fileStateMu.Unlock()
-	if repo.fileState == nil {
+	if repo.fileState == nil || (!repo.fileState.dirty && repo.fileState.IndexID == index.ID) {
 		return nil
 	}
 	files, err := repo.getFiles(index.Files)
@@ -267,7 +272,7 @@ func (repo *Repo) diffLocalFiles(files, previous []*entity.File, stamps map[stri
 			files[i] = old
 			continue
 		}
-		if equalFile(file, old) {
+		if file.Size == old.Size {
 			var same bool
 			if same, err = repo.matchesObservedContent(old, stamp); err != nil {
 				return

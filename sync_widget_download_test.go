@@ -51,7 +51,7 @@ func uploadWidgetDownloadFixture(t *testing.T, repo *Repo, entries map[string]st
 	}
 	defer repo.unlockCloud(nil)
 	var base cloudSyncBase
-	if _, _, err = repo.downloadCloudLatest0(nil, false, &base); err != nil {
+	if _, _, err = repo.downloadCloudLatest0(nil, cloudIndexFresh, &base); err != nil {
 		t.Fatal(err)
 	}
 	if err = repo.updateCloudIndexes(&index, traffic, nil, buildSyncLinkView(nil, nil), base); err != nil {
@@ -254,7 +254,7 @@ func TestWidgetSyncUsesThreeWayMergeAndPublishesRepairedObjects(t *testing.T) {
 			t.Fatalf("published %s = %q, want %q: %v", name, data, want, err)
 		}
 	}
-	if files, err := peer.GetFiles(peer.latestSync()); err != nil {
+	if files, err := peer.GetFiles(requireSyncBaseline(t, peer)); err != nil {
 		t.Fatal(err)
 	} else {
 		for _, file := range files {
