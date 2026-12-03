@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -78,9 +79,15 @@ func (store *Store) Purge(ctx context.Context, retentionIndexIDs ...string) (ret
 	logging.LogInfof("purging data repo [%s], retention indexes [%d]", store.Path, len(retentionIndexIDs))
 
 	objectsDir := filepath.Join(store.Path, "objects")
-	if !gulu.File.IsDir(objectsDir) {
-		logging.LogWarnf("objects dir [%s] is not a dir", objectsDir)
-		return
+	info, err := os.Stat(objectsDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return &entity.PurgeStat{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("objects path [%s] is not a directory", objectsDir)
 	}
 
 	entries, err := os.ReadDir(objectsDir)

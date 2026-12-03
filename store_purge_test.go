@@ -10,6 +10,28 @@ import (
 	"testing"
 )
 
+func TestPurgeWithoutObjectsDirectory(t *testing.T) {
+	store, err := NewStore(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stat, err := store.Purge(context.Background())
+	if err != nil || stat == nil || stat.Indexes != 0 || stat.Objects != 0 || stat.Size != 0 {
+		t.Fatalf("purge of empty store: stat=%+v err=%v", stat, err)
+	}
+
+	objects := filepath.Join(store.Path, "objects")
+	if err = os.WriteFile(objects, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.Purge(context.Background()); err == nil {
+		t.Fatal("purge accepted a regular file as the objects directory")
+	}
+	if data, err := os.ReadFile(objects); err != nil || string(data) != "keep" {
+		t.Fatalf("purge modified the objects file: %q %v", data, err)
+	}
+}
+
 func purgeRepoFiles(t *testing.T, repo *Repo) map[string]string {
 	t.Helper()
 	ret := map[string]string{}
