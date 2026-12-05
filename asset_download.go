@@ -586,7 +586,7 @@ func (repo *Repo) ensureAsset(p string, context map[string]interface{}) (bool, e
 			abs := repo.absPath(p)
 			filelock.Lock(abs)
 			defer filelock.Unlock(abs)
-			return repo.alignMatchingFileTime(f)
+			return repo.alignMatchingFileTime(f, false)
 		}()
 		if matchErr != nil {
 			return false, matchErr
@@ -948,6 +948,10 @@ func (repo *Repo) recoverAssetApply(context map[string]interface{}) error {
 	if err := repo.preflightCheckout(pending.Upserts, pending.Removes, context); err != nil {
 		return err
 	}
+	renames, err := repo.planCaseRenames(pending.Upserts, pending.Removes)
+	if err != nil {
+		return err
+	}
 	if err := repo.recordAssetRecovery(pending); err != nil {
 		return err
 	}
@@ -962,35 +966,39 @@ func (repo *Repo) recoverAssetApply(context map[string]interface{}) error {
 		repo.checkoutHooks.Cleaned(released)
 	}
 	var localChangeErr error
+	appliedRenames := make(map[string]bool, len(renames.sources))
 	for index, f := range pending.Upserts {
 		if err := repo.checkoutCanceled(); err != nil {
 			return err
+		}
+		prior := pending.Before[f.Path]
+		source := renames.sources[f.Path]
+		if source != "" {
+			prior = pending.Before[source]
 		}
 		matches, err := func() (bool, error) {
 			abs := repo.absPath(f.Path)
 			filelock.Lock(abs)
 			defer filelock.Unlock(abs)
-			return repo.alignMatchingFileTime(f)
+			return repo.alignMatchingFileTime(f, prior == nil || prior.Path != f.Path)
 		}()
 		if err != nil {
 			return err
 		}
-		if matches {
-			continue
-		}
-		if err = repo.checkAssetBefore(f.Path, pending.Before[f.Path]); err != nil {
-			if errors.Is(err, ErrIndexFileChanged) {
-				localChangeErr = err
-				continue
+		if !matches {
+			if err = repo.checkAssetBefore(f.Path, prior); err == nil {
+				err = repo.checkoutFile(f, repo.DataPath, index+1, len(pending.Upserts), context, prior)
 			}
-			return err
-		}
-		if err = repo.checkoutFile(f, repo.DataPath, index+1, len(pending.Upserts), context, pending.Before[f.Path]); err != nil {
-			if errors.Is(err, ErrIndexFileChanged) {
-				localChangeErr = err
-				continue
+			if err != nil {
+				if errors.Is(err, ErrIndexFileChanged) {
+					localChangeErr = err
+					continue
+				}
+				return err
 			}
-			return err
+		}
+		if source != "" {
+			appliedRenames[source] = true
 		}
 	}
 	for _, f := range pending.Removes {
@@ -999,6 +1007,12 @@ func (repo *Repo) recoverAssetApply(context map[string]interface{}) error {
 		}
 		if err := repo.checkoutCanceled(); err != nil {
 			return err
+		}
+		if renames.targets[f.Path] != "" {
+			if appliedRenames[f.Path] && repo.checkoutHooks.Removed != nil {
+				repo.checkoutHooks.Removed(f)
+			}
+			continue
 		}
 		if err := func() error {
 			abs := repo.absPath(f.Path)
@@ -1049,20 +1063,28 @@ func (repo *Repo) recoverAssetApply(context map[string]interface{}) error {
 }
 
 // alignMatchingFileTime 在持有文件锁时对齐相同内容的修改时间，使磁盘文件与目标索引版本一致。
-func (repo *Repo) alignMatchingFileTime(expected *entity.File) (bool, error) {
+func (repo *Repo) alignMatchingFileTime(expected *entity.File, requireExactName bool) (bool, error) {
 	matches, err := repo.matchesAssetFile(expected)
 	if err != nil || !matches {
 		return matches, err
 	}
+	abs := repo.absPath(expected.Path)
+	// 大小写不敏感的查找可以读到旧拼写；内容相同时也需要提交新的目录条目。
+	if requireExactName {
+		exact, err := hasExactFileName(abs)
+		if err != nil || !exact {
+			return false, err
+		}
+	}
 	updated := time.UnixMilli(expected.Updated)
-	if err = os.Chtimes(repo.absPath(expected.Path), updated, updated); err != nil {
+	if err = os.Chtimes(abs, updated, updated); err != nil {
 		return false, err
 	}
-	info, err := os.Stat(repo.absPath(expected.Path))
+	info, err := os.Stat(abs)
 	if err != nil {
 		return false, err
 	}
-	repo.rememberFile(expected, stampFile(repo.absPath(expected.Path), info))
+	repo.rememberFile(expected, stampFile(abs, info))
 	return true, nil
 }
 

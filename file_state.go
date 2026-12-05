@@ -289,7 +289,7 @@ func (repo *Repo) diffLocalFiles(files, previous []*entity.File, stamps map[stri
 	for _, file := range previous {
 		if physical[file.Path] == nil {
 			if !ignoreMatcher.MatchesPath(file.Path) {
-				if err = repo.verifySnapshotRemoval(file, links); err != nil {
+				if err = repo.verifySnapshotRemoval(file, links, byPath, stamps); err != nil {
 					return
 				}
 			}
@@ -299,10 +299,8 @@ func (repo *Repo) diffLocalFiles(files, previous []*entity.File, stamps map[stri
 	return
 }
 
-// verifySnapshotRemoval distinguishes intentional exclusions and real deletions
-// from incomplete enumeration. An existing tracked source must not disappear
-// from a published snapshot merely because a directory scan omitted its name.
-func (repo *Repo) verifySnapshotRemoval(file *entity.File, links *workspaceLinkProbe) error {
+// verifySnapshotRemoval 保护遍历遗漏的既有文件。大小写改名要求本轮已扫描到同一文件，且新路径此前未被跟踪。
+func (repo *Repo) verifySnapshotRemoval(file *entity.File, links *workspaceLinkProbe, previous map[string]*entity.File, stamps map[string]fileStamp) error {
 	if err := repo.checkoutCanceled(); err != nil {
 		return err
 	}
@@ -320,7 +318,13 @@ func (repo *Repo) verifySnapshotRemoval(file *entity.File, links *workspaceLinkP
 	if ignored, filterErr := repo.builtInIgnore(info, abs); ignored || filterErr != nil {
 		return filterErr
 	}
-	detail, deterministic := repo.snapshotScanDiagnostic(file.Path, info)
+	detail, deterministic, renamedPath := repo.snapshotScanDiagnostic(file.Path, info)
+	if stamp, scanned := stamps[renamedPath]; scanned && previous[renamedPath] == nil {
+		if current := stampFile(repo.absPath(renamedPath), info); current != stamp {
+			return indexFileStampChanged(renamedPath, stamp, current)
+		}
+		return nil
+	}
 	return &snapshotScanOmission{path: file.Path, size: info.Size(), modified: info.ModTime().UnixNano(),
 		detail: detail, retryable: !deterministic}
 }

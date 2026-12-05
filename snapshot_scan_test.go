@@ -16,14 +16,14 @@ func TestSnapshotScanDiagnosticUnknown(t *testing.T) {
 		t.Fatal(err)
 	}
 	info, _ := os.Lstat(file)
-	detail, deterministic := repo.snapshotScanDiagnostic("/probe.txt", info)
+	detail, deterministic, _ := repo.snapshotScanDiagnostic("/probe.txt", info)
 	if deterministic || !strings.Contains(detail, "post-scan") || !strings.Contains(detail, "contains exact entry") {
 		t.Fatalf("%v: %s", deterministic, detail)
 	}
 	if err := os.Remove(file); err != nil {
 		t.Fatal(err)
 	}
-	detail, deterministic = repo.snapshotScanDiagnostic("/probe.txt", info)
+	detail, deterministic, _ = repo.snapshotScanDiagnostic("/probe.txt", info)
 	if deterministic || !strings.Contains(detail, "lstat") {
 		t.Fatalf("%v: %s", deterministic, detail)
 	}
@@ -40,7 +40,7 @@ func TestSnapshotScanDiagnosticAncestorLink(t *testing.T) {
 	}
 	repo := &Repo{DataPath: root}
 	info, _ := os.Lstat(filepath.Join(root, "linked", "probe.txt"))
-	detail, deterministic := repo.snapshotScanDiagnostic("/linked/probe.txt", info)
+	detail, deterministic, _ := repo.snapshotScanDiagnostic("/linked/probe.txt", info)
 	if !deterministic || !strings.Contains(detail, "ancestor link") {
 		t.Fatalf("%v: %s", deterministic, detail)
 	}
@@ -61,7 +61,7 @@ func TestSnapshotScanDiagnosticCaseInsensitiveSpelling(t *testing.T) {
 			t.Skip("requires a case-insensitive filesystem")
 		}
 		repo := &Repo{DataPath: root}
-		detail, deterministic := repo.snapshotScanDiagnostic(path, info)
+		detail, deterministic, _ := repo.snapshotScanDiagnostic(path, info)
 		if !deterministic || !strings.Contains(detail, "same file identity verified") {
 			t.Fatalf("%v: %s", deterministic, detail)
 		}
@@ -107,7 +107,7 @@ func TestSnapshotScanDiagnosticDoesNotInferCaseAlias(t *testing.T) {
 		t.Fatal(err)
 	}
 	repo := &Repo{DataPath: root}
-	detail, deterministic := repo.snapshotScanDiagnostic("/probe.txt", second)
+	detail, deterministic, _ := repo.snapshotScanDiagnostic("/probe.txt", second)
 	if deterministic || strings.Contains(detail, "spelling discrepancy") {
 		t.Fatalf("distinct case-sensitive files were treated as aliases: %v %s", deterministic, detail)
 	}

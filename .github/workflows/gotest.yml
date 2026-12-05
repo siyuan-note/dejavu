@@ -17,3 +17,12 @@ jobs:
       - name: Run Unit tests
         run: |
           go test -coverprofile=covprofile -coverpkg="github.com/siyuan-note/dejavu" ./...
+  test-windows-case-rename:
+    name: Test Case-only Renames on Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+      - run: go test . -run '^TestSyncCaseOnlyRename$' -count=1

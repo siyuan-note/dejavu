@@ -617,6 +617,10 @@ func (repo *Repo) Checkout(id string, context map[string]interface{}) (upserts, 
 	if err = repo.preflightCheckout(upserts, removes, context); err != nil {
 		return
 	}
+	renames, err := repo.planCaseRenames(upserts, removes)
+	if err != nil {
+		return
+	}
 	defer gulu.File.RemoveEmptyDirs(repo.DataPath, removeEmptyDirExcludes...)
 
 	stage, mayHaveApplied = "apply files", true
@@ -628,9 +632,10 @@ func (repo *Repo) Checkout(id string, context map[string]interface{}) (upserts, 
 	total := len(removes)
 	eventbus.Publish(eventbus.EvtCheckoutRemoveFiles, context, total)
 	for i, f := range removes {
-		absPath := repo.absPath(f.Path)
-		if err = filelock.Remove(absPath); nil != err {
-			return
+		if renames.targets[f.Path] == "" {
+			if err = filelock.Remove(repo.absPath(f.Path)); nil != err {
+				return
+			}
 		}
 		eventbus.Publish(eventbus.EvtCheckoutRemoveFile, context, i+1, total)
 	}
@@ -1456,7 +1461,7 @@ func (repo *Repo) openFile(file *entity.File) (ret []byte, err error) {
 	return
 }
 
-func (repo *Repo) removeFiles(files []*entity.File, context map[string]interface{}, before ...map[string]*entity.File) (err error) {
+func (repo *Repo) removeFiles(files []*entity.File, renames caseRenamePlan, context map[string]interface{}, before map[string]*entity.File) (err error) {
 	total := len(files)
 	if 1 > total {
 		return
@@ -1470,27 +1475,25 @@ func (repo *Repo) removeFiles(files []*entity.File, context map[string]interface
 		if err = repo.checkoutCanceled(); err != nil {
 			return err
 		}
-		absPath := repo.absPath(file.Path)
-		if err = repo.rejectWorkspaceLink(file.Path); err != nil {
-			return
-		}
-		if len(before) > 0 {
+		if renames.targets[file.Path] == "" {
+			absPath := repo.absPath(file.Path)
+			if err = repo.rejectWorkspaceLink(file.Path); err != nil {
+				return
+			}
 			if _, statErr := os.Stat(absPath); errors.Is(statErr, os.ErrNotExist) {
 				continue
 			}
-		}
-		err = func() error {
-			filelock.Lock(absPath)
-			defer filelock.Unlock(absPath)
-			if len(before) > 0 {
-				if err := repo.checkAssetBefore(file.Path, before[0][file.Path]); err != nil {
+			err = func() error {
+				filelock.Lock(absPath)
+				defer filelock.Unlock(absPath)
+				if err := repo.checkAssetBefore(file.Path, before[file.Path]); err != nil {
 					return err
 				}
+				return os.Remove(absPath)
+			}()
+			if err != nil {
+				return
 			}
-			return os.Remove(absPath)
-		}()
-		if err != nil {
-			return
 		}
 		if repo.checkoutHooks.Removed != nil {
 			repo.checkoutHooks.Removed(file)
@@ -1681,12 +1684,13 @@ func (repo *Repo) checkoutFile(file *entity.File, checkoutDir string, count, tot
 		}
 	}
 	if len(before) != 0 {
-		if matches, matchErr := repo.alignMatchingFileTime(file); matchErr != nil {
+		prior := before[0]
+		if matches, matchErr := repo.alignMatchingFileTime(file, prior == nil || prior.Path != file.Path); matchErr != nil {
 			return matchErr
 		} else if matches {
 			return nil
 		}
-		if err = repo.checkAssetBefore(file.Path, before[0]); err != nil {
+		if err = repo.checkAssetBefore(file.Path, prior); err != nil {
 			return
 		}
 	}

@@ -834,6 +834,13 @@ func (repo *Repo) restoreFiles(mergeResult *MergeResult, base cloudSyncBase, con
 		return
 	}
 	before := filesByPath(files)
+	renames, err := repo.planCaseRenames(mergeResult.Upserts, mergeResult.Removes)
+	if err != nil {
+		return
+	}
+	for target, source := range renames.sources {
+		before[target] = before[source]
+	}
 	// 客户端保存完成后重新认证待替换和删除的源文件，保留传输期间产生的本地修改。
 	for _, file := range mergeResult.Upserts {
 		if matches, matchErr := repo.matchesAssetFile(file); matchErr != nil {
@@ -846,6 +853,9 @@ func (repo *Repo) restoreFiles(mergeResult *MergeResult, base cloudSyncBase, con
 		}
 	}
 	for _, file := range mergeResult.Removes {
+		if renames.targets[file.Path] != "" {
+			continue
+		}
 		if _, statErr := os.Stat(repo.absPath(file.Path)); errors.Is(statErr, os.ErrNotExist) {
 			continue
 		}
@@ -864,7 +874,7 @@ func (repo *Repo) restoreFiles(mergeResult *MergeResult, base cloudSyncBase, con
 		logging.LogErrorf("checkout files failed: %s", err)
 		return
 	}
-	err = repo.removeFiles(mergeResult.Removes, context, before)
+	err = repo.removeFiles(mergeResult.Removes, renames, context, before)
 	if nil != err {
 		logging.LogErrorf("remove files failed: %s", err)
 		return
