@@ -866,7 +866,7 @@ func (repo *Repo) restoreFiles(mergeResult *MergeResult, base cloudSyncBase, con
 	if err = repo.preflightCheckout(mergeResult.Upserts, mergeResult.Removes, context); err != nil {
 		return
 	}
-	if err = repo.checkCloudSyncBase(base, context); err != nil {
+	if err = repo.checkCloudSyncBase(base, context, "before-apply"); err != nil {
 		return
 	}
 	err = repo.checkoutFiles(mergeResult.Upserts, context, before)
@@ -1026,7 +1026,7 @@ func (repo *Repo) updateCloudIndexes(latest *entity.Index, trafficStat *TrafficS
 	trafficStat.APIPut++
 	logging.LogInfof("uploaded cloud ref [%s, id=%s]", cloudLatestRef, latest.ID)
 
-	if err = repo.checkCloudLease(); err != nil {
+	if err = repo.checkCloudLease("before-auxiliary-indexes"); err != nil {
 		// 主引用已成功提交，后续设备将使用自己的锁更新辅助信息。
 		logging.LogWarnf("cloud snapshot published, skip auxiliary indexes: %s", err)
 		return nil

@@ -351,7 +351,7 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 	if err = purgeContext.Err(); err != nil {
 		return nil, err
 	}
-	if err = repo.checkCloudLease(); err != nil {
+	if err = repo.checkCloudLease("before-purge"); err != nil {
 		return nil, err
 	}
 
@@ -498,7 +498,7 @@ func (repo *Repo) purgeIndexesV2(refIndexIDs map[string]bool, hasLatest bool) (e
 		return
 	}
 
-	if err = repo.checkCloudLease(); err != nil {
+	if err = repo.checkCloudLease("before-purge-index-publish"); err != nil {
 		return err
 	}
 	_, err = repo.cloud.UploadObject("indexes-v2.json", true)
@@ -1004,7 +1004,7 @@ func (repo *Repo) removeCloudObjects(objects []string) error {
 		if err := repo.checkoutCanceled(); err != nil {
 			return err
 		}
-		if err := repo.checkCloudLease(); err != nil {
+		if err := repo.checkCloudLease("before-cloud-object-removal"); err != nil {
 			return err
 		}
 		n := min(limit, len(objects))

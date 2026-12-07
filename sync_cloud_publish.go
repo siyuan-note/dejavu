@@ -7,6 +7,7 @@ import (
 
 	"github.com/siyuan-note/dejavu/cloud"
 	"github.com/siyuan-note/eventbus"
+	"github.com/siyuan-note/logging"
 )
 
 const cloudLatestRef = "refs/latest"
@@ -60,13 +61,15 @@ func (repo *Repo) readCloudSyncRef(context map[string]interface{}, versioned boo
 }
 
 // checkCloudSyncBase 在跨过下载、编辑确认或上传阶段后核对用于合并的云端版本。
-func (repo *Repo) checkCloudSyncBase(base cloudSyncBase, context map[string]interface{}) error {
+func (repo *Repo) checkCloudSyncBase(base cloudSyncBase, context map[string]interface{}, stage string) error {
 	if repo.isCloudS3() || repo.isCloudSiYuan() {
 		sequence := repo.getSeqNumLatest()
 		if sequence.err != nil {
 			return sequence.err
 		}
 		if sequence.number != base.sequence.number || sequence.id != base.sequence.id {
+			logging.LogWarnf("cloud sync validation failed [stage=%s, reason=sequence-changed, expected=%d, observed=%d, snapshot_changed=%t]",
+				stage, base.sequence.number, sequence.number, sequence.id != base.sequence.id)
 			return ErrCloudSyncChanged
 		}
 	}
@@ -75,27 +78,30 @@ func (repo *Repo) checkCloudSyncBase(base cloudSyncBase, context map[string]inte
 		return err
 	}
 	if ref != base.ref {
+		logging.LogWarnf("cloud sync validation failed [stage=%s, reason=reference-changed, existence_changed=%t, snapshot_changed=%t, etag_changed=%t]",
+			stage, ref.exists != base.ref.exists, ref.id != base.ref.id, ref.etag != base.ref.etag)
 		return ErrCloudSyncChanged
 	}
-	return repo.checkCloudLease()
+	return repo.checkCloudLease(stage)
 }
 
 func (repo *Repo) publishCloudSyncRef(base cloudSyncBase, id string, localRef bool, context map[string]interface{}) (int64, error) {
 	eventbus.Publish(eventbus.EvtCloudBeforeUploadRef, context, cloudLatestRef)
-	if err := repo.checkCloudSyncBase(base, context); err != nil {
+	if err := repo.checkCloudSyncBase(base, context, "before-publish"); err != nil {
 		return 0, err
 	}
 	data := []byte(id)
 	if backend, ok := repo.cloud.(conditionalCloudRef); ok {
 		length, err := backend.UploadBytesIfUnchanged(cloudLatestRef, data, base.ref.etag, base.ref.exists)
 		if errors.Is(err, cloud.ErrCloudObjectChanged) {
+			logging.LogWarnf("cloud sync validation failed [stage=publish, reason=conditional-write-conflict]")
 			return 0, ErrCloudSyncChanged
 		}
 		if !errors.Is(err, cloud.ErrCloudConditionalWriteUnsupported) {
 			return length, err
 		}
 		// 服务不支持条件 PUT 时，重试前再次核对用于合并的版本和锁。
-		if err = repo.checkCloudSyncBase(base, context); err != nil {
+		if err = repo.checkCloudSyncBase(base, context, "before-fallback-publish"); err != nil {
 			return 0, err
 		}
 	}
@@ -114,7 +120,11 @@ func (repo *Repo) publishCloudSyncRef(base cloudSyncBase, id string, localRef bo
 		return length, err
 	}
 	if !bytes.Equal(data, got) {
+		readbackID := strings.TrimSpace(string(got))
+		matchesPrevious := base.ref.exists && base.ref.id != id && readbackID == base.ref.id
+		logging.LogWarnf("cloud sync validation failed [stage=after-publish, reason=reference-readback-mismatch, matches_previous_snapshot=%t, matches_uploaded_snapshot=%t]",
+			matchesPrevious, readbackID == id)
 		return length, ErrCloudSyncChanged
 	}
-	return length, repo.checkCloudLease()
+	return length, repo.checkCloudLease("after-publish")
 }

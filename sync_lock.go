@@ -95,7 +95,7 @@ func (repo *Repo) unlockCloud(context map[string]interface{}) {
 	var err error
 	for i := 0; i < 3; i++ {
 		eventbus.Publish(eventbus.EvtCloudUnlock, context)
-		if err = repo.checkCloudLock(lease.record); err != nil {
+		if err = repo.checkCloudLock(lease.record, "release-lock"); err != nil {
 			if errors.Is(err, ErrCloudSyncChanged) {
 				return
 			}
@@ -168,7 +168,7 @@ func (repo *Repo) renewCloudLock(lease *cloudSyncLease) error {
 	defer lease.mu.Unlock()
 	next := lease.record
 	next.Time = time.Now().UnixMilli()
-	if err := repo.checkCloudLock(lease.record); err != nil {
+	if err := repo.checkCloudLock(lease.record, "renew-lock"); err != nil {
 		return err
 	}
 	if err := repo.uploadCloudLock(next); err != nil {
@@ -178,28 +178,37 @@ func (repo *Repo) renewCloudLock(lease *cloudSyncLease) error {
 	return nil
 }
 
-func (repo *Repo) checkCloudLease() error {
+func (repo *Repo) checkCloudLease(stage string) error {
 	lease := repo.cloudLease
 	if lease == nil {
+		logging.LogWarnf("cloud sync validation failed [stage=%s, reason=local-lease-missing]", stage)
 		return ErrCloudSyncChanged
 	}
 	lease.mu.Lock()
 	defer lease.mu.Unlock()
-	return repo.checkCloudLock(lease.record)
+	return repo.checkCloudLock(lease.record, stage)
 }
 
-func (repo *Repo) checkCloudLock(record cloudLockRecord) error {
+func (repo *Repo) checkCloudLock(record cloudLockRecord, stage string) error {
 	if record.expired() {
+		logging.LogWarnf("cloud sync validation failed [stage=%s, reason=lease-expired]", stage)
 		return ErrCloudSyncChanged
 	}
 	current, err := repo.readCloudLock()
 	if errors.Is(err, cloud.ErrCloudObjectNotFound) {
+		logging.LogWarnf("cloud sync validation failed [stage=%s, reason=cloud-lock-missing]", stage)
 		return ErrCloudSyncChanged
 	}
 	if err != nil {
 		return err
 	}
-	if current != record || record.expired() {
+	if current != record {
+		logging.LogWarnf("cloud sync validation failed [stage=%s, reason=cloud-lock-changed, same_device=%t, same_lease=%t, older_timestamp=%t]",
+			stage, current.DeviceID == record.DeviceID, current.LeaseID == record.LeaseID, current.Time < record.Time)
+		return ErrCloudSyncChanged
+	}
+	if record.expired() {
+		logging.LogWarnf("cloud sync validation failed [stage=%s, reason=lease-expired-during-read]", stage)
 		return ErrCloudSyncChanged
 	}
 	return nil

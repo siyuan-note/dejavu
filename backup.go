@@ -269,7 +269,7 @@ func (repo *Repo) uploadTagIndex(tag, id string, context map[string]interface{})
 	uploadBytes += length
 	apiPut++
 
-	if err = repo.checkCloudLease(); err != nil {
+	if err = repo.checkCloudLease("before-tag-publish"); err != nil {
 		return
 	}
 	// 上传标签

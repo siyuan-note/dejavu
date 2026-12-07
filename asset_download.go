@@ -889,7 +889,7 @@ func (repo *Repo) finishAssetSync(merge *MergeResult, localChanged, publish bool
 			return err
 		}
 	}
-	if err = repo.checkCloudSyncBase(base, context); err != nil {
+	if err = repo.checkCloudSyncBase(base, context, "before-asset-sync-state"); err != nil {
 		return err
 	}
 	repo.assetDownloads.state.Pending = pending
