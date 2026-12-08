@@ -18,6 +18,7 @@ package cloud
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"path"
@@ -182,18 +183,34 @@ func (siyuan *SiYuan) DownloadObject(filePath string) (ret []byte, err error) {
 }
 
 func (siyuan *SiYuan) DownloadObjectIfChanged(filePath, etag string) ([]byte, string, bool, error) {
-	return siyuan.downloadObjectIfChanged(filePath, etag, false)
+	return siyuan.downloadObjectIfChanged(siyuan.Context(), filePath, etag, false, false)
+}
+
+// DownloadObjectWithContext 在指定取消范围内执行一次下载。
+func (siyuan *SiYuan) DownloadObjectWithContext(ctx context.Context, filePath string) ([]byte, error) {
+	data, _, _, err := siyuan.downloadObjectIfChanged(ctx, filePath, "", false, true)
+	return data, err
 }
 
 // DownloadPublishedSyncRef 回读已尝试发布的同步引用并记录下载链路的响应信息。
 func (siyuan *SiYuan) DownloadPublishedSyncRef() ([]byte, error) {
-	data, _, _, err := siyuan.downloadObjectIfChanged(siyuanSyncLatestRef, "", true)
+	data, _, _, err := siyuan.downloadObjectIfChanged(siyuan.Context(), siyuanSyncLatestRef, "", true, false)
 	return data, err
 }
 
-func (siyuan *SiYuan) downloadObjectIfChanged(filePath, etag string, traceReadback bool) ([]byte, string, bool, error) {
+// DownloadPublishedSyncRefWithContext 在指定取消范围内执行一次发布回读。
+func (siyuan *SiYuan) DownloadPublishedSyncRefWithContext(ctx context.Context) ([]byte, error) {
+	data, _, _, err := siyuan.downloadObjectIfChanged(ctx, siyuanSyncLatestRef, "", true, true)
+	return data, err
+}
+
+func (siyuan *SiYuan) downloadObjectIfChanged(ctx context.Context, filePath, etag string, traceReadback, singleAttempt bool) ([]byte, string, bool, error) {
 	key := path.Join("siyuan", siyuan.Conf.UserID, "repo", siyuan.Conf.Dir, filePath)
-	request := httpclient.NewCloudFileRequest2m().SetContext(siyuan.Context())
+	request := httpclient.NewCloudFileRequest2m().SetContext(ctx)
+	if singleAttempt {
+		// 重读阶段由调用方控制时限，底层重试间隔不会随上下文取消。
+		request.SetRetryCount(0)
+	}
 	if etag != "" {
 		request.SetHeader("If-None-Match", etag)
 	}

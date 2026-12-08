@@ -95,7 +95,7 @@ func (repo *Repo) unlockCloud(context map[string]interface{}) {
 	var err error
 	for i := 0; i < 3; i++ {
 		eventbus.Publish(eventbus.EvtCloudUnlock, context)
-		if err = repo.checkCloudLock(lease.record, "release-lock"); err != nil {
+		if err = checkCloudLock(lease.record, "release-lock", repo.readCloudLock); err != nil {
 			if errors.Is(err, ErrCloudSyncChanged) {
 				return
 			}
@@ -168,7 +168,7 @@ func (repo *Repo) renewCloudLock(lease *cloudSyncLease) error {
 	defer lease.mu.Unlock()
 	next := lease.record
 	next.Time = time.Now().UnixMilli()
-	if err := repo.checkCloudLock(lease.record, "renew-lock"); err != nil {
+	if err := checkCloudLock(lease.record, "renew-lock", repo.readCloudLock); err != nil {
 		return err
 	}
 	if err := repo.uploadCloudLock(next); err != nil {
@@ -186,15 +186,29 @@ func (repo *Repo) checkCloudLease(stage string) error {
 	}
 	lease.mu.Lock()
 	defer lease.mu.Unlock()
-	return repo.checkCloudLock(lease.record, stage)
+	return checkCloudLock(lease.record, stage, repo.readCloudLock)
 }
 
-func (repo *Repo) checkCloudLock(record cloudLockRecord, stage string) error {
+// checkSiYuanReadbackLease 用回读时限校验云端锁，锁正在续期时结束本轮回读。
+func (repo *Repo) checkSiYuanReadbackLease(ctx stdcontext.Context, backend *cloud.SiYuan, stage string) error {
+	lease := repo.cloudLease
+	if lease == nil || !lease.mu.TryLock() {
+		logging.LogWarnf("cloud sync validation failed [stage=%s, reason=local-lease-unavailable]", stage)
+		return ErrCloudSyncChanged
+	}
+	defer lease.mu.Unlock()
+	return checkCloudLock(lease.record, stage, func() (cloudLockRecord, error) {
+		data, err := backend.DownloadObjectWithContext(ctx, lockSyncKey)
+		return decodeCloudLock(data, err)
+	})
+}
+
+func checkCloudLock(record cloudLockRecord, stage string, readLock func() (cloudLockRecord, error)) error {
 	if record.expired() {
 		logging.LogWarnf("cloud sync validation failed [stage=%s, reason=lease-expired]", stage)
 		return ErrCloudSyncChanged
 	}
-	current, err := repo.readCloudLock()
+	current, err := readLock()
 	if errors.Is(err, cloud.ErrCloudObjectNotFound) {
 		logging.LogWarnf("cloud sync validation failed [stage=%s, reason=cloud-lock-missing]", stage)
 		return ErrCloudSyncChanged
@@ -238,12 +252,17 @@ func (repo *Repo) lockCloud(currentDeviceID string, context map[string]interface
 	return nil
 }
 
-func (repo *Repo) readCloudLock() (record cloudLockRecord, err error) {
+func (repo *Repo) readCloudLock() (cloudLockRecord, error) {
 	data, err := repo.cloud.DownloadObject(lockSyncKey)
+	return decodeCloudLock(data, err)
+}
+
+func decodeCloudLock(data []byte, err error) (cloudLockRecord, error) {
+	var record cloudLockRecord
 	if err != nil {
 		return record, err
 	}
-	if err = gulu.JSON.UnmarshalJSON(data, &record); err != nil {
+	if err := gulu.JSON.UnmarshalJSON(data, &record); err != nil {
 		logging.LogErrorf("unmarshal lock sync failed: %s", err)
 		return record, err
 	}

@@ -1,9 +1,10 @@
 package dejavu
 
 import (
-	"bytes"
+	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/siyuan-note/dejavu/cloud"
 	"github.com/siyuan-note/eventbus"
@@ -11,6 +12,7 @@ import (
 )
 
 const cloudLatestRef = "refs/latest"
+const siYuanReadbackRetryTimeout = 2 * time.Second
 
 type cloudSyncRef struct {
 	id     string
@@ -115,21 +117,83 @@ func (repo *Repo) publishCloudSyncRef(base cloudSyncBase, id string, localRef bo
 	if err != nil {
 		return length, err
 	}
+	return length, repo.verifyPublishedCloudSyncRef(base.ref, id)
+}
+
+func (repo *Repo) verifyPublishedCloudSyncRef(base cloudSyncRef, id string) error {
 	var got []byte
-	if backend, ok := repo.cloud.(*cloud.SiYuan); ok {
+	var err error
+	backend, isSiYuan := repo.cloud.(*cloud.SiYuan)
+	if isSiYuan {
 		got, err = backend.DownloadPublishedSyncRef()
 	} else {
 		got, err = repo.cloud.DownloadObject(cloudLatestRef)
 	}
 	if err != nil {
-		return length, err
+		return err
 	}
-	if !bytes.Equal(data, got) {
-		readbackID := strings.TrimSpace(string(got))
-		matchesPrevious := base.ref.exists && base.ref.id != id && readbackID == base.ref.id
-		logging.LogWarnf("cloud sync validation failed [stage=after-publish, reason=reference-readback-mismatch, matches_previous_snapshot=%t, matches_uploaded_snapshot=%t]",
-			matchesPrevious, readbackID == id)
-		return length, ErrCloudSyncChanged
+	if string(got) == id {
+		return repo.checkCloudLease("after-publish")
 	}
-	return length, repo.checkCloudLease("after-publish")
+	if isSiYuan && matchesPreviousSyncRef(base, id, got) {
+		return repo.retryPublishedSiYuanSyncRef(backend, base, id)
+	}
+	return cloudSyncReadbackMismatch(base, id, got)
+}
+
+func matchesPreviousSyncRef(base cloudSyncRef, id string, got []byte) bool {
+	return base.exists && base.id != "" && base.id != id && strings.TrimSpace(string(got)) == base.id
+}
+
+func cloudSyncReadbackMismatch(base cloudSyncRef, id string, got []byte) error {
+	logging.LogWarnf("cloud sync validation failed [stage=after-publish, reason=reference-readback-mismatch, matches_previous_snapshot=%t, matches_uploaded_snapshot=%t]",
+		matchesPreviousSyncRef(base, id, got), strings.TrimSpace(string(got)) == id)
+	return ErrCloudSyncChanged
+}
+
+// retryPublishedSiYuanSyncRef 在旧引用短暂可见时重读，所有回读与锁检查共用一个时限。
+func (repo *Repo) retryPublishedSiYuanSyncRef(backend *cloud.SiYuan, base cloudSyncRef, id string) (err error) {
+	parent := backend.Context()
+	ctx, cancel := context.WithTimeout(parent, siYuanReadbackRetryTimeout)
+	defer cancel()
+	defer func() {
+		if parentErr := parent.Err(); parentErr != nil {
+			err = parentErr
+		} else if ctx.Err() != nil {
+			logging.LogWarnf("cloud sync validation failed [stage=after-publish, reason=reference-readback-retry-timeout]")
+			err = ErrCloudSyncChanged
+		}
+	}()
+
+	started := time.Now()
+	offsets := [...]time.Duration{100 * time.Millisecond, 250 * time.Millisecond, 500 * time.Millisecond}
+	for attempt, offset := range offsets {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Until(started.Add(offset))):
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := repo.checkSiYuanReadbackLease(ctx, backend, "before-readback-retry"); err != nil {
+			return err
+		}
+		got, err := backend.DownloadPublishedSyncRefWithContext(ctx)
+		if err != nil {
+			return err
+		}
+		if string(got) == id {
+			if err := repo.checkSiYuanReadbackLease(ctx, backend, "after-publish"); err != nil {
+				return err
+			}
+			logging.LogInfof("SiYuan sync ref readback recovered [retries=%d, elapsed=%s]", attempt+1, time.Since(started))
+			return nil
+		}
+		if !matchesPreviousSyncRef(base, id, got) {
+			return cloudSyncReadbackMismatch(base, id, got)
+		}
+	}
+	logging.LogWarnf("cloud sync validation failed [stage=after-publish, reason=reference-readback-retries-exhausted]")
+	return ErrCloudSyncChanged
 }
