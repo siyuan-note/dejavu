@@ -70,9 +70,10 @@ func (siyuan *SiYuan) UploadObject(filePath string, overwrite bool) (length int6
 		uploadToken = scopeUploadToken
 	}
 
-	formUploader := storage.NewFormUploader(&storage.Config{UseHTTPS: true})
+	formUploader, trace := newSiYuanFormUploader(filePath)
 	ret := storage.PutRet{}
 	err = formUploader.PutFile(siyuan.Context(), &ret, uploadToken, key, absFilePath, nil)
+	trace.logResult(ret, overwrite, err)
 	if nil != err {
 		if msg := fmt.Sprintf("%s", err); strings.Contains(msg, "file exists") {
 			err = nil
@@ -89,7 +90,9 @@ func (siyuan *SiYuan) UploadObject(filePath string, overwrite bool) (length int6
 		}
 
 		time.Sleep(1 * time.Second)
+		ret = storage.PutRet{}
 		err = formUploader.PutFile(siyuan.Context(), &ret, uploadToken, key, absFilePath, nil)
+		trace.logResult(ret, overwrite, err)
 		if nil != err {
 			if msg := fmt.Sprintf("%s", err); strings.Contains(msg, "file exists") {
 				err = nil
@@ -127,9 +130,10 @@ func (siyuan *SiYuan) UploadBytes(filePath string, data []byte, overwrite bool) 
 		uploadToken = scopeUploadToken
 	}
 
-	formUploader := storage.NewFormUploader(&storage.Config{UseHTTPS: true})
+	formUploader, trace := newSiYuanFormUploader(filePath)
 	ret := storage.PutRet{}
 	err = formUploader.Put(siyuan.Context(), &ret, uploadToken, key, bytes.NewReader(data), length, &storage.PutExtra{})
+	trace.logResult(ret, overwrite, err)
 	if nil != err {
 		if msg := fmt.Sprintf("%s", err); strings.Contains(msg, "file exists") {
 			err = nil
@@ -146,7 +150,9 @@ func (siyuan *SiYuan) UploadBytes(filePath string, data []byte, overwrite bool) 
 		}
 
 		time.Sleep(1 * time.Second)
+		ret = storage.PutRet{}
 		err = formUploader.Put(siyuan.Context(), &ret, uploadToken, key, bytes.NewReader(data), length, &storage.PutExtra{})
+		trace.logResult(ret, overwrite, err)
 		if nil != err {
 			if msg := fmt.Sprintf("%s", err); strings.Contains(msg, "file exists") {
 				err = nil
@@ -176,14 +182,29 @@ func (siyuan *SiYuan) DownloadObject(filePath string) (ret []byte, err error) {
 }
 
 func (siyuan *SiYuan) DownloadObjectIfChanged(filePath, etag string) ([]byte, string, bool, error) {
+	return siyuan.downloadObjectIfChanged(filePath, etag, false)
+}
+
+// DownloadPublishedSyncRef 回读已尝试发布的同步引用并记录下载链路的响应信息。
+func (siyuan *SiYuan) DownloadPublishedSyncRef() ([]byte, error) {
+	data, _, _, err := siyuan.downloadObjectIfChanged(siyuanSyncLatestRef, "", true)
+	return data, err
+}
+
+func (siyuan *SiYuan) downloadObjectIfChanged(filePath, etag string, traceReadback bool) ([]byte, string, bool, error) {
 	key := path.Join("siyuan", siyuan.Conf.UserID, "repo", siyuan.Conf.Dir, filePath)
 	request := httpclient.NewCloudFileRequest2m().SetContext(siyuan.Context())
 	if etag != "" {
 		request.SetHeader("If-None-Match", etag)
 	}
+	started := time.Now()
 	resp, err := request.Get(siyuan.Endpoint + key)
 	if err != nil {
 		return nil, "", false, fmt.Errorf("download object [%s] failed: %w", key, err)
+	}
+	if traceReadback {
+		logging.LogInfof("SiYuan sync ref readback [status=%d, request_id=%q, age=%q, etag=%q, elapsed=%s]",
+			resp.StatusCode, resp.Header.Get("X-Reqid"), resp.Header.Get("Age"), resp.Header.Get("ETag"), time.Since(started))
 	}
 	switch resp.StatusCode {
 	case 304:

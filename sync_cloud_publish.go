@@ -115,7 +115,12 @@ func (repo *Repo) publishCloudSyncRef(base cloudSyncBase, id string, localRef bo
 	if err != nil {
 		return length, err
 	}
-	got, err := repo.cloud.DownloadObject(cloudLatestRef)
+	var got []byte
+	if backend, ok := repo.cloud.(*cloud.SiYuan); ok {
+		got, err = backend.DownloadPublishedSyncRef()
+	} else {
+		got, err = repo.cloud.DownloadObject(cloudLatestRef)
+	}
 	if err != nil {
 		return length, err
 	}
