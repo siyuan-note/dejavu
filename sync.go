@@ -2511,6 +2511,11 @@ func (repo *Repo) CreateCloudRepo(name string) (err error) {
 	lock.Lock()
 	defer lock.Unlock()
 
+	// 思源云在服务端创建目录。预先写入 lock-sync 会让尚未创建的当前目录出现在目录列表中。
+	if backend, ok := repo.cloud.(*cloud.SiYuan); ok {
+		return backend.CreateRepo(name)
+	}
+
 	context := map[string]interface{}{eventbus.CtxPushMsg: eventbus.CtxPushMsgToStatusBar}
 	err = repo.tryLockCloud("create", context)
 	if nil != err {

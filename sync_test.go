@@ -17,6 +17,7 @@
 package dejavu
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -74,6 +75,59 @@ func TestSync(t *testing.T) {
 	}
 	_ = mergeResult
 	_ = trafficStat
+}
+
+func TestCreateSiYuanCloudRepoDoesNotAcquireSyncLock(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code int
+		msg  string
+	}{
+		{name: "main"},
+		{name: "other"},
+		{name: "existing", code: 2, msg: "Cloud repo name already exists"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if r.Method != http.MethodPost || r.URL.Path != "/apis/siyuan/dejavu/createRepo" {
+					t.Errorf("unexpected request before directory creation: %s %s", r.Method, r.URL.Path)
+					http.Error(w, "unexpected request", http.StatusBadRequest)
+					return
+				}
+				var request struct {
+					Name string `json:"name"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Name != tc.name {
+					t.Errorf("create request name=%q, error=%v", request.Name, err)
+					http.Error(w, "invalid request", http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": tc.code, "msg": tc.msg})
+			}))
+			t.Cleanup(server.Close)
+			repo := &Repo{cloud: &cloud.SiYuan{BaseCloud: &cloud.BaseCloud{Conf: &cloud.Conf{
+				Dir:      "main",
+				UserID:   "test-user",
+				RepoPath: t.TempDir(),
+				Server:   server.URL,
+				Endpoint: server.URL + "/",
+			}}}}
+			err := repo.CreateCloudRepo(tc.name)
+			if tc.msg == "" {
+				if err != nil {
+					t.Fatalf("create directory: %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.msg) {
+				t.Fatalf("create error=%v, want %q", err, tc.msg)
+			}
+			if got := requests.Load(); got != 1 {
+				t.Fatalf("sent %d requests, want only the create request", got)
+			}
+		})
+	}
 }
 
 func TestSyncCloudLockFastPath(t *testing.T) {
