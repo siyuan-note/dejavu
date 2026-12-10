@@ -426,8 +426,8 @@ func (local *Local) getNotFound(keys []string) (ret []string, err error) {
 		return
 	}
 	for _, key := range keys {
-		_, statErr := os.Stat(key)
-		if os.IsNotExist(statErr) {
+		info, statErr := os.Stat(key)
+		if statErr != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
 			ret = append(ret, key)
 		}
 	}

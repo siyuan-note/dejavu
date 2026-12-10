@@ -117,7 +117,7 @@ type Cloud interface {
 	// GetRefsFiles 用于获取所有引用索引中的文件 ID 列表 fileIDs。
 	GetRefsFiles() (fileIDs []string, refs []*Ref, err error)
 
-	// GetChunks 用于获取 checkChunkIDs 中不存在的分块 ID 列表 chunkIDs。
+	// GetChunks 返回云端未确认存在的对象 ID。文件记录和分块使用同一个对象目录。
 	GetChunks(checkChunkIDs []string) (chunkIDs []string, err error)
 
 	// GetStat 用于获取统计信息 stat。

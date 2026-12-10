@@ -35,6 +35,7 @@ import (
 	"github.com/siyuan-note/dejavu/util"
 	"github.com/siyuan-note/logging"
 	"github.com/studio-b12/gowebdav"
+	"golang.org/x/sync/errgroup"
 )
 
 // WebDAV 描述了 WebDAV 云端存储服务实现。
@@ -379,10 +380,7 @@ func (webdav *WebDAV) GetChunks(checkChunkIDs []string) (chunkIDs []string, err 
 		keys = append(keys, key)
 	}
 
-	notFound, err := webdav.getNotFound(keys)
-	if nil != err {
-		return
-	}
+	notFound := webdav.getNotFound(keys)
 
 	var notFoundChunkIDs []string
 	for _, key := range notFound {
@@ -525,18 +523,38 @@ func (webdav *WebDAV) repoLatest(repoDir string) (id string, err error) {
 	return
 }
 
-func (webdav *WebDAV) getNotFound(keys []string) (ret []string, err error) {
-	if 1 > len(keys) {
-		return
+func (webdav *WebDAV) getNotFound(keys []string) []string {
+	missing, unchecked := missingByObjectListing(keys, webdav.GetConcurrentReqs(), webdav.listObjectDirectory)
+	var stats errgroup.Group
+	stats.SetLimit(webdav.GetConcurrentReqs())
+	var mu sync.Mutex
+	for _, key := range unchecked {
+		stats.Go(func() error {
+			info, err := webdav.Client.Stat(key)
+			if err != nil || info == nil || info.IsDir() || info.Size() <= 0 {
+				mu.Lock()
+				missing = append(missing, key)
+				mu.Unlock()
+			}
+			return nil
+		})
 	}
-	for _, key := range keys {
-		_, statErr := webdav.Client.Stat(key)
-		statErr = webdav.parseErr(statErr)
-		if ErrCloudObjectNotFound == statErr {
-			ret = append(ret, key)
+	_ = stats.Wait()
+	return missing
+}
+
+func (webdav *WebDAV) listObjectDirectory(prefix string) (map[string]bool, bool) {
+	entries, err := webdav.Client.ReadDir(prefix)
+	if err != nil {
+		return nil, errors.Is(webdav.parseErr(err), ErrCloudObjectNotFound)
+	}
+	exists := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() && entry.Size() > 0 {
+			exists[prefix+entry.Name()] = true
 		}
 	}
-	return
+	return exists, true
 }
 
 func (webdav *WebDAV) repoIndex(repoDir, id string) (ret *entity.Index, err error) {

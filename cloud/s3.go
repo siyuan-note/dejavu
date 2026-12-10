@@ -26,6 +26,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -257,7 +258,7 @@ func (s3 *S3) GetChunks(checkChunkIDs []string) (chunkIDs []string, err error) {
 		keys = append(keys, key)
 	}
 
-	notFound, err := s3.getNotFound(keys)
+	notFound, err := s3.missingObjectKeys(keys, repoObjects+"/")
 	if nil != err {
 		return
 	}
@@ -520,7 +521,7 @@ func (s3 *S3) statFile(key string) (info *objectInfo, err error) {
 		logging.LogWarnf("stat file [%s] header is nil", key)
 		return
 	}
-	info.Size = *header.ContentLength
+	info.Size = aws.ToInt64(header.ContentLength)
 	if 1 > info.Size {
 		logging.LogWarnf("stat file [%s] size is [%d]", key, info.Size)
 	}
@@ -531,6 +532,39 @@ func (s3 *S3) statFile(key string) (info *objectInfo, err error) {
 	}
 	info.Updated = updated
 	return
+}
+
+func (s3 *S3) missingObjectKeys(keys []string, root string) ([]string, error) {
+	const minimumRootListKeys = 32
+	if len(keys) >= minimumRootListKeys {
+		// 首次上传和分散的小批重试可用一页列表确认，未覆盖的对象再按分片查找。
+		existing, complete := s3.listObjectPage(root)
+		keys = slices.DeleteFunc(keys, func(key string) bool { return existing[key] })
+		if complete {
+			return keys, nil
+		}
+	}
+	missing, unchecked := missingByObjectListing(keys, s3.GetConcurrentReqs(), s3.listObjectPage)
+	remaining, err := s3.getNotFound(unchecked)
+	return append(missing, remaining...), err
+}
+
+func (s3 *S3) listObjectPage(prefix string) (map[string]bool, bool) {
+	ctx, cancel := context.WithTimeout(s3.Context(), time.Duration(s3.S3.Timeout)*time.Second)
+	defer cancel()
+	out, err := s3.getService().ListObjects(ctx, &as3.ListObjectsInput{
+		Bucket: &s3.Conf.S3.Bucket, Prefix: &prefix, MaxKeys: aws.Int32(1000),
+	})
+	if err != nil || out == nil {
+		return nil, false
+	}
+	exists := make(map[string]bool, len(out.Contents))
+	for _, item := range out.Contents {
+		if item.Key != nil && aws.ToInt64(item.Size) > 0 {
+			exists[*item.Key] = true
+		}
+	}
+	return exists, !aws.ToBool(out.IsTruncated)
 }
 
 func (s3 *S3) getNotFound(keys []string) (ret []string, err error) {
@@ -549,7 +583,7 @@ func (s3 *S3) getNotFound(keys []string) (ret []string, err error) {
 		defer waitGroup.Done()
 		key := arg.(string)
 		info, statErr := s3.statFile(key)
-		if nil == info || nil != statErr {
+		if nil == info || nil != statErr || info.Size <= 0 {
 			resultLock.Lock()
 			ret = append(ret, key)
 			resultLock.Unlock()

@@ -43,6 +43,7 @@ import (
 	"github.com/siyuan-note/eventbus"
 	"github.com/siyuan-note/filelock"
 	"github.com/siyuan-note/logging"
+	"golang.org/x/sync/errgroup"
 )
 
 var (
@@ -1855,7 +1856,7 @@ func (repo *Repo) getChunks(files []*entity.File) (chunkIDs []string) {
 	return
 }
 
-func (repo *Repo) localUpsertChunkIDs(localFiles []*entity.File, cloudChunkIDs []string) (ret []string, err error) {
+func (repo *Repo) localUpsertChunkIDs(localFiles []*entity.File, cloudChunkIDs []string) (ret []string) {
 	chunks := map[string]bool{}
 	for _, file := range localFiles {
 		//logging.LogInfof("upsert file [%s, %s, %s] chunk [%s]",
@@ -1920,56 +1921,127 @@ func (repo *Repo) UpdateLatestSync(index *entity.Index) (err error) {
 }
 
 func (repo *Repo) uploadCloud(context map[string]interface{},
-	latest, cloudLatest *entity.Index, cloudChunkIDs []string, trafficStat *TrafficStat) (err error) {
-	// 计算待上传云端的本地变更文件
-	upsertFiles, err := repo.localUpsertFiles(latest, cloudLatest)
-	if nil != err {
+	latest, cloudLatest *entity.Index, cloudChunkIDs []string, trafficStat *TrafficStat) error {
+	upserts, err := repo.localUpsertFiles(latest, cloudLatest)
+	if err != nil {
 		logging.LogErrorf("get local upsert files failed: %s", err)
-		return
+		return err
+	}
+	return repo.uploadSyncObjects(upserts, cloudChunkIDs, trafficStat, context)
+}
+
+func (repo *Repo) uploadSyncObjects(upserts []*entity.File, cloudChunkIDs []string, trafficStat *TrafficStat, context map[string]interface{}) error {
+	if len(upserts) == 0 {
+		return nil
+	}
+	chunkIDs := repo.localUpsertChunkIDs(upserts, cloudChunkIDs)
+	objectIDs := make([]string, 0, len(upserts)+len(chunkIDs))
+	objectIDs = append(objectIDs, chunkIDs...)
+	legacy := make([]bool, len(upserts))
+	for i, file := range upserts {
+		legacy[i] = file.ID != file.ContentID()
+		if !legacy[i] {
+			objectIDs = append(objectIDs, file.ID)
+		}
 	}
 
-	if 1 > len(upsertFiles) {
-		return
+	missing := make(map[string]bool, len(objectIDs))
+	if len(objectIDs) > 0 {
+		// 当前快照之外的对象可能仍在云端，例如上次发布失败或旧快照仍引用该对象。
+		missingIDs, err := repo.cloud.GetChunks(objectIDs)
+		if canceled := repo.checkoutCanceled(); canceled != nil {
+			return canceled
+		}
+		if err != nil {
+			if !errors.Is(err, cloud.ErrUnsupported) {
+				logging.LogWarnf("check cloud sync objects failed: %s", err)
+			}
+			missingIDs = objectIDs
+		} else if repo.isCloudSiYuan() {
+			trafficStat.APIGet++
+		} else {
+			trafficStat.APIGet += len(objectIDs)
+		}
+		for _, id := range missingIDs {
+			missing[id] = true
+		}
 	}
+
+	files := make([]*entity.File, len(upserts))
+	var checks errgroup.Group
+	checks.SetLimit(max(1, repo.cloud.GetConcurrentReqs()))
+	for i, file := range upserts {
+		if !legacy[i] {
+			if missing[file.ID] {
+				files[i] = file
+			}
+			continue
+		}
+		trafficStat.APIGet++
+		checks.Go(func() error {
+			absent, err := repo.checkLegacySyncUpload(file)
+			if absent {
+				files[i] = file
+			}
+			return err
+		})
+	}
+	if err := checks.Wait(); err != nil {
+		return err
+	}
+	files = slices.DeleteFunc(files, func(file *entity.File) bool { return file == nil })
+	chunkIDs = slices.DeleteFunc(chunkIDs, func(id string) bool { return !missing[id] })
 	if repo.assetDownloads != nil {
-		for _, file := range upsertFiles {
-			if err = repo.ensureFileChunks(file, context); err != nil {
-				return
+		for _, file := range upserts {
+			if slices.ContainsFunc(file.Chunks, func(id string) bool { return missing[id] }) {
+				if err := repo.ensureFileChunks(file, context); err != nil {
+					return err
+				}
 			}
 		}
 	}
 
-	// 计算待上传云端的分块
-	upsertChunkIDs, err := repo.localUpsertChunkIDs(upsertFiles, cloudChunkIDs)
-	if nil != err {
-		logging.LogErrorf("get local upsert chunk ids failed: %s", err)
-		return
-	}
-
-	// 上传分块
-	length, err := repo.uploadChunks(upsertChunkIDs, context)
-	if nil != err {
+	length, err := repo.uploadChunks(chunkIDs, context)
+	if err != nil {
 		logging.LogErrorf("upload chunks failed: %s", err)
-		return
+		return err
 	}
-	trafficStat.m.Lock()
-	trafficStat.UploadChunkCount += len(upsertChunkIDs)
+	trafficStat.UploadChunkCount += len(chunkIDs)
 	trafficStat.UploadBytes += length
-	trafficStat.APIPut += len(upsertChunkIDs)
-	trafficStat.m.Unlock()
+	trafficStat.APIPut += len(chunkIDs)
 
-	// 上传文件
-	length, err = repo.uploadFiles(upsertFiles, context)
-	if nil != err {
+	length, err = repo.uploadFiles(files, context)
+	if err != nil {
 		logging.LogErrorf("upload files failed: %s", err)
-		return
+		return err
 	}
-	trafficStat.m.Lock()
-	trafficStat.UploadFileCount += len(upsertFiles)
+	trafficStat.UploadFileCount += len(files)
 	trafficStat.UploadBytes += length
-	trafficStat.APIPut += len(upsertFiles)
-	trafficStat.m.Unlock()
-	return
+	trafficStat.APIPut += len(files)
+	return nil
+}
+
+// 旧文件 ID 可能对应不同版本；校验已有记录以保留历史快照。
+func (repo *Repo) checkLegacySyncUpload(file *entity.File) (bool, error) {
+	key, err := objectKey(file.ID)
+	if err != nil {
+		return false, err
+	}
+	data, err := repo.downloadCloudObject(key)
+	if errors.Is(err, cloud.ErrCloudObjectNotFound) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	remote, err := decodeCloudFile(file.ID, data)
+	if err != nil {
+		return false, err
+	}
+	if !equalSyncFileVersion(file, remote) {
+		return false, fmt.Errorf("%w: different history at cloud file [%s]", ErrRepoFatal, file.ID)
+	}
+	return false, nil
 }
 
 func (repo *Repo) latestSync(context map[string]interface{}) (*entity.Index, error) {

@@ -22,7 +22,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -211,5 +214,109 @@ func TestListS3ObjectsReturnsEmptyList(t *testing.T) {
 	}
 	if nil == objects || 0 != len(objects) {
 		t.Fatalf("unexpected objects [%v]", objects)
+	}
+}
+
+func TestS3GetChunksBatchesObjectChecks(t *testing.T) {
+	keys := make([]string, 8)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("ab%038x", i)
+	}
+	for _, tc := range []struct {
+		name              string
+		truncated, denied bool
+		wantHeads         int32
+	}{
+		{name: "complete"},
+		{name: "truncated", truncated: true, wantHeads: 2},
+		{name: "denied", denied: true, wantHeads: 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var lists, heads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch req.Method {
+				case http.MethodGet:
+					lists.Add(1)
+					if got := req.URL.Query().Get("prefix"); got != "repo/objects/ab/" {
+						t.Errorf("list used %q as prefix", got)
+					}
+					if tc.denied {
+						w.WriteHeader(http.StatusForbidden)
+						return
+					}
+					w.Header().Set("Content-Type", "application/xml")
+					_, _ = fmt.Fprintf(w, "<ListBucketResult><IsTruncated>%t</IsTruncated>", tc.truncated)
+					for _, id := range keys[:6] {
+						_, _ = fmt.Fprintf(w, "<Contents><Key>repo/objects/ab/%s</Key><Size>1</Size></Contents>", id[2:])
+					}
+					_, _ = fmt.Fprintf(w, "<Contents><Key>repo/objects/ab/%s</Key><Size>0</Size></Contents>", keys[6][2:])
+					_, _ = fmt.Fprint(w, "</ListBucketResult>")
+				case http.MethodHead:
+					heads.Add(1)
+					if strings.HasSuffix(req.URL.Path, keys[7][2:]) {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					size := "1"
+					if strings.HasSuffix(req.URL.Path, keys[6][2:]) {
+						size = "0"
+					}
+					w.Header().Set("Content-Length", size)
+					w.WriteHeader(http.StatusOK)
+				default:
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			}))
+			t.Cleanup(server.Close)
+			backend := NewS3(&BaseCloud{Conf: &Conf{S3: &ConfS3{
+				Endpoint: server.URL, Region: "test", Bucket: "bucket", PathStyle: true,
+				AccessKey: "test", SecretKey: "test", Timeout: 5,
+			}}}, server.Client())
+			missing, err := backend.GetChunks(keys)
+			sort.Strings(missing)
+			if err != nil || !slices.Equal(missing, keys[6:]) {
+				t.Fatalf("missing=%v error=%v, want %v", missing, err, keys[6:])
+			}
+			if lists.Load() != 1 || heads.Load() != tc.wantHeads {
+				t.Fatalf("lists=%d heads=%d, want 1 and %d", lists.Load(), heads.Load(), tc.wantHeads)
+			}
+		})
+	}
+}
+
+func TestS3GetChunksUsesSinglePageForSparseUploads(t *testing.T) {
+	keys := make([]string, 32)
+	var lists, heads atomic.Int32
+	for i := range keys {
+		keys[i] = fmt.Sprintf("%02x%038x", i, i)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodHead {
+			heads.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		lists.Add(1)
+		if req.Method != http.MethodGet || req.URL.Query().Get("prefix") != "repo/objects/" {
+			t.Errorf("unexpected lookup: %s %s", req.Method, req.URL)
+		}
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = fmt.Fprint(w, "<ListBucketResult><IsTruncated>false</IsTruncated>")
+		for _, id := range keys[1:] {
+			_, _ = fmt.Fprintf(w, "<Contents><Key>repo/objects/%s/%s</Key><Size>1</Size></Contents>", id[:2], id[2:])
+		}
+		_, _ = fmt.Fprint(w, "</ListBucketResult>")
+	}))
+	t.Cleanup(server.Close)
+	backend := NewS3(&BaseCloud{Conf: &Conf{S3: &ConfS3{
+		Endpoint: server.URL, Region: "test", Bucket: "bucket", PathStyle: true,
+		AccessKey: "test", SecretKey: "test", Timeout: 5,
+	}}}, server.Client())
+	missing, err := backend.GetChunks(keys)
+	if err != nil || !slices.Equal(missing, keys[:1]) {
+		t.Fatalf("missing=%v error=%v, want %v", missing, err, keys[:1])
+	}
+	if lists.Load() != 1 || heads.Load() != 0 {
+		t.Fatalf("lists=%d heads=%d, want one list and no individual checks", lists.Load(), heads.Load())
 	}
 }

@@ -395,42 +395,10 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 		}
 	}
 
-	// 从文件列表中得到去重后的分块列表
-	uploadChunkIDs := repo.getChunks(uploadFiles)
-	if repo.assetDownloads != nil {
-		for _, file := range uploadFiles {
-			if err = repo.ensureFileChunks(file, context); err != nil {
-				return
-			}
-		}
-	}
-
-	// 这里暂时不计算云端缺失的分块了，因为目前计数云端缺失分块的代价太大
-	//uploadChunkIDs, err = repo.cloud.GetChunks(uploadChunkIDs)
-	//if nil != err {
-	//	logging.LogErrorf("get cloud repo upload chunks failed: %s", err)
-	//	return
-	//}
-
-	// 上传分块
-	length, err = repo.uploadChunks(uploadChunkIDs, context)
-	if nil != err {
-		logging.LogErrorf("upload chunks failed: %s", err)
+	// 单向上传需要补齐目标分块；即使最新快照引用了分块，也以对象是否存在为准。
+	if err = repo.uploadSyncObjects(uploadFiles, nil, trafficStat, context); err != nil {
 		return
 	}
-	trafficStat.UploadChunkCount += len(uploadChunkIDs)
-	trafficStat.UploadBytes += length
-	trafficStat.APIPut += len(uploadChunkIDs)
-
-	// 上传文件
-	length, err = repo.uploadFiles(uploadFiles, context)
-	if nil != err {
-		logging.LogErrorf("upload files failed: %s", err)
-		return
-	}
-	trafficStat.UploadFileCount += len(uploadFiles)
-	trafficStat.UploadBytes += length
-	trafficStat.APIPut += len(uploadFiles)
 
 	// 更新云端索引信息
 	err = repo.updateCloudIndexes(latest, trafficStat, context, links, base)

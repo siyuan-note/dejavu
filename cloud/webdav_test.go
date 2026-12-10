@@ -1,6 +1,7 @@
 package cloud
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +10,8 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -482,5 +485,74 @@ func TestWebDAVConditionUsesExactStrongETag(t *testing.T) {
 	}
 	if _, err = c.UploadBytesIfUnchanged("refs/latest", []byte("new"), etag, true); !errors.Is(err, ErrCloudObjectChanged) || puts.Load() != 1 {
 		t.Fatalf("stale PUT: %v, writes %d", err, puts.Load())
+	}
+}
+
+func TestWebDAVGetChunksUsesDirectoryListingForDenseShard(t *testing.T) {
+	ctx := context.Background()
+	fs := dav.NewMemFS()
+	for _, dir := range []string{"/main", "/main/siyuan", "/main/siyuan/repo", "/main/siyuan/repo/objects", "/main/siyuan/repo/objects/ab"} {
+		if err := fs.Mkdir(ctx, dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids := make([]string, 8)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("ab%038x", i)
+	}
+	for _, id := range ids[:7] {
+		f, err := fs.OpenFile(ctx, "/main/siyuan/repo/objects/ab/"+id[2:], os.O_WRONLY|os.O_CREATE, 0644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if id != ids[6] {
+			if _, err = f.Write([]byte("encrypted object")); err != nil {
+				f.Close()
+				t.Fatal(err)
+			}
+		}
+		if err = f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, rejectListing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rejectListing=%t", rejectListing), func(t *testing.T) {
+			var lists, stats atomic.Int32
+			handler := &dav.Handler{FileSystem: fs, LockSystem: dav.NewMemLS()}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.Method == "PROPFIND" && strings.HasPrefix(req.URL.Path, "/main/siyuan/repo/objects/") {
+					if req.Header.Get("Depth") == "1" {
+						lists.Add(1)
+
+						if rejectListing {
+							w.WriteHeader(http.StatusMethodNotAllowed)
+							return
+						}
+					} else {
+						stats.Add(1)
+					}
+				}
+				handler.ServeHTTP(w, req)
+			}))
+			t.Cleanup(server.Close)
+			client := gowebdav.NewClient(server.URL, "", "")
+			if err := client.Connect(); err != nil {
+				t.Fatal(err)
+			}
+			backend := NewWebDAV(&BaseCloud{Conf: &Conf{Dir: "main", WebDAV: &ConfWebDAV{ConcurrentReqs: 4}}},
+				client)
+			missing, err := backend.GetChunks(ids)
+			sort.Strings(missing)
+			if err != nil || !slices.Equal(missing, ids[6:]) {
+				t.Fatalf("missing=%v error=%v, want %v", missing, err, ids[6:])
+			}
+			var expectedStats int32
+			if rejectListing {
+				expectedStats = 8
+			}
+			if lists.Load() != 1 || stats.Load() != expectedStats {
+				t.Fatalf("lists=%d stats=%d, want 1 and %d", lists.Load(), stats.Load(), expectedStats)
+			}
+		})
 	}
 }
