@@ -324,64 +324,22 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 	}
 
 	if !rechecked {
-		waitGroup := sync.WaitGroup{}
-		waitGroup.Add(1)
-		var errs []error
-		errsLock := sync.Mutex{}
-		go func() { // 下载缺失分块并入库
-			defer waitGroup.Done()
-
-			fetchChunkIDs, downloadErr := repo.localNotFoundChunks(repo.getChunks(repo.downloadedCloudFiles(cloudLatestFiles)))
-			if nil != downloadErr {
-				logging.LogErrorf("get local not found chunks failed: %s", downloadErr)
-				errsLock.Lock()
-				errs = append(errs, downloadErr)
-				errsLock.Unlock()
-				return
-			}
-
-			downloadStat, downloadErr := repo.downloadCloudChunksPut(fetchChunkIDs, context)
-			if nil != downloadErr {
-				logging.LogErrorf("download cloud chunks put failed: %s", downloadErr)
-				errsLock.Lock()
-				errs = append(errs, downloadErr)
-				errsLock.Unlock()
-				return
-			}
-			trafficStat.m.Lock()
-			trafficStat.DownloadBytes += downloadStat.CloudBytes
-			trafficStat.DownloadChunkCount += len(fetchChunkIDs)
-			trafficStat.APIGet += len(fetchChunkIDs) - downloadStat.PeerCount
-			trafficStat.PeerDownloadBytes += downloadStat.PeerBytes
-			trafficStat.PeerDownloadChunkCount += downloadStat.PeerCount
-			trafficStat.PeerFallbackCount += downloadStat.PeerFallbackCount
-			trafficStat.m.Unlock()
-		}()
-
-		waitGroup.Add(1)
-		go func() { // 上传差异数据
-			defer waitGroup.Done()
-			if repo.usesAssetDownloads() {
-				return
-			}
-
-			uploadErr := repo.uploadCloud(context, latest, cloudLatest, cloudChunkIDs, trafficStat)
-			if nil != uploadErr {
-				logging.LogErrorf("upload cloud failed: %s", uploadErr)
-				errsLock.Lock()
-				errs = append(errs, uploadErr)
-				errsLock.Unlock()
-				return
-			}
-		}()
-		waitGroup.Wait()
-		errsLock.Lock()
-		if 0 < len(errs) {
-			err = errs[0]
-			errsLock.Unlock()
-			return
+		fetchChunkIDs, err := repo.localNotFoundChunks(repo.getChunks(repo.downloadedCloudFiles(cloudLatestFiles)))
+		if err != nil {
+			logging.LogErrorf("get local not found chunks failed: %s", err)
+			return err
 		}
-		errsLock.Unlock()
+		downloadStat, err := repo.downloadCloudChunksPut(fetchChunkIDs, context)
+		if err != nil {
+			logging.LogErrorf("download cloud chunks put failed: %s", err)
+			return err
+		}
+		trafficStat.DownloadBytes += downloadStat.CloudBytes
+		trafficStat.DownloadChunkCount += len(fetchChunkIDs)
+		trafficStat.APIGet += len(fetchChunkIDs) - downloadStat.PeerCount
+		trafficStat.PeerDownloadBytes += downloadStat.PeerBytes
+		trafficStat.PeerDownloadChunkCount += downloadStat.PeerCount
+		trafficStat.PeerFallbackCount += downloadStat.PeerFallbackCount
 	}
 
 	// 计算本地相比上一个同步点的 upsert 和 remove 差异
@@ -441,6 +399,7 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 	localChanged := false
 	var historyFiles []*entity.File
 	legacyTimes := map[string]int64{}
+	cloudFileVersions := map[string]*entity.File{}
 	var cloudUpsertIgnore *entity.File
 	for _, versions := range versionsList {
 		if links.paths[versions.Path] {
@@ -488,7 +447,13 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 			recordLegacyDownloadTime(legacyTimes, versions.Local, versions.Cloud)
 			localChanged = true
 		}
-		if syncFileWinnerCloud != decision.Winner || equalSyncFileVersion(versions.Local, versions.Cloud) {
+		if equalSyncFileVersion(versions.Local, versions.Cloud) {
+			if versions.Local != nil && versions.Local.ID != versions.Cloud.ID && downloadPaths.targets[versions.Path] == nil {
+				cloudFileVersions[versions.Local.ID] = versions.Cloud
+			}
+			continue
+		}
+		if syncFileWinnerCloud != decision.Winner {
 			continue
 		}
 		if nil == versions.Cloud {
@@ -599,23 +564,15 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 	}
 
 	if len(legacyTimes) != 0 {
-		var adjusted []*entity.File
-		latest, adjusted, err = repo.adjustLegacyDownloadTimes(latest, latestFiles, legacyTimes)
+		latest, _, err = repo.adjustLegacyDownloadTimes(latest, latestFiles, legacyTimes)
 		if err != nil {
 			return err
 		}
-		length, uploadErr := repo.uploadFiles(adjusted, context)
-		if uploadErr != nil {
-			return uploadErr
-		}
-		trafficStat.UploadFileCount += len(adjusted)
-		trafficStat.UploadBytes += length
-		trafficStat.APIPut += len(adjusted)
 	}
 
 	// 数据变更后还原文件
 	if repo.usesAssetDownloads() {
-		err = repo.finishAssetSync(mergeResult, localChanged, true, latest, cloudLatest, cloudChunkIDs, trafficStat, context, ignoredAssets, links, len(downloadPaths.targets) > 0, base)
+		err = repo.finishAssetSync(mergeResult, localChanged, true, latest, cloudLatest, cloudChunkIDs, trafficStat, context, ignoredAssets, links, len(downloadPaths.targets) > 0, base, cloudFileVersions)
 		if err == nil {
 			go repo.cloud.AddTraffic(&cloud.Traffic{UploadBytes: trafficStat.UploadBytes, DownloadBytes: trafficStat.DownloadBytes,
 				APIGet: trafficStat.APIGet, APIPut: trafficStat.APIPut})
@@ -631,13 +588,7 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 
 	// 处理合并
 	applied := repo.downloadPathIndex(downloadPaths, latestFiles, mergeResult)
-	if rechecked && localChanged && !mergeResult.DataChanged() {
-		// 复核后改用当前本地版本时，发布前补传编辑期间产生的对象。
-		if err = repo.uploadCloud(context, latest, cloudLatest, cloudChunkIDs, trafficStat); err != nil {
-			return err
-		}
-	}
-	err = repo.mergeSync(mergeResult, localChanged, true, latest, cloudLatest, applied, cloudChunkIDs, trafficStat, context, links, base)
+	err = repo.mergeSync(mergeResult, localChanged, true, latest, cloudLatest, applied, cloudChunkIDs, trafficStat, context, links, base, cloudFileVersions)
 	if nil != err {
 		logging.LogErrorf("merge sync failed: %s", err)
 		return
@@ -905,7 +856,43 @@ func (repo *Repo) newSyncMergeIndex(files map[string]*entity.File) *entity.Index
 	return index
 }
 
-func (repo *Repo) mergeSync(mergeResult *MergeResult, localChanged, needSyncCloud bool, latest, cloudLatest, applied *entity.Index, cloudChunkIDs []string, trafficStat *TrafficStat, context map[string]interface{}, links syncLinkView, base cloudSyncBase) (err error) {
+// 沿用云端等价文件的引用，避免重新上传对象，也无需改写工作区文件。
+func reuseCloudFileVersions(index, cloudLatest *entity.Index, cloudFileVersions map[string]*entity.File) *entity.Index {
+	if len(cloudFileVersions) == 0 || index.ID == cloudLatest.ID {
+		return index
+	}
+	var ids []string
+	for i, id := range index.Files {
+		if cloudFile := cloudFileVersions[id]; cloudFile != nil {
+			if ids == nil {
+				ids = slices.Clone(index.Files)
+			}
+			ids[i] = cloudFile.ID
+		}
+	}
+	if ids == nil {
+		return index
+	}
+	if len(ids) == len(cloudLatest.Files) {
+		localIDs := make(map[string]bool, len(ids))
+		for _, id := range ids {
+			localIDs[id] = true
+		}
+		for _, id := range cloudLatest.Files {
+			delete(localIDs, id)
+		}
+		if len(localIDs) == 0 {
+			return cloudLatest
+		}
+	}
+	// 生成新索引以保留既有快照的文件引用。
+	next := *index
+	next.ID, next.CheckIndexID = util.RandHash(), ""
+	next.Files = ids
+	return &next
+}
+
+func (repo *Repo) mergeSync(mergeResult *MergeResult, localChanged, needSyncCloud bool, latest, cloudLatest, applied *entity.Index, cloudChunkIDs []string, trafficStat *TrafficStat, context map[string]interface{}, links syncLinkView, base cloudSyncBase, cloudFileVersions map[string]*entity.File) (err error) {
 	if applied != nil {
 		latest = applied
 		if err = repo.store.PutIndex(latest); err != nil {
@@ -946,25 +933,24 @@ func (repo *Repo) mergeSync(mergeResult *MergeResult, localChanged, needSyncClou
 			latest = cloudLatest
 		}
 	}
+	latest = reuseCloudFileVersions(latest, cloudLatest, cloudFileVersions)
+	publish := cloudLatest.ID == "" || (localChanged && needSyncCloud && latest.ID != cloudLatest.ID)
+
 	// 合并索引必须在编辑保护内固定，上传期间的新输入留给下一轮快照。
 	if err = repo.UpdateLatest(latest); err != nil {
 		return
 	}
-	if mergeResult.DataChanged() && localChanged && needSyncCloud && cloudLatest.ID != "" {
+	if mergeResult.DataChanged() && publish && cloudLatest.ID != "" {
 		// 保留已应用的云端合并基点，使发布被拒绝后的重试能区分同步结果和本地编辑。
 		if err = repo.updateLatestSyncSource(cloudLatest); err != nil {
 			return
 		}
 	}
 	repo.completeCheckout()
-	if mergeResult.DataChanged() && localChanged && needSyncCloud {
-		err = repo.uploadCloud(context, latest, cloudLatest, cloudChunkIDs, trafficStat)
-		if err != nil {
+	if publish {
+		if err = repo.uploadCloud(context, latest, cloudLatest, cloudChunkIDs, trafficStat); err != nil {
 			return
 		}
-	}
-
-	if (localChanged && needSyncCloud) || "" == cloudLatest.ID {
 		err = repo.updateCloudIndexes(latest, trafficStat, context, links, base)
 		if nil != err {
 			logging.LogErrorf("update cloud indexes failed: %s", err)

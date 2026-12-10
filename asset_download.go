@@ -841,7 +841,7 @@ func (repo *Repo) matchesFileAt(absPath string, expected *entity.File) (bool, er
 
 func (repo *Repo) finishAssetSync(merge *MergeResult, localChanged, publish bool, latest, cloudLatest *entity.Index,
 	cloudChunks []string, traffic *TrafficStat, context map[string]interface{}, ignoredAssets map[string]bool,
-	links syncLinkView, repairedPaths bool, base cloudSyncBase) error {
+	links syncLinkView, repairedPaths bool, base cloudSyncBase, cloudFileVersions map[string]*entity.File) error {
 	files, err := repo.getFiles(latest.Files)
 	if err != nil {
 		return err
@@ -860,10 +860,14 @@ func (repo *Repo) finishAssetSync(merge *MergeResult, localChanged, publish bool
 			target = repo.newSyncMergeIndex(logical)
 		}
 	}
+	target = reuseCloudFileVersions(target, cloudLatest, cloudFileVersions)
 	pending := &assetApply{Source: repo.syncSource, Index: target, Base: cloudLatest,
 		Deferred: map[string]*entity.File{}, Before: map[string]*entity.File{}}
 	for p, f := range logical {
 		if repo.shouldDeferAsset(f) || (repo.deferredVersion(f) && !repo.assetDownloads.onDemand) {
+			if cloudFile := cloudFileVersions[f.ID]; cloudFile != nil {
+				f = cloudFile
+			}
 			pending.Deferred[p] = f
 		}
 	}
@@ -900,7 +904,7 @@ func (repo *Repo) finishAssetSync(merge *MergeResult, localChanged, publish bool
 	if err = repo.recoverAssetApply(context); err != nil {
 		return err
 	}
-	if publish && (localChanged || cloudLatest.ID == "") {
+	if publish && (cloudLatest.ID == "" || (localChanged && target.ID != cloudLatest.ID)) {
 		if err = repo.uploadCloud(context, target, cloudLatest, cloudChunks, traffic); err != nil {
 			return err
 		}
