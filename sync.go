@@ -447,13 +447,14 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 			recordLegacyDownloadTime(legacyTimes, versions.Local, versions.Cloud)
 			localChanged = true
 		}
-		if equalSyncFileVersion(versions.Local, versions.Cloud) {
-			if versions.Local != nil && versions.Local.ID != versions.Cloud.ID && downloadPaths.targets[versions.Path] == nil {
-				cloudFileVersions[versions.Local.ID] = versions.Cloud
-			}
-			continue
+		sameVersion := equalSyncFileVersion(versions.Local, versions.Cloud)
+		if versions.Local != nil && versions.Cloud != nil && versions.Local.ID != versions.Cloud.ID &&
+			downloadPaths.targets[versions.Path] == nil &&
+			(sameVersion || (decision.Winner == syncFileWinnerCloud && equalFileContent(versions.Local, versions.Cloud))) {
+			// 匹配内容的回写会对齐磁盘时间；重建索引时保留合并选中的云端记录。
+			cloudFileVersions[versions.Local.ID] = versions.Cloud
 		}
-		if syncFileWinnerCloud != decision.Winner {
+		if sameVersion || syncFileWinnerCloud != decision.Winner {
 			continue
 		}
 		if nil == versions.Cloud {

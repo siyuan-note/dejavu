@@ -3,7 +3,9 @@ package dejavu
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 
@@ -143,5 +145,73 @@ func TestSyncReusesEquivalentCloudFileVersions(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestSyncKeepsNewerMetadataForMatchingContent(t *testing.T) {
+	for _, onDemand := range []bool{false, true} {
+		t.Run(fmt.Sprintf("onDemand=%t", onDemand), func(t *testing.T) {
+			root := t.TempDir()
+			remote := filepath.Join(root, "cloud")
+			older := newAssetTestRepo(t, root, remote, "older", onDemand)
+			newer := newAssetTestRepo(t, root, remote, "newer", onDemand)
+			const shared = "/same.txt"
+			older.SetCheckoutHooks(CheckoutHooks{Apply: func() error { return nil }})
+			newer.SetCheckoutHooks(CheckoutHooks{Apply: func() error { return nil }})
+			writeAssetTestFile(t, older, shared, "same content", 2)
+			writeAssetTestFile(t, newer, shared, "same content", 3)
+			syncAssetTestRepo(t, older)
+			syncAssetTestRepo(t, newer)
+			old := assetTestFile(t, older, shared)
+			want := assetTestFile(t, newer, shared)
+			if old.SecUpdated() >= want.SecUpdated() || !equalFileContent(old, want) {
+				t.Fatalf("want identical content with a newer timestamp: old=%+v newer=%+v", old, want)
+			}
+			oldKey, _ := objectKey(old.ID)
+			newKey, _ := objectKey(want.ID)
+
+			for _, repo := range []*Repo{older, newer} {
+				repo.cloud = &syncObjectRequests{Cloud: repo.cloud, puts: map[string]int{}}
+			}
+			for round := 0; round < 2; round++ {
+				for _, repo := range []*Repo{older, newer} {
+					path := "/" + repo.DeviceID + ".txt"
+					body := fmt.Sprintf("%s edit %d", repo.DeviceID, round)
+					writeAssetTestFile(t, repo, path, body, int64(4+round))
+					backend := repo.cloud.(*syncObjectRequests)
+					backend.mu.Lock()
+					clear(backend.puts)
+					backend.mu.Unlock()
+
+					syncAssetTestRepo(t, repo)
+					backend.mu.Lock()
+					puts := backend.puts[oldKey] + backend.puts[newKey]
+					backend.mu.Unlock()
+					if got := assetTestFile(t, repo, shared); got.ID != want.ID || puts != 0 {
+						t.Fatalf("round %d client %s kept %s, want %s; uploaded matching file records %d times",
+							round, repo.DeviceID, got.ID, want.ID, puts)
+					}
+					head, err := repo.GetCloudLatest(nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !slices.Contains(head.Files, want.ID) || slices.Contains(head.Files, old.ID) {
+						t.Fatalf("round %d client %s published the wrong file version: %+v", round, repo.DeviceID, head)
+					}
+				}
+			}
+			syncAssetTestRepo(t, older)
+			requireSyncText(t, older, "/newer.txt", "newer edit 1")
+			requireSyncText(t, newer, "/older.txt", "older edit 1")
+			for _, repo := range []*Repo{older, newer} {
+				info, err := os.Stat(repo.absPath(shared))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if info.ModTime().UnixMilli() != want.Updated {
+					t.Fatalf("client %s kept file time %d, want %d", repo.DeviceID, info.ModTime().UnixMilli(), want.Updated)
+				}
+			}
+		})
 	}
 }
