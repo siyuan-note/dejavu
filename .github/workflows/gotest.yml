@@ -26,3 +26,20 @@ jobs:
         with:
           go-version-file: 'go.mod'
       - run: go test . -run '^TestSyncCaseOnlyRename$' -count=1
+  test-macos-exfat:
+    name: Test Local Upload on macOS exFAT
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+      - name: Test on a mounted exFAT disk image
+        run: |
+          mount="$RUNNER_TEMP/dejavu-exfat"
+          image="$RUNNER_TEMP/dejavu-exfat.dmg"
+          mkdir "$mount"
+          hdiutil create -size 64m -fs ExFAT -volname DejaVu "$image"
+          hdiutil attach -nobrowse -mountpoint "$mount" "$image"
+          trap 'hdiutil detach "$mount"' EXIT
+          DEJAVU_EXFAT_TEST_DIR="$mount" go test ./cloud -run '^TestLocalUpload' -count=1

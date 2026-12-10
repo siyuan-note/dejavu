@@ -24,7 +24,12 @@ import (
 )
 
 func TestLocalUploadBytesDoesNotReplaceConcurrentUpload(t *testing.T) {
-	local := NewLocal(&BaseCloud{Conf: &Conf{Dir: "main", Local: &ConfLocal{Endpoint: t.TempDir()}}})
+	testLocalUploadBytesDoesNotReplaceConcurrentUpload(t, t.TempDir())
+}
+
+func testLocalUploadBytesDoesNotReplaceConcurrentUpload(t *testing.T, endpoint string) {
+	t.Helper()
+	local := NewLocal(&BaseCloud{Conf: &Conf{Dir: "main", Local: &ConfLocal{Endpoint: endpoint}}})
 	const key = "objects/test"
 	var started sync.WaitGroup
 	start := make(chan struct{})
