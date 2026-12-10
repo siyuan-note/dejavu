@@ -576,8 +576,10 @@ func (store *Store) encodeData(data []byte) ([]byte, error) {
 	return encryption.AesEncrypt(data, store.AesKey)
 }
 
+const minimumEncryptedObjectSize = 28
+
 func (store *Store) decodeData(data []byte) (ret []byte, err error) {
-	if len(data) < 28 {
+	if len(data) < minimumEncryptedObjectSize {
 		return nil, errors.New("invalid encrypted object")
 	}
 	ret, err = encryption.AesDecrypt(data, store.AesKey)

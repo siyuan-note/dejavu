@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path"
@@ -42,10 +43,10 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/aws/smithy-go/middleware"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
-	"github.com/panjf2000/ants/v2"
 	"github.com/siyuan-note/dejavu/entity"
 	"github.com/siyuan-note/dejavu/util"
 	"github.com/siyuan-note/logging"
+	"golang.org/x/sync/errgroup"
 )
 
 // S3 描述了 S3 协议兼容的对象存储服务实现。
@@ -250,32 +251,38 @@ func (s3 *S3) GetRefsFiles() (fileIDs []string, refs []*Ref, err error) {
 	return
 }
 
-func (s3 *S3) GetChunks(checkChunkIDs []string) (chunkIDs []string, err error) {
-	var keys []string
-	repoObjects := path.Join("repo", "objects")
-	for _, chunk := range checkChunkIDs {
-		key := path.Join(repoObjects, chunk[:2], chunk[2:])
-		keys = append(keys, key)
-	}
+func (s3 *S3) GetChunks(checkChunkIDs []string) ([]string, error) {
+	sizes, _ := s3.GetSyncObjectSizes(checkChunkIDs)
+	return gulu.Str.RemoveDuplicatedElem(missingSizedObjects(checkChunkIDs, sizes)), nil
+}
 
-	notFound, err := s3.missingObjectKeys(keys, repoObjects+"/")
-	if nil != err {
-		return
+func (s3 *S3) GetSyncObjectSizes(ids []string) (map[string]int64, int) {
+	const root = "repo/objects/"
+	keys, idsByKey := objectKeysByID(ids, root)
+	found := make(map[string]int64)
+	requests := 0
+	const minimumRootListKeys = 16
+	if len(keys) >= minimumRootListKeys {
+		// 首次上传和分散的小批重试可用一页列表确认，未覆盖的对象再按分片查找。
+		existing, complete := s3.listObjectPage(root, int32(min(1000, max(64, len(keys)*4))))
+		requests++
+		keys = slices.DeleteFunc(keys, func(key string) bool {
+			if size := existing[key]; size > 0 {
+				found[key] = size
+				return true
+			}
+			return false
+		})
+		if complete {
+			return sizesByObjectID(found, idsByKey), requests
+		}
 	}
-
-	var notFoundChunkIDs []string
-	for _, key := range notFound {
-		chunkID := strings.TrimPrefix(key, repoObjects)
-		chunkID = strings.ReplaceAll(chunkID, "/", "")
-		notFoundChunkIDs = append(notFoundChunkIDs, chunkID)
-	}
-
-	chunkIDs = append(chunkIDs, notFoundChunkIDs...)
-	chunkIDs = gulu.Str.RemoveDuplicatedElem(chunkIDs)
-	if 1 > len(chunkIDs) {
-		chunkIDs = []string{}
-	}
-	return
+	listed, unchecked, lists := sizesByObjectListing(keys, s3.GetConcurrentReqs(), func(prefix string) (map[string]int64, bool) {
+		return s3.listObjectPage(prefix, 1000)
+	})
+	maps.Copy(found, listed)
+	maps.Copy(found, s3.statObjectSizes(unchecked))
+	return sizesByObjectID(found, idsByKey), requests + lists + len(unchecked)
 }
 
 func (s3 *S3) GetIndex(id string) (index *entity.Index, err error) {
@@ -534,73 +541,46 @@ func (s3 *S3) statFile(key string) (info *objectInfo, err error) {
 	return
 }
 
-func (s3 *S3) missingObjectKeys(keys []string, root string) ([]string, error) {
-	const minimumRootListKeys = 32
-	if len(keys) >= minimumRootListKeys {
-		// 首次上传和分散的小批重试可用一页列表确认，未覆盖的对象再按分片查找。
-		existing, complete := s3.listObjectPage(root)
-		keys = slices.DeleteFunc(keys, func(key string) bool { return existing[key] })
-		if complete {
-			return keys, nil
-		}
-	}
-	missing, unchecked := missingByObjectListing(keys, s3.GetConcurrentReqs(), s3.listObjectPage)
-	remaining, err := s3.getNotFound(unchecked)
-	return append(missing, remaining...), err
-}
-
-func (s3 *S3) listObjectPage(prefix string) (map[string]bool, bool) {
+func (s3 *S3) listObjectPage(prefix string, limit int32) (map[string]int64, bool) {
 	ctx, cancel := context.WithTimeout(s3.Context(), time.Duration(s3.S3.Timeout)*time.Second)
 	defer cancel()
 	out, err := s3.getService().ListObjects(ctx, &as3.ListObjectsInput{
-		Bucket: &s3.Conf.S3.Bucket, Prefix: &prefix, MaxKeys: aws.Int32(1000),
+		Bucket: &s3.Conf.S3.Bucket, Prefix: &prefix, MaxKeys: &limit,
 	})
 	if err != nil || out == nil {
 		return nil, false
 	}
-	exists := make(map[string]bool, len(out.Contents))
+	sizes := make(map[string]int64, len(out.Contents))
 	for _, item := range out.Contents {
 		if item.Key != nil && aws.ToInt64(item.Size) > 0 {
-			exists[*item.Key] = true
+			sizes[*item.Key] = aws.ToInt64(item.Size)
 		}
 	}
-	return exists, !aws.ToBool(out.IsTruncated)
+	return sizes, !aws.ToBool(out.IsTruncated)
 }
 
-func (s3 *S3) getNotFound(keys []string) (ret []string, err error) {
-	if 1 > len(keys) {
-		return
-	}
+func (s3 *S3) getNotFound(keys []string) ([]string, error) {
+	return missingSizedObjects(keys, s3.statObjectSizes(keys)), nil
+}
 
-	poolSize := s3.GetConcurrentReqs()
-	if poolSize > len(keys) {
-		poolSize = len(keys)
-	}
-
-	waitGroup := &sync.WaitGroup{}
-	var resultLock sync.Mutex
-	p, _ := ants.NewPoolWithFunc(poolSize, func(arg interface{}) {
-		defer waitGroup.Done()
-		key := arg.(string)
-		info, statErr := s3.statFile(key)
-		if nil == info || nil != statErr || info.Size <= 0 {
-			resultLock.Lock()
-			ret = append(ret, key)
-			resultLock.Unlock()
-		}
-	})
-
+func (s3 *S3) statObjectSizes(keys []string) map[string]int64 {
+	found := make(map[string]int64)
+	var heads errgroup.Group
+	heads.SetLimit(s3.GetConcurrentReqs())
+	var mu sync.Mutex
 	for _, key := range keys {
-		waitGroup.Add(1)
-		err = p.Invoke(key)
-		if nil != err {
-			logging.LogErrorf("invoke failed: %s", err)
-			return
-		}
+		heads.Go(func() error {
+			info, err := s3.statFile(key)
+			if err == nil && info != nil && info.Size > 0 {
+				mu.Lock()
+				found[key] = info.Size
+				mu.Unlock()
+			}
+			return nil
+		})
 	}
-	waitGroup.Wait()
-	p.Release()
-	return
+	_ = heads.Wait()
+	return found
 }
 
 func (s3 *S3) getService() *as3.Client {

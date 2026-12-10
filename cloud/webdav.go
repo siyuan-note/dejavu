@@ -372,29 +372,31 @@ func (webdav *WebDAV) GetRefsFiles() (fileIDs []string, refs []*Ref, err error) 
 	return
 }
 
-func (webdav *WebDAV) GetChunks(checkChunkIDs []string) (chunkIDs []string, err error) {
-	repoObjects := path.Join(webdav.Dir, "siyuan", "repo", "objects")
-	var keys []string
-	for _, chunk := range checkChunkIDs {
-		key := path.Join(repoObjects, chunk[:2], chunk[2:])
-		keys = append(keys, key)
-	}
+func (webdav *WebDAV) GetChunks(checkChunkIDs []string) ([]string, error) {
+	sizes, _ := webdav.GetSyncObjectSizes(checkChunkIDs)
+	return gulu.Str.RemoveDuplicatedElem(missingSizedObjects(checkChunkIDs, sizes)), nil
+}
 
-	notFound := webdav.getNotFound(keys)
-
-	var notFoundChunkIDs []string
-	for _, key := range notFound {
-		chunkID := strings.TrimPrefix(key, repoObjects)
-		chunkID = strings.ReplaceAll(chunkID, "/", "")
-		notFoundChunkIDs = append(notFoundChunkIDs, chunkID)
+func (webdav *WebDAV) GetSyncObjectSizes(ids []string) (map[string]int64, int) {
+	root := path.Join(webdav.Dir, "siyuan", "repo", "objects")
+	keys, idsByKey := objectKeysByID(ids, root)
+	found, unchecked, lists := sizesByObjectListing(keys, webdav.GetConcurrentReqs(), webdav.listObjectDirectory)
+	var stats errgroup.Group
+	stats.SetLimit(webdav.GetConcurrentReqs())
+	var mu sync.Mutex
+	for _, key := range unchecked {
+		stats.Go(func() error {
+			info, err := webdav.Client.Stat(key)
+			if err == nil && info != nil && !info.IsDir() && info.Size() > 0 {
+				mu.Lock()
+				found[key] = info.Size()
+				mu.Unlock()
+			}
+			return nil
+		})
 	}
-
-	chunkIDs = append(chunkIDs, notFoundChunkIDs...)
-	chunkIDs = gulu.Str.RemoveDuplicatedElem(chunkIDs)
-	if 1 > len(chunkIDs) {
-		chunkIDs = []string{}
-	}
-	return
+	_ = stats.Wait()
+	return sizesByObjectID(found, idsByKey), lists + len(unchecked)
 }
 
 func (webdav *WebDAV) GetIndex(id string) (index *entity.Index, err error) {
@@ -523,38 +525,18 @@ func (webdav *WebDAV) repoLatest(repoDir string) (id string, err error) {
 	return
 }
 
-func (webdav *WebDAV) getNotFound(keys []string) []string {
-	missing, unchecked := missingByObjectListing(keys, webdav.GetConcurrentReqs(), webdav.listObjectDirectory)
-	var stats errgroup.Group
-	stats.SetLimit(webdav.GetConcurrentReqs())
-	var mu sync.Mutex
-	for _, key := range unchecked {
-		stats.Go(func() error {
-			info, err := webdav.Client.Stat(key)
-			if err != nil || info == nil || info.IsDir() || info.Size() <= 0 {
-				mu.Lock()
-				missing = append(missing, key)
-				mu.Unlock()
-			}
-			return nil
-		})
-	}
-	_ = stats.Wait()
-	return missing
-}
-
-func (webdav *WebDAV) listObjectDirectory(prefix string) (map[string]bool, bool) {
+func (webdav *WebDAV) listObjectDirectory(prefix string) (map[string]int64, bool) {
 	entries, err := webdav.Client.ReadDir(prefix)
 	if err != nil {
 		return nil, errors.Is(webdav.parseErr(err), ErrCloudObjectNotFound)
 	}
-	exists := make(map[string]bool, len(entries))
+	sizes := make(map[string]int64, len(entries))
 	for _, entry := range entries {
 		if !entry.IsDir() && entry.Size() > 0 {
-			exists[prefix+entry.Name()] = true
+			sizes[prefix+entry.Name()] = entry.Size()
 		}
 	}
-	return exists, true
+	return sizes, true
 }
 
 func (webdav *WebDAV) repoIndex(repoDir, id string) (ret *entity.Index, err error) {

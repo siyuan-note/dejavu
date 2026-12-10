@@ -186,3 +186,45 @@ func TestWebDAVRepeatedSyncDoesNotReuploadUnchangedChunks(t *testing.T) {
 		t.Fatalf("cloud snapshots: %v %d %v", logs, total, err)
 	}
 }
+
+func TestWebDAVSyncRepairsIncompleteStoredObject(t *testing.T) {
+	root, cloudPath := t.TempDir(), t.TempDir()
+	server := httptest.NewServer(&webdavserver.Handler{
+		FileSystem: webdavserver.Dir(cloudPath),
+		LockSystem: webdavserver.NewMemLS(),
+	})
+	t.Cleanup(server.Close)
+	writer := newAssetTestRepo(t, root, filepath.Join(root, "unused"), "writer", false)
+	reader := newAssetTestRepo(t, root, filepath.Join(root, "unused"), "reader", false)
+	for _, repo := range []*Repo{writer, reader} {
+		repo.cloud = cloud.NewWebDAV(&cloud.BaseCloud{Conf: &cloud.Conf{
+			Dir: "main", RepoPath: repo.Path, AvailableSize: 1 << 30, WebDAV: &cloud.ConfWebDAV{ConcurrentReqs: 4},
+		}}, gowebdav.NewClient(server.URL, "", ""))
+	}
+	syncAssetTestRepo(t, writer)
+	const name = "/partial.txt"
+	content := strings.Repeat("complete WebDAV content", 40)
+	file := indexSyncUploadFile(t, writer, name, content, 2)
+	for _, id := range []string{file.ID, file.Chunks[0]} {
+		key, err := objectKey(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(filepath.Join(writer.Path, key))
+		if err != nil || len(data) <= 40 {
+			t.Fatalf("invalid test object: %v", err)
+		}
+		dst := filepath.Join(cloudPath, "main", "siyuan", "repo", key)
+		if err = os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(dst, data[:len(data)-5], 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	syncAssetTestRepo(t, writer)
+	if _, _, err := reader.SyncDownload(nil); err != nil {
+		t.Fatal(err)
+	}
+	requireSyncText(t, reader, name, content)
+}

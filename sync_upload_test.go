@@ -1,6 +1,7 @@
 package dejavu
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/xml"
 	"errors"
@@ -16,9 +17,11 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/siyuan-note/dejavu/cloud"
 	"github.com/siyuan-note/dejavu/entity"
 	"github.com/siyuan-note/dejavu/util"
+	"github.com/siyuan-note/encryption"
 )
 
 type syncUploadS3 struct {
@@ -113,16 +116,18 @@ func newSyncUploadS3Repos(t *testing.T) (*syncUploadS3, *Repo, *Repo) {
 	server := httptest.NewServer(backend)
 	t.Cleanup(server.Close)
 	root := t.TempDir()
-	a := newAssetTestRepo(t, root, filepath.Join(root, "unused-cloud"), "a", false)
-	b := newAssetTestRepo(t, root, filepath.Join(root, "unused-cloud"), "b", false)
-	for _, repo := range []*Repo{a, b} {
-		repo.cloud = cloud.NewS3(&cloud.BaseCloud{Conf: &cloud.Conf{
-			RepoPath: repo.Path, AvailableSize: 1 << 30,
-			S3: &cloud.ConfS3{Endpoint: server.URL, Region: "us-east-1", Bucket: "bucket", PathStyle: true,
-				AccessKey: "test", SecretKey: "test", Timeout: 5},
-		}}, server.Client())
-	}
-	return backend, a, b
+	return backend, newSyncUploadS3Repo(t, root, "a", server, false), newSyncUploadS3Repo(t, root, "b", server, false)
+}
+
+func newSyncUploadS3Repo(t *testing.T, root, device string, server *httptest.Server, onDemand bool) *Repo {
+	t.Helper()
+	repo := newAssetTestRepo(t, root, filepath.Join(root, "unused-cloud"), device, onDemand)
+	repo.cloud = cloud.NewS3(&cloud.BaseCloud{Conf: &cloud.Conf{
+		RepoPath: repo.Path, AvailableSize: 1 << 30,
+		S3: &cloud.ConfS3{Endpoint: server.URL, Region: "us-east-1", Bucket: "bucket", PathStyle: true,
+			AccessKey: "test", SecretKey: "test", Timeout: 5},
+	}}, server.Client())
+	return repo
 }
 
 func indexSyncUploadFile(t *testing.T, repo *Repo, name, content string, tick int64) *entity.File {
@@ -346,4 +351,154 @@ func TestSyncUploadRejectsDifferentHistoricalLegacyRecord(t *testing.T) {
 		t.Fatalf("historical record was overwritten: %+v, %v", saved, err)
 	}
 	requireSyncText(t, b, name, "new content")
+}
+
+func TestSyncRetryRepairsTruncatedS3Objects(t *testing.T) {
+	for _, kind := range []string{"file record", "chunk"} {
+		t.Run(kind, func(t *testing.T) {
+			backend, writer, reader := newSyncUploadS3Repos(t)
+			syncAssetTestRepo(t, writer)
+			const name = "/interrupted.txt"
+			content := strings.Repeat("A note and its attachment content must survive a failed PUT. ", 80)
+			file := indexSyncUploadFile(t, writer, name, content, 2)
+			backend.mu.Lock()
+			backend.rejectSnapshot = true
+			backend.mu.Unlock()
+			if _, _, err := writer.Sync(nil); !errors.Is(err, ErrCloudSyncChanged) {
+				t.Fatalf("expected rejected snapshot, got %v", err)
+			}
+
+			id := file.ID
+			if kind == "chunk" {
+				id = file.Chunks[0]
+			}
+			key, err := objectKey(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			key = "repo/" + key
+			backend.mu.Lock()
+			original := backend.objects[key]
+			if len(original) <= 40 {
+				backend.mu.Unlock()
+				t.Fatalf("expected nonempty staged object %s", key)
+			}
+			// 模拟网关中断时留下非空的截断对象，只有大小与本地对象不一致。
+			backend.objects[key] = original[:len(original)-5]
+			backend.rejectSnapshot = false
+			clear(backend.puts)
+			backend.mu.Unlock()
+
+			syncAssetTestRepo(t, writer)
+			backend.mu.Lock()
+			puts := backend.puts[key]
+			backend.mu.Unlock()
+			if puts != 1 {
+				t.Errorf("truncated %s was uploaded %d times, want 1", kind, puts)
+			}
+			// 另一台设备从未见过该快照，不能靠本机文件掩盖云端损坏。
+			syncAssetTestRepo(t, reader)
+			requireSyncText(t, reader, name, content)
+		})
+	}
+}
+
+func TestSyncRetryReusesValidS3ObjectOfDifferentSize(t *testing.T) {
+	backend, writer, reader := newSyncUploadS3Repos(t)
+	syncAssetTestRepo(t, writer)
+	const name = "/valid.txt"
+	content := strings.Repeat("unchanged content", 100)
+	file := indexSyncUploadFile(t, writer, name, content, 2)
+	backend.mu.Lock()
+	backend.rejectSnapshot = true
+	backend.mu.Unlock()
+	if _, _, err := writer.Sync(nil); !errors.Is(err, ErrCloudSyncChanged) {
+		t.Fatalf("expected rejected snapshot, got %v", err)
+	}
+	encoder, err := zstd.NewWriter(nil, zstd.WithEncoderPadding(256))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer encoder.Close()
+	differentEncoding, err := encryption.AesEncrypt(encoder.EncodeAll([]byte(content), nil), writer.store.AesKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := objectKey(file.Chunks[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend.mu.Lock()
+	if old := backend.objects["repo/"+key]; len(old) == len(differentEncoding) {
+		backend.mu.Unlock()
+		t.Fatal("test needs a different stored length")
+	}
+	backend.objects["repo/"+key] = differentEncoding
+	backend.rejectSnapshot = false
+	clear(backend.puts)
+	backend.mu.Unlock()
+
+	syncAssetTestRepo(t, writer)
+	backend.requireUploads(t, file, 0, 0)
+	syncAssetTestRepo(t, reader)
+	requireSyncText(t, reader, name, content)
+}
+
+func TestSyncResolvedSnapshotRestoresOnFreshS3Client(t *testing.T) {
+	backend := &syncUploadS3{objects: map[string][]byte{}, puts: map[string]int{}}
+	server := httptest.NewServer(backend)
+	t.Cleanup(server.Close)
+	root := t.TempDir()
+	a := newSyncUploadS3Repo(t, root, "a", server, false)
+	b := newSyncUploadS3Repo(t, root, "b", server, true)
+	const same = "/same.txt"
+	const removed = "/removed.txt"
+	indexSyncUploadFile(t, a, removed, "intentionally removed", 2)
+	indexSyncUploadFile(t, a, same, "identical content", 2)
+	attachment := strings.Repeat("attachment with stable content", 100)
+	indexSyncUploadFile(t, a, "/assets/kept.txt", attachment, 3)
+	syncAssetTestRepo(t, a)
+	syncAssetTestRepo(t, b)
+
+	writeAssetTestFile(t, a, same, "identical content", 5)
+	indexSyncUploadFile(t, a, "/only-a.txt", "only device A", 4)
+	syncAssetTestRepo(t, a)
+	if err := os.Remove(b.absPath(removed)); err != nil {
+		t.Fatal(err)
+	}
+	indexSyncUploadFile(t, b, "/only-b.txt", "only device B", 4)
+	syncAssetTestRepo(t, b)
+	syncAssetTestRepo(t, a)
+
+	c := newSyncUploadS3Repo(t, root, "c", server, false)
+	if _, _, err := c.SyncDownload(nil); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		same: "identical content", "/assets/kept.txt": attachment,
+		"/only-a.txt": "only device A", "/only-b.txt": "only device B", "/seed.txt": "seed",
+	} {
+		data, err := os.ReadFile(c.absPath(name))
+		if err != nil || !bytes.Equal(data, []byte(content)) {
+			t.Errorf("fresh download for %s: len=%d err=%v", name, len(data), err)
+		}
+	}
+	if _, err := os.Stat(c.absPath(removed)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("deleted file reappeared: %v", err)
+	}
+
+	backend.mu.Lock()
+	clear(backend.puts)
+	backend.mu.Unlock()
+	for range 3 {
+		syncAssetTestRepo(t, a)
+		syncAssetTestRepo(t, b)
+	}
+	backend.mu.Lock()
+	defer backend.mu.Unlock()
+	for key, puts := range backend.puts {
+		if strings.HasPrefix(key, "repo/objects/") && puts != 0 {
+			t.Errorf("unchanged synchronization reuploaded %s %d times", key, puts)
+		}
+	}
 }

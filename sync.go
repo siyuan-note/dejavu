@@ -1935,6 +1935,11 @@ func (repo *Repo) uploadSyncObjects(upserts []*entity.File, cloudChunkIDs []stri
 		return nil
 	}
 	chunkIDs := repo.localUpsertChunkIDs(upserts, cloudChunkIDs)
+	for _, id := range chunkIDs {
+		if !util.IsValidID(id) {
+			return errInvalidObjectID
+		}
+	}
 	objectIDs := make([]string, 0, len(upserts)+len(chunkIDs))
 	objectIDs = append(objectIDs, chunkIDs...)
 	legacy := make([]bool, len(upserts))
@@ -1945,26 +1950,9 @@ func (repo *Repo) uploadSyncObjects(upserts []*entity.File, cloudChunkIDs []stri
 		}
 	}
 
-	missing := make(map[string]bool, len(objectIDs))
-	if len(objectIDs) > 0 {
-		// 当前快照之外的对象可能仍在云端，例如上次发布失败或旧快照仍引用该对象。
-		missingIDs, err := repo.cloud.GetChunks(objectIDs)
-		if canceled := repo.checkoutCanceled(); canceled != nil {
-			return canceled
-		}
-		if err != nil {
-			if !errors.Is(err, cloud.ErrUnsupported) {
-				logging.LogWarnf("check cloud sync objects failed: %s", err)
-			}
-			missingIDs = objectIDs
-		} else if repo.isCloudSiYuan() {
-			trafficStat.APIGet++
-		} else {
-			trafficStat.APIGet += len(objectIDs)
-		}
-		for _, id := range missingIDs {
-			missing[id] = true
-		}
+	missing, err := repo.missingSyncObjects(objectIDs, chunkIDs, trafficStat)
+	if err != nil {
+		return err
 	}
 
 	files := make([]*entity.File, len(upserts))
@@ -2001,24 +1989,138 @@ func (repo *Repo) uploadSyncObjects(upserts []*entity.File, cloudChunkIDs []stri
 		}
 	}
 
-	length, err := repo.uploadChunks(chunkIDs, context)
-	if err != nil {
-		logging.LogErrorf("upload chunks failed: %s", err)
-		return err
+	var chunkBytes, fileBytes int64
+	if len(chunkIDs) > 0 && len(files) > 0 && len(chunkIDs)+len(files) <= repo.cloud.GetConcurrentReqs() &&
+		(repo.isCloudS3() || repo.isCloudWebDAV()) {
+		// 小批量对象共用并发额度；必须等两类对象都写完才发布快照。
+		var uploads errgroup.Group
+		uploads.Go(func() error {
+			var err error
+			chunkBytes, err = repo.uploadChunks(chunkIDs, context)
+			return err
+		})
+		uploads.Go(func() error {
+			var err error
+			fileBytes, err = repo.uploadFiles(files, context)
+			return err
+		})
+		if err := uploads.Wait(); err != nil {
+			return err
+		}
+	} else {
+		if chunkBytes, err = repo.uploadChunks(chunkIDs, context); err != nil {
+			return err
+		}
+		if fileBytes, err = repo.uploadFiles(files, context); err != nil {
+			return err
+		}
 	}
 	trafficStat.UploadChunkCount += len(chunkIDs)
-	trafficStat.UploadBytes += length
-	trafficStat.APIPut += len(chunkIDs)
-
-	length, err = repo.uploadFiles(files, context)
-	if err != nil {
-		logging.LogErrorf("upload files failed: %s", err)
-		return err
-	}
 	trafficStat.UploadFileCount += len(files)
-	trafficStat.UploadBytes += length
-	trafficStat.APIPut += len(files)
+	trafficStat.UploadBytes += chunkBytes + fileBytes
+	trafficStat.APIPut += len(chunkIDs) + len(files)
 	return nil
+}
+
+func (repo *Repo) missingSyncObjects(ids, chunks []string, trafficStat *TrafficStat) (map[string]bool, error) {
+	missing := make(map[string]bool, len(ids))
+	if len(ids) == 0 {
+		return missing, nil
+	}
+	if backend, ok := repo.cloud.(cloud.SyncObjectSizes); ok {
+		sizes, requests := backend.GetSyncObjectSizes(ids)
+		if err := repo.checkoutCanceled(); err != nil {
+			return nil, err
+		}
+		trafficStat.APIGet += requests
+		isChunk := make(map[string]bool, len(chunks))
+		for _, id := range chunks {
+			isChunk[id] = true
+		}
+		var verifications errgroup.Group
+		verifications.SetLimit(max(1, repo.cloud.GetConcurrentReqs()))
+		var mu sync.Mutex
+		for _, id := range ids {
+			size := sizes[id]
+			if size >= minimumEncryptedObjectSize {
+				info, err := repo.store.Stat(id)
+				if err == nil && info.Size() == size {
+					continue
+				}
+				if err != nil && !errors.Is(err, os.ErrNotExist) {
+					_ = verifications.Wait()
+					return nil, err
+				}
+				// 压缩后大小不同不一定损坏。仅核验大小不同或本地尚未缓存的对象。
+				trafficStat.APIGet++
+				verifications.Go(func() error {
+					valid, err := repo.verifySyncObject(id, isChunk[id])
+					if err == nil && !valid {
+						mu.Lock()
+						missing[id] = true
+						mu.Unlock()
+					}
+					return err
+				})
+				continue
+			}
+			mu.Lock()
+			missing[id] = true
+			mu.Unlock()
+		}
+		if err := verifications.Wait(); err != nil {
+			return nil, err
+		}
+		return missing, nil
+	}
+
+	missingIDs := ids
+	// 官方云端的对象上传是不可覆盖写入，不为普通改动增加一次查询。
+	if !repo.isCloudSiYuan() {
+		var err error
+		missingIDs, err = repo.cloud.GetChunks(ids)
+		if canceled := repo.checkoutCanceled(); canceled != nil {
+			return nil, canceled
+		}
+		if err != nil {
+			if !errors.Is(err, cloud.ErrUnsupported) {
+				logging.LogWarnf("check cloud sync objects failed: %s", err)
+			}
+			missingIDs = ids
+		} else {
+			trafficStat.APIGet += len(ids)
+		}
+	}
+	for _, id := range missingIDs {
+		missing[id] = true
+	}
+	return missing, nil
+}
+
+func (repo *Repo) verifySyncObject(id string, chunk bool) (bool, error) {
+	key, err := objectKey(id)
+	if err != nil {
+		return false, err
+	}
+	data, err := repo.cloud.DownloadObject(key)
+	if canceled := repo.checkoutCanceled(); canceled != nil {
+		return false, canceled
+	}
+	if errors.Is(err, cloud.ErrCloudObjectNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	data, err = repo.store.decodeData(data)
+	if err != nil {
+		return false, nil
+	}
+	if chunk {
+		return util.Hash(data) == id, nil
+	}
+	file, err := decodeCloudFile(id, data)
+	return err == nil && file.ContentID() == id, nil
 }
 
 // 旧文件 ID 可能对应不同版本；校验已有记录以保留历史快照。
