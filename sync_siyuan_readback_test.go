@@ -25,10 +25,12 @@ func TestSiYuanPublishedSyncRefReadback(t *testing.T) {
 		wantReads  int
 		wantChecks int
 		wantErr    error
+		minElapsed time.Duration
 	}{
 		{name: "current on first read", refs: []string{published}, wantReads: 1, wantChecks: 1},
-		{name: "recovers", refs: []string{previous, previous, published}, wantReads: 3, wantChecks: 3},
-		{name: "third version on retry", refs: []string{previous, third}, wantReads: 2, wantChecks: 1, wantErr: ErrCloudSyncChanged},
+		{name: "recovers", refs: []string{previous, previous, published}, wantReads: 3, wantChecks: 3, minElapsed: 3900 * time.Millisecond},
+		{name: "recovers on later final retry", refs: []string{previous, previous, previous, published}, wantReads: 4, wantChecks: 4, minElapsed: 5500 * time.Millisecond},
+		{name: "third version on retry", refs: []string{previous, third}, wantReads: 2, wantChecks: 1, wantErr: ErrCloudSyncChanged, minElapsed: 1400 * time.Millisecond},
 		{name: "third version on first read", refs: []string{third}, wantReads: 1, wantErr: ErrCloudSyncChanged},
 		{name: "readback deadline", refs: []string{previous}, blockRead: 2, wantReads: 2, wantChecks: 1, wantErr: ErrCloudSyncChanged},
 		{name: "old version persists", refs: []string{previous, previous, previous, previous}, wantReads: 4, wantChecks: 3, wantErr: ErrCloudSyncChanged},
@@ -67,8 +69,12 @@ func TestSiYuanPublishedSyncRefReadback(t *testing.T) {
 			repo := &Repo{cloud: backend, cloudLease: &cloudSyncLease{record: record}}
 			started := time.Now()
 			err := repo.verifyPublishedCloudSyncRef(cloudSyncRef{id: previous, exists: true}, published)
-			if elapsed := time.Since(started); test.blockRead != 0 && elapsed > siYuanReadbackRetryTimeout+time.Second {
+			elapsed := time.Since(started)
+			if test.blockRead != 0 && elapsed > siYuanReadbackRetryTimeout+time.Second {
 				t.Fatalf("stalled request exceeded the readback deadline: %s", elapsed)
+			}
+			if elapsed < test.minElapsed {
+				t.Fatalf("readback completed too early: %s, want at least %s", elapsed, test.minElapsed)
 			}
 			if !errors.Is(err, test.wantErr) {
 				t.Fatalf("error = %v, want %v", err, test.wantErr)

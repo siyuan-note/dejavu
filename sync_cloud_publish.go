@@ -12,7 +12,7 @@ import (
 )
 
 const cloudLatestRef = "refs/latest"
-const siYuanReadbackRetryTimeout = 2 * time.Second
+const siYuanReadbackRetryTimeout = 7 * time.Second
 
 type cloudSyncRef struct {
 	id     string
@@ -166,7 +166,7 @@ func (repo *Repo) retryPublishedSiYuanSyncRef(backend *cloud.SiYuan, base cloudS
 	}()
 
 	started := time.Now()
-	offsets := [...]time.Duration{100 * time.Millisecond, 250 * time.Millisecond, 500 * time.Millisecond}
+	offsets := [...]time.Duration{1500 * time.Millisecond, 4 * time.Second, 6 * time.Second}
 	for attempt, offset := range offsets {
 		select {
 		case <-ctx.Done():
