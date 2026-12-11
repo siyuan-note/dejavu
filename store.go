@@ -154,6 +154,13 @@ func (store *Store) Purge(ctx context.Context, retentionIndexIDs ...string) (ret
 		logging.LogErrorf("read refs failed: %s", err)
 		return
 	}
+	pending, err := readSiYuanPublication(store.Path)
+	if err != nil {
+		return nil, err
+	}
+	if pending != nil {
+		refIndexIDs[pending.Local] = true
+	}
 	for _, retentionIndexID := range retentionIndexIDs { // 指定保留的索引算作被引用
 		refIndexIDs[retentionIndexID] = true
 	}

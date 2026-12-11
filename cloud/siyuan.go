@@ -76,17 +76,15 @@ func (siyuan *SiYuan) UploadObject(filePath string, overwrite bool) (length int6
 	err = formUploader.PutFile(siyuan.Context(), &ret, uploadToken, key, absFilePath, nil)
 	trace.logResult(ret, overwrite, err)
 	if nil != err {
-		if msg := fmt.Sprintf("%s", err); strings.Contains(msg, "file exists") {
-			err = nil
+		if isSiYuanFileExists(err) {
+			if filePath != siyuanSyncLatestRef || !overwrite {
+				err = nil
+			}
 			return
 		}
 
 		logging.LogErrorf("upload object [%s] failed: %s", key, err)
 		if e, ok := err.(*client.ErrorInfo); ok {
-			if 614 == e.Code || strings.Contains(e.Err, "file exists") {
-				err = nil
-				return
-			}
 			logging.LogErrorf("error detail: %s", e.ErrorDetail())
 		}
 
@@ -95,17 +93,15 @@ func (siyuan *SiYuan) UploadObject(filePath string, overwrite bool) (length int6
 		err = formUploader.PutFile(siyuan.Context(), &ret, uploadToken, key, absFilePath, nil)
 		trace.logResult(ret, overwrite, err)
 		if nil != err {
-			if msg := fmt.Sprintf("%s", err); strings.Contains(msg, "file exists") {
-				err = nil
+			if isSiYuanFileExists(err) {
+				if filePath != siyuanSyncLatestRef || !overwrite {
+					err = nil
+				}
 				return
 			}
 
 			logging.LogErrorf("upload object [%s] failed: %s", key, err)
 			if e, ok := err.(*client.ErrorInfo); ok {
-				if 614 == e.Code || strings.Contains(e.Err, "file exists") {
-					err = nil
-					return
-				}
 
 				logging.LogErrorf("error detail: %s", e.ErrorDetail())
 			}
@@ -136,17 +132,15 @@ func (siyuan *SiYuan) UploadBytes(filePath string, data []byte, overwrite bool) 
 	err = formUploader.Put(siyuan.Context(), &ret, uploadToken, key, bytes.NewReader(data), length, &storage.PutExtra{})
 	trace.logResult(ret, overwrite, err)
 	if nil != err {
-		if msg := fmt.Sprintf("%s", err); strings.Contains(msg, "file exists") {
-			err = nil
+		if isSiYuanFileExists(err) {
+			if filePath != siyuanSyncLatestRef || !overwrite {
+				err = nil
+			}
 			return
 		}
 
 		logging.LogErrorf("upload object [%s] failed: %s", key, err)
 		if e, ok := err.(*client.ErrorInfo); ok {
-			if 614 == e.Code || strings.Contains(e.Err, "file exists") {
-				err = nil
-				return
-			}
 			logging.LogErrorf("error detail: %s", e.ErrorDetail())
 		}
 
@@ -155,17 +149,15 @@ func (siyuan *SiYuan) UploadBytes(filePath string, data []byte, overwrite bool) 
 		err = formUploader.Put(siyuan.Context(), &ret, uploadToken, key, bytes.NewReader(data), length, &storage.PutExtra{})
 		trace.logResult(ret, overwrite, err)
 		if nil != err {
-			if msg := fmt.Sprintf("%s", err); strings.Contains(msg, "file exists") {
-				err = nil
+			if isSiYuanFileExists(err) {
+				if filePath != siyuanSyncLatestRef || !overwrite {
+					err = nil
+				}
 				return
 			}
 
 			logging.LogErrorf("upload object [%s] failed: %s", key, err)
 			if e, ok := err.(*client.ErrorInfo); ok {
-				if 614 == e.Code || strings.Contains(e.Err, "file exists") {
-					err = nil
-					return
-				}
 
 				logging.LogErrorf("error detail: %s", e.ErrorDetail())
 			}
@@ -175,6 +167,13 @@ func (siyuan *SiYuan) UploadBytes(filePath string, data []byte, overwrite bool) 
 
 	//logging.LogInfof("uploaded object [%s]", key)
 	return
+}
+
+func isSiYuanFileExists(err error) bool {
+	if sdkErr, ok := err.(*client.ErrorInfo); ok && (sdkErr.Code == 614 || strings.Contains(sdkErr.Err, "file exists")) {
+		return true
+	}
+	return strings.Contains(err.Error(), "file exists")
 }
 
 func (siyuan *SiYuan) DownloadObject(filePath string) (ret []byte, err error) {

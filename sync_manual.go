@@ -69,6 +69,9 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 	if err = checkSyncSourcePreview(context, latest.ID, cloudLatest.ID); err != nil {
 		return
 	}
+	if err = repo.reconcilePendingSiYuanPublication(base, cloudLatest.ID, context); err != nil {
+		return
+	}
 
 	if cloudLatest.ID == latest.ID || "" == cloudLatest.ID {
 		// 数据一致或者云端为空，直接返回
@@ -329,6 +332,9 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 	trafficStat.DownloadBytes += length
 	trafficStat.APIPut++
 	if err = checkSyncSourcePreview(context, latest.ID, cloudLatest.ID); err != nil {
+		return
+	}
+	if err = repo.reconcilePendingSiYuanPublication(base, cloudLatest.ID, context); err != nil {
 		return
 	}
 

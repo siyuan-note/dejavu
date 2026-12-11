@@ -32,8 +32,8 @@ func TestSiYuanPublishedSyncRefReadback(t *testing.T) {
 		{name: "recovers on later final retry", refs: []string{previous, previous, previous, published}, wantReads: 4, wantChecks: 4, minElapsed: 5500 * time.Millisecond},
 		{name: "third version on retry", refs: []string{previous, third}, wantReads: 2, wantChecks: 1, wantErr: ErrCloudSyncChanged, minElapsed: 1400 * time.Millisecond},
 		{name: "third version on first read", refs: []string{third}, wantReads: 1, wantErr: ErrCloudSyncChanged},
-		{name: "readback deadline", refs: []string{previous}, blockRead: 2, wantReads: 2, wantChecks: 1, wantErr: ErrCloudSyncChanged},
-		{name: "old version persists", refs: []string{previous, previous, previous, previous}, wantReads: 4, wantChecks: 3, wantErr: ErrCloudSyncChanged},
+		{name: "readback deadline", refs: []string{previous}, blockRead: 2, wantReads: 2, wantChecks: 1, wantErr: ErrSiYuanSyncPublishPending},
+		{name: "old version persists", refs: []string{previous, previous, previous, previous}, wantReads: 4, wantChecks: 3, wantErr: ErrSiYuanSyncPublishPending},
 		{name: "lock lost before retry", refs: []string{previous}, loseLock: 1, wantReads: 1, wantChecks: 1, wantErr: ErrCloudSyncChanged},
 		{name: "lock lost during retry", refs: []string{previous, published}, loseLock: 2, wantReads: 2, wantChecks: 2, wantErr: ErrCloudSyncChanged},
 	} {
@@ -78,6 +78,9 @@ func TestSiYuanPublishedSyncRefReadback(t *testing.T) {
 			}
 			if !errors.Is(err, test.wantErr) {
 				t.Fatalf("error = %v, want %v", err, test.wantErr)
+			}
+			if errors.Is(err, ErrSiYuanSyncPublishPending) != (test.wantErr == ErrSiYuanSyncPublishPending) {
+				t.Fatalf("readback result was misclassified: %v", err)
 			}
 			if int(reads.Load()) != test.wantReads || int(checks.Load()) != test.wantChecks {
 				t.Fatalf("readbacks = %d, lock checks = %d, want %d and %d", reads.Load(), checks.Load(), test.wantReads, test.wantChecks)

@@ -182,7 +182,11 @@ func (repo *Repo) Sync(context map[string]interface{}) (mergeResult *MergeResult
 	}
 
 	skipCloudPreflight, _ := context["skipCloudPreflight"].(bool)
-	if !skipCloudPreflight {
+	pendingPublication, err := repo.readPendingSiYuanPublication()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !skipCloudPreflight && pendingPublication == nil {
 		mergeResult = &MergeResult{Time: time.Now()}
 		trafficStat = &TrafficStat{m: &sync.Mutex{}}
 		latest, latestErr := repo.Latest()
@@ -257,6 +261,9 @@ func (repo *Repo) sync(context map[string]interface{}) (mergeResult *MergeResult
 	trafficStat.DownloadBytes += length
 	trafficStat.APIGet++
 	if err = repo.checkSyncSource(cloudLatest.ID); err != nil {
+		return
+	}
+	if err = repo.reconcilePendingSiYuanPublication(base, cloudLatest.ID, context); err != nil {
 		return
 	}
 
@@ -1007,6 +1014,11 @@ func (repo *Repo) updateCloudIndexes(latest *entity.Index, trafficStat *TrafficS
 
 	length, err = repo.publishCloudSyncRef(base, latest.ID, local == latest, context)
 	if err != nil {
+		if errors.Is(err, ErrSiYuanSyncPublishPending) {
+			if saveErr := repo.savePendingSiYuanPublication(base, latest.ID, local.ID); saveErr != nil {
+				return errors.Join(err, saveErr)
+			}
+		}
 		return err
 	}
 	trafficStat.UploadFileCount++

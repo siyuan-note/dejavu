@@ -3,6 +3,7 @@ package dejavu
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -13,6 +14,9 @@ import (
 
 const cloudLatestRef = "refs/latest"
 const siYuanReadbackRetryTimeout = 7 * time.Second
+
+// ErrSiYuanSyncPublishPending 表示旧引用仍可见，暂时无法确认最近一次官方云发布。
+var ErrSiYuanSyncPublishPending = fmt.Errorf("waiting for the official cloud to confirm the published snapshot: %w", ErrCloudSyncChanged)
 
 type cloudSyncRef struct {
 	id     string
@@ -161,7 +165,7 @@ func (repo *Repo) retryPublishedSiYuanSyncRef(backend *cloud.SiYuan, base cloudS
 			err = parentErr
 		} else if ctx.Err() != nil {
 			logging.LogWarnf("cloud sync validation failed [stage=after-publish, reason=reference-readback-retry-timeout]")
-			err = ErrCloudSyncChanged
+			err = ErrSiYuanSyncPublishPending
 		}
 	}()
 
@@ -195,5 +199,5 @@ func (repo *Repo) retryPublishedSiYuanSyncRef(backend *cloud.SiYuan, base cloudS
 		}
 	}
 	logging.LogWarnf("cloud sync validation failed [stage=after-publish, reason=reference-readback-retries-exhausted]")
-	return ErrCloudSyncChanged
+	return ErrSiYuanSyncPublishPending
 }
