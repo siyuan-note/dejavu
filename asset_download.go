@@ -511,7 +511,17 @@ func (repo *Repo) EnsureFileChunks(file *entity.File, context map[string]interfa
 }
 
 func (repo *Repo) ensureFileChunks(file *entity.File, context map[string]interface{}) error {
-	if !validAssetFile(file) {
+	validated := file
+	if file != nil && repo.repairWidgetPathsOnDownload && strings.Contains(file.Path, "\\") {
+		target := strings.ReplaceAll(file.Path, "\\", "/")
+		if isLegacyWidgetDownloadPath(file.Path, target) && validDownloadPath(target) {
+			// 补齐历史分块只校验规范路径，不改写历史快照中的文件记录。
+			normalized := *file
+			normalized.Path = target
+			validated = &normalized
+		}
+	}
+	if !validAssetFile(validated) {
 		return invalidAssetFileError("ensure chunks", file)
 	}
 	missing, err := repo.localNotFoundChunks(file.Chunks)

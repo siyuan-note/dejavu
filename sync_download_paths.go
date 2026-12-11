@@ -17,6 +17,7 @@ import (
 )
 
 const widgetPathPrefix = "/widgets/"
+const pluginPathPrefix = "/plugins/"
 const downloadPathConflictPrefix = "/.siyuan-path-conflicts/"
 const widgetPathConflictPrefix = "/widgets" + downloadPathConflictPrefix
 
@@ -35,11 +36,14 @@ func (repo *Repo) planDownloadPaths(files []*entity.File) (downloadPathPlan, err
 	aliases := map[string][]*entity.File{}
 	widgetTargets := map[string]bool{}
 	for _, file := range files {
-		widget := repo.repairWidgetPathsOnDownload && strings.HasPrefix(file.Path, widgetPathPrefix)
-		if (!widget && !repo.preferCanonicalPathsOnDownload) || !strings.Contains(file.Path, "\\") {
+		if !strings.Contains(file.Path, "\\") {
 			continue
 		}
 		target := strings.ReplaceAll(file.Path, "\\", "/")
+		widget := repo.repairWidgetPathsOnDownload && isLegacyWidgetDownloadPath(file.Path, target)
+		if !widget && !repo.preferCanonicalPathsOnDownload {
+			continue
+		}
 		if widget {
 			rel := strings.TrimPrefix(target, widgetPathPrefix)
 			if !strings.Contains(rel, "/") || !validDownloadPath(target) {
@@ -88,8 +92,12 @@ func (repo *Repo) planDownloadPaths(files []*entity.File) (downloadPathPlan, err
 		}
 		repaired := *group[0]
 		repaired.Path = target
-		// 新路径使用独立对象 ID，历史快照仍通过原 ID 读取原始记录。
-		repaired.ID = util.Hash([]byte("widget-download-path\x00" + group[0].ID + "\x00" + target))
+		// 挂件保留既有修复记录的 ID，插件挂件文件按规范路径和内容生成 ID。
+		if strings.HasPrefix(target, widgetPathPrefix) {
+			repaired.ID = util.Hash([]byte("widget-download-path\x00" + group[0].ID + "\x00" + target))
+		} else {
+			repaired.ID = repaired.ContentID()
+		}
 		if problem := assetFileProblem(&repaired); problem != "" {
 			return plan, fmt.Errorf("invalid download file %q: %s", target, problem)
 		}
@@ -118,6 +126,16 @@ func (repo *Repo) planDownloadPaths(files []*entity.File) (downloadPathPlan, err
 		}
 	}
 	return plan, nil
+}
+
+func isLegacyWidgetDownloadPath(original, target string) bool {
+	if strings.HasPrefix(original, widgetPathPrefix) {
+		return true
+	}
+	// 插件包目录已经使用正斜杠，旧路径只在 widget 子目录内混用了分隔符。
+	rel, plugin := strings.CutPrefix(original, pluginPathPrefix)
+	name, _, nested := strings.Cut(rel, "/")
+	return plugin && nested && name != "" && strings.HasPrefix(target, pluginPathPrefix+name+"/widget/")
 }
 
 func validDownloadPath(target string) bool {

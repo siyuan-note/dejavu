@@ -24,7 +24,7 @@ type Options struct {
 	// OnCloudIndexList 接收 refs/ 列举及 S3 面板清单读取结果，nil 表示成功（含空列表），不改变同步的回退行为。
 	// 回调可能并发执行，且可能晚于获取最新索引返回；实现不得重入仓库操作。
 	OnCloudIndexList func(error)
-	// RepairWidgetPathsOnDownload 兼容双向同步和仅下载时云端快照中带反斜杠的挂件文件路径。
+	// RepairWidgetPathsOnDownload 兼容云端快照中带反斜杠的挂件文件路径，包括插件的 widget 子目录。
 	RepairWidgetPathsOnDownload bool
 	// PreferCanonicalPathsOnDownload 在同一云端快照的反斜杠别名对应已有正斜杠路径时保留正斜杠版本并备份别名。
 	PreferCanonicalPathsOnDownload bool
