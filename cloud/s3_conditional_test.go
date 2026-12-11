@@ -128,6 +128,9 @@ func TestS3UploadBytesIfUnchanged(t *testing.T) {
 		exists           bool
 		status           int
 		want             error
+		endpoint         string
+		retryETag        string
+		retryStatus      int
 	}{
 		{name: "create", status: http.StatusOK},
 		{name: "replace", exists: true, etag: `"old"`, status: http.StatusOK},
@@ -136,24 +139,49 @@ func TestS3UploadBytesIfUnchanged(t *testing.T) {
 		{name: "conflict", status: http.StatusConflict, code: "ConditionalRequestConflict", want: ErrCloudObjectChanged},
 		{name: "not implemented", status: http.StatusBadRequest, code: "NotImplemented", want: ErrCloudConditionalWriteUnsupported},
 		{name: "access denied", status: http.StatusForbidden, code: "AccessDenied"},
+		{name: "Spaces accepts quoted ETag", exists: true, etag: `"previous"`, status: http.StatusOK, endpoint: "https://ric1.digitaloceanspaces.com"},
+		{name: "Spaces requires unquoted ETag", exists: true, etag: `"previous-2"`, status: http.StatusPreconditionFailed,
+			code: "PreconditionFailed", endpoint: "https://sfo3.digitaloceanspaces.com", retryETag: "previous-2", retryStatus: http.StatusOK},
+		{name: "Spaces rejects stale ETag", exists: true, etag: `"previous"`, status: http.StatusPreconditionFailed, code: "PreconditionFailed",
+			endpoint: "https://sfo3.digitaloceanspaces.com", retryETag: "previous", retryStatus: http.StatusPreconditionFailed, want: ErrCloudObjectChanged},
+		{name: "Spaces retry does not authorize fallback", exists: true, etag: `"previous"`, status: http.StatusPreconditionFailed,
+			code: "PreconditionFailed", endpoint: "https://sfo3.digitaloceanspaces.com", retryETag: "previous", retryStatus: http.StatusNotImplemented},
+		{name: "Spaces preserves create precondition", status: http.StatusPreconditionFailed, code: "PreconditionFailed",
+			endpoint: "https://sfo3.digitaloceanspaces.com", want: ErrCloudObjectChanged},
+		{name: "Spaces does not use wildcard ETag", exists: true, etag: `"*"`, status: http.StatusPreconditionFailed, code: "PreconditionFailed",
+			endpoint: "https://sfo3.digitaloceanspaces.com", want: ErrCloudObjectChanged},
+		{name: "Spaces lookalike", exists: true, etag: `"previous"`, status: http.StatusPreconditionFailed, code: "PreconditionFailed",
+			endpoint: "https://sfo3.digitaloceanspaces.com.example.org", want: ErrCloudObjectChanged},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
 			client := &http.Client{Transport: conditionalTransport(func(r *http.Request) (*http.Response, error) {
 				calls++
-				if r.Method != http.MethodPut || r.Header.Get("If-Match") != tc.etag ||
+				wantETag, status := tc.etag, tc.status
+				if calls == 2 {
+					wantETag, status = tc.retryETag, tc.retryStatus
+				}
+				if r.Method != http.MethodPut || r.Header.Get("If-Match") != wantETag ||
 					(r.Header.Get("If-None-Match") == "*") == tc.exists {
 					t.Fatalf("unexpected conditional request: %s %v", r.Method, r.Header)
 				}
+				payload, err := io.ReadAll(r.Body)
+				if err != nil || string(payload) != "new" {
+					t.Fatalf("unexpected request body: %q (%v)", payload, err)
+				}
 				body := ""
-				if tc.code != "" {
+				if status >= 400 && tc.code != "" {
 					body = "<Error><Code>" + tc.code + "</Code><Message>test</Message></Error>"
 				}
-				return &http.Response{StatusCode: tc.status, Header: http.Header{"Content-Type": {"application/xml"}},
+				return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/xml"}},
 					Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 			})}
-			s3 := NewS3(&BaseCloud{Conf: &Conf{S3: &ConfS3{Bucket: "bucket", Timeout: 5}}}, client)
-			s3.service = as3.New(as3.Options{Region: "us-east-1", BaseEndpoint: aws.String("http://localhost"),
+			endpoint := tc.endpoint
+			if endpoint == "" {
+				endpoint = "http://localhost"
+			}
+			s3 := NewS3(&BaseCloud{Conf: &Conf{S3: &ConfS3{Bucket: "bucket", Endpoint: endpoint, Timeout: 5}}}, client)
+			s3.service = as3.New(as3.Options{Region: "us-east-1", BaseEndpoint: aws.String(endpoint),
 				UsePathStyle: true, Credentials: aws.AnonymousCredentials{}, HTTPClient: client, RetryMaxAttempts: 1})
 			length, err := s3.UploadBytesIfUnchanged("refs/latest", []byte("new"), tc.etag, tc.exists)
 			switch {
@@ -165,6 +193,10 @@ func TestS3UploadBytesIfUnchanged(t *testing.T) {
 				if err == nil || errors.Is(err, ErrCloudConditionalWriteUnsupported) || errors.Is(err, ErrCloudObjectChanged) {
 					t.Fatalf("access denial was classified as a retry: %v", err)
 				}
+			case tc.retryStatus == http.StatusNotImplemented:
+				if err == nil || errors.Is(err, ErrCloudConditionalWriteUnsupported) || errors.Is(err, ErrCloudObjectChanged) {
+					t.Fatalf("unexpected classification for failed conditional retry: %v", err)
+				}
 			default:
 				if err != nil || length != 3 {
 					t.Fatalf("unexpected upload result (%d, %v)", length, err)
@@ -173,6 +205,8 @@ func TestS3UploadBytesIfUnchanged(t *testing.T) {
 			wantCalls := 1
 			if tc.status == 0 {
 				wantCalls = 0
+			} else if tc.retryETag != "" {
+				wantCalls = 2
 			}
 			if calls != wantCalls {
 				t.Fatalf("got %d requests, want %d", calls, wantCalls)

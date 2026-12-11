@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"path"
 	"strings"
 	"time"
@@ -37,14 +38,37 @@ func (s3 *S3) UploadBytesIfUnchanged(filePath string, data []byte, etag string, 
 	} else {
 		input.IfNoneMatch = aws.String("*")
 	}
-	_, err := s3.getService().PutObject(ctx, input)
+	service := s3.getService()
+	_, err := service.PutObject(ctx, input)
 	if err == nil {
 		return int64(len(data)), nil
 	}
 	var responseErr *smithyhttp.ResponseError
 	if errors.As(err, &responseErr) {
 		switch responseErr.HTTPStatusCode() {
-		case http.StatusConflict, http.StatusPreconditionFailed:
+		case http.StatusPreconditionFailed:
+			if retryETag := spacesWriteETag(s3.Conf.S3.Endpoint, etag); exists && retryETag != "" {
+				input.IfMatch = aws.String(retryETag)
+				input.Body = bytes.NewReader(data)
+				_, err = service.PutObject(ctx, input)
+				if err == nil {
+					return int64(len(data)), nil
+				}
+				if !errors.As(err, &responseErr) {
+					return 0, err
+				}
+				switch responseErr.HTTPStatusCode() {
+				case http.StatusPreconditionFailed, http.StatusConflict:
+					return 0, ErrCloudObjectChanged
+				case http.StatusNotFound:
+					if s3.isErrNotFound(err) {
+						return 0, ErrCloudObjectChanged
+					}
+				}
+				return 0, err
+			}
+			return 0, ErrCloudObjectChanged
+		case http.StatusConflict:
 			return 0, ErrCloudObjectChanged
 		case http.StatusNotFound:
 			if exists && s3.isErrNotFound(err) {
@@ -69,6 +93,22 @@ func (s3 *S3) UploadBytesIfUnchanged(filePath string, data []byte, etag string, 
 		}
 	}
 	return 0, err
+}
+
+// 部分 Spaces 区域只接受不带引号的 If-Match。重试仍使用同一个 ETag。
+func spacesWriteETag(endpoint, etag string) string {
+	if len(etag) < 3 || etag[0] != '"' || etag[len(etag)-1] != '"' {
+		return ""
+	}
+	unquoted := etag[1 : len(etag)-1]
+	if strings.ContainsAny(unquoted, "*,\" \t") {
+		return ""
+	}
+	parsed, err := url.Parse(endpoint)
+	if err != nil || parsed.Scheme != "https" || !strings.HasSuffix(strings.ToLower(parsed.Hostname()), ".digitaloceanspaces.com") {
+		return ""
+	}
+	return unquoted
 }
 
 // DownloadObjectIfChanged 原样回传 ETag，304 返回 notModified，不把 ETag 当作内容校验和。
