@@ -170,6 +170,10 @@ func (repo *Repo) Sync(context map[string]interface{}) (mergeResult *MergeResult
 	defer repo.normalizeCheckoutError(&err)
 	lock.Lock()
 	defer lock.Unlock()
+	if read, _ := context[syncIndexReadKey].(*syncIndexRead); read != nil && read.repo == repo {
+		// 即使取消、换源或提前失败，后续调用也必须重新验证云端对象。
+		defer func() { read.repo = nil }()
+	}
 	defer repo.finishSyncSource(&err)
 	if err = repo.checkoutCanceled(); err != nil {
 		return
@@ -1920,11 +1924,15 @@ func (repo *Repo) localUpsertFiles(latest *entity.Index, cloudLatest *entity.Ind
 
 func (repo *Repo) UpdateLatestSync(index *entity.Index) (err error) {
 	refs := filepath.Join(repo.Path, "refs")
+	name := filepath.Join(refs, "latest-sync")
+	if current, readErr := os.ReadFile(name); readErr == nil && string(current) == index.ID {
+		return nil
+	}
 	err = os.MkdirAll(refs, 0755)
 	if nil != err {
 		return
 	}
-	err = gulu.File.WriteFileSafer(filepath.Join(refs, "latest-sync"), []byte(index.ID), 0644)
+	err = gulu.File.WriteFileSafer(name, []byte(index.ID), 0644)
 	if nil != err {
 		return
 	}
@@ -2399,12 +2407,18 @@ func (repo *Repo) verifiedCloudIndex(id string, context map[string]interface{}) 
 		return repo.downloadCloudIndex(id, context)
 	}
 	scope := repo.store.cachePrefix + repo.syncSource
-	var etag string
-	if verifiedHead.id == id && verifiedHead.scope == scope && (repo.syncSource != "" || verifiedHead.owner == repo.store) {
-		etag = verifiedHead.etag
-	}
+	etag, cached := repo.cachedSyncIndex(id)
 	key := "indexes/" + id
-	data, current, unchanged, err := reader.DownloadObjectIfChanged(key, etag)
+	var data []byte
+	var current string
+	var unchanged bool
+	var err error
+	if read, _ := context[syncIndexReadKey].(*syncIndexRead); read != nil && read.repo == repo &&
+		read.source == repo.syncSource && read.id == id && read.etag == etag {
+		data, current, unchanged, err = read.data, read.current, read.unchanged, read.err
+	} else {
+		data, current, unchanged, err = reader.DownloadObjectIfChanged(key, etag)
+	}
 	if err != nil {
 		return 0, nil, err
 	}
@@ -2412,7 +2426,7 @@ func (repo *Repo) verifiedCloudIndex(id string, context map[string]interface{}) 
 		if etag == "" || current != etag {
 			return 0, nil, cloud.ErrCloudCheckFailed
 		}
-		return 0, verifiedHead.index, nil
+		return 0, cached, nil
 	}
 	// 首次响应也走常规解析和重试；重试直接读取时丢弃已失效的版本标记。
 	first := true
@@ -2429,6 +2443,7 @@ func (repo *Repo) verifiedCloudIndex(id string, context map[string]interface{}) 
 		if tag := usableCloudSnapshotETag(current); tag != "" && !strings.HasPrefix(tag, "W/") {
 			verifiedHead.scope, verifiedHead.id = scope, id
 			verifiedHead.etag, verifiedHead.index = tag, index
+			repo.rememberSyncIndex(index, tag)
 			if repo.syncSource == "" {
 				verifiedHead.owner = repo.store
 			}

@@ -1,6 +1,7 @@
 package dejavu
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -110,7 +111,11 @@ func (repo *Repo) writeSyncSource() error {
 	if err != nil {
 		return err
 	}
-	return gulu.File.WriteFileSafer(filepath.Join(repo.Path, "sync-source.json"), data, 0600)
+	name := filepath.Join(repo.Path, "sync-source.json")
+	if current, readErr := os.ReadFile(name); readErr == nil && bytes.Equal(current, data) {
+		return nil
+	}
+	return gulu.File.WriteFileSafer(name, data, 0600)
 }
 
 // 调用方确认同步来源后一起推进基点与绑定，后续资源补齐失败不会使已提交基点失配。
