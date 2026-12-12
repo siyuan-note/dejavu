@@ -26,6 +26,33 @@ jobs:
         with:
           go-version-file: 'go.mod'
       - run: go test . -run '^TestSyncCaseOnlyRename$' -count=1
+  test-linux-exfat:
+    name: Test Local Upload on Linux exFAT (fuseblk)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+      - name: Test on a FUSE-mounted exFAT disk image
+        run: |
+          go test -c -o "$RUNNER_TEMP/cloud.test" ./cloud
+          sudo apt-get update
+          sudo apt-get install -y exfatprogs exfat-fuse
+          mount="$RUNNER_TEMP/dejavu-exfat"
+          image="$RUNNER_TEMP/dejavu-exfat.img"
+          mkdir "$mount"
+          truncate -s 64M "$image"
+          mkfs.exfat "$image"
+          device=$(sudo losetup --find --show "$image")
+          cleanup() {
+            if mountpoint -q "$mount"; then sudo umount "$mount"; fi
+            sudo losetup -d "$device"
+          }
+          trap cleanup EXIT
+          sudo mount.exfat-fuse -o "uid=$(id -u),gid=$(id -g)" "$device" "$mount"
+          test "$(findmnt -n -o FSTYPE -T "$mount")" = fuseblk
+          TMPDIR="$mount" "$RUNNER_TEMP/cloud.test" -test.run '^TestLocalUpload' -test.count=10 -test.v
   test-macos-exfat:
     name: Test Local Upload on macOS exFAT
     runs-on: macos-15
