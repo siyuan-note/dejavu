@@ -39,7 +39,7 @@ func TestLatestRejectsInvalidRef(t *testing.T) {
 				t.Fatal(err)
 			}
 			got, err := repo.Latest()
-			if got != nil || !errors.Is(err, ErrRepoFatal) || errors.Is(err, ErrNotFoundIndex) {
+			if got != nil || !errors.Is(err, ErrRepoFatal) || !errors.Is(err, ErrInvalidSnapshotRef) || errors.Is(err, ErrNotFoundIndex) {
 				t.Fatalf("expected invalid reference error, got index=%v, err=%v", got, err)
 			}
 			if c.downloads != 0 || c.uploads != 0 || c.removes != 0 {
@@ -104,7 +104,10 @@ func TestLatestRecovery(t *testing.T) {
 				if err == nil || errors.Is(err, ErrNotFoundIndex) {
 					t.Fatalf("unexpected error: %v", err)
 				}
-				if (mode == "offline" || mode == "missing") && !errors.Is(err, ErrRepoFatal) {
+				if mode == "offline" && !errors.Is(err, ErrMissingSnapshotIndex) {
+					t.Fatal(err)
+				}
+				if mode == "missing" && !errors.Is(err, ErrMissingLatestIndex) {
 					t.Fatal(err)
 				}
 				if mode == "auth" && !errors.Is(err, cloud.ErrDecryptFailed) {

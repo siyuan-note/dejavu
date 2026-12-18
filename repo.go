@@ -1121,7 +1121,7 @@ func (repo *Repo) index0(memo string, checkChunks bool, context map[string]inter
 				if nil != getErr {
 					logging.LogErrorf("get file [%s] failed: %s", fileID, getErr)
 					workerErrLock.Lock()
-					workerErrs = append(workerErrs, ErrRepoFatal)
+					workerErrs = append(workerErrs, snapshotFileReadError(getErr))
 					workerErrLock.Unlock()
 					return
 				}
@@ -1159,7 +1159,7 @@ func (repo *Repo) index0(memo string, checkChunks bool, context map[string]inter
 
 						if errors.Is(statErr, os.ErrNotExist) {
 							workerErrLock.Lock()
-							workerErrs = append(workerErrs, ErrRepoFatal)
+							workerErrs = append(workerErrs, ErrMissingSnapshotChunk)
 							workerErrLock.Unlock()
 							return
 						}

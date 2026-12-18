@@ -236,9 +236,9 @@ func (repo *Repo) Sync(context map[string]interface{}) (mergeResult *MergeResult
 			return
 		}
 
-		// 同步时索引或对象（文件、分块）缺失，需要告知用户数据仓库已经损坏。
+		// 路径只能说明同步所需的数据缺失，不能据此判断整个仓库损坏。
 		logging.LogErrorf("sync failed: %s", err)
-		err = ErrRepoFatal
+		err = ErrMissingSyncData
 	}
 	return
 }
@@ -2161,7 +2161,7 @@ func (repo *Repo) checkLegacySyncUpload(file *entity.File) (bool, error) {
 		return false, err
 	}
 	if !equalSyncFileVersion(file, remote) {
-		return false, fmt.Errorf("%w: different history at cloud file [%s]", ErrRepoFatal, file.ID)
+		return false, fmt.Errorf("%w [%s]", ErrCloudHistoryMismatch, file.ID)
 	}
 	return false, nil
 }
@@ -2174,7 +2174,7 @@ func (repo *Repo) latestSync(context map[string]interface{}) (*entity.Index, err
 	if err != nil {
 		return nil, err
 	}
-	return repo.refIndex(strings.TrimSpace(string(data)), context)
+	return repo.refIndex(strings.TrimSpace(string(data)), context, ErrMissingSyncIndex)
 }
 
 func (repo *Repo) downloadCloudChunk(id string, count, total int, context map[string]interface{}) (length int64, ret *entity.Chunk, err error) {
@@ -2194,7 +2194,7 @@ func (repo *Repo) downloadCloudChunk(id string, count, total int, context map[st
 	}
 	length = int64(len(data))
 	if util.Hash(data) != id {
-		err = ErrRepoFatal
+		err = ErrCloudChunkMismatch
 		logging.LogErrorf("cloud chunk [%s] hash mismatch", id)
 		return
 	}
@@ -2298,7 +2298,7 @@ func decodeCloudFile(id string, data []byte) (*entity.File, error) {
 		return nil, err
 	}
 	if file.ID != id {
-		return nil, fmt.Errorf("%w: cloud file [%s] ID mismatch", ErrRepoFatal, id)
+		return nil, fmt.Errorf("%w [%s]", ErrCloudFileMismatch, id)
 	}
 	return file, nil
 }

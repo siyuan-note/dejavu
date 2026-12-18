@@ -2,7 +2,6 @@ package dejavu
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 
@@ -68,14 +67,14 @@ func (repo *Repo) CheckSnapshot() (bool, error) {
 	}
 	id := string(data)
 	if !util.IsValidID(id) {
-		return false, fmt.Errorf("%w: invalid latest index ID", ErrRepoFatal)
+		return false, ErrInvalidSnapshotRef
 	}
 	latest, err := repo.store.GetIndex(id)
 	if err != nil {
 		return false, err
 	}
 	if latest.ID != id || !latest.VerifyAESKey(repo.store.AesKey) {
-		return false, fmt.Errorf("%w: invalid snapshot index", ErrRepoFatal)
+		return false, ErrInvalidSnapshotIndex
 	}
 	// 读取实际文件对象，避免缓存文件缺失或损坏时触发缓存删除，也保留认证读取。
 	latestFiles, err := repo.getFiles(latest.Files)
@@ -104,7 +103,7 @@ func (repo *Repo) SetSnapshotMemo(id, memo string) error {
 		return err
 	}
 	if index.ID != id || !index.VerifyAESKey(repo.store.AesKey) {
-		return fmt.Errorf("%w: invalid snapshot index", ErrRepoFatal)
+		return ErrInvalidSnapshotIndex
 	}
 	updated := *index
 	updated.Memo = memo

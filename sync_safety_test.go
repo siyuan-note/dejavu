@@ -164,7 +164,7 @@ func TestSyncMissingCommonSnapshotPreservesDeletions(t *testing.T) {
 					t.Fatalf("common snapshot not restored: %v", err)
 				}
 			} else {
-				if !errors.Is(err, ErrRepoFatal) {
+				if !errors.Is(err, ErrRepoFatal) || !errors.Is(err, ErrMissingSyncIndex) {
 					t.Fatalf("lost baseline: %v", err)
 				}
 				requireSyncText(t, b, "/gone.txt", "original")

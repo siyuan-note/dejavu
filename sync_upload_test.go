@@ -334,7 +334,7 @@ func TestSyncUploadRejectsDifferentHistoricalLegacyRecord(t *testing.T) {
 	if historical.ID != local.ID || equalFileContent(historical, local) {
 		t.Fatal("expected different versions with the same legacy ID")
 	}
-	if _, err := b.SyncUpload(nil); !errors.Is(err, ErrRepoFatal) {
+	if _, err := b.SyncUpload(nil); !errors.Is(err, ErrCloudHistoryMismatch) {
 		t.Fatalf("expected historical record conflict, got %v", err)
 	}
 	backend.requireUploads(t, historical, 1, 1)

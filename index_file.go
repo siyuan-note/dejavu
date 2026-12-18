@@ -28,7 +28,7 @@ func (repo *Repo) putIndexedFile(file *entity.File, stamp fileStamp) error {
 		return err
 	}
 	if previous.ID != file.ID || previous.ContentID() != file.ID {
-		return fmt.Errorf("%w: inconsistent indexed file: %s", ErrRepoFatal, file.Path)
+		return fmt.Errorf("%w: %s", ErrInconsistentIndexedFile, file.Path)
 	}
 	return nil
 }

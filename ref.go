@@ -45,13 +45,13 @@ func (repo *Repo) Latest() (ret *entity.Index, err error) {
 		logging.LogErrorf("read latest index [%s] failed: %s", latest, err)
 		return
 	}
-	return repo.refIndex(string(data), nil)
+	return repo.refIndex(string(data), nil, ErrMissingLatestIndex)
 }
 
 // refIndex 只从云端补回引用指定的快照。已有索引损坏或验证失败时保留现场。
-func (repo *Repo) refIndex(id string, context map[string]interface{}) (*entity.Index, error) {
+func (repo *Repo) refIndex(id string, context map[string]interface{}, missingRemote error) (*entity.Index, error) {
 	if !util.IsValidID(id) {
-		return nil, fmt.Errorf("%w: invalid index ID %q", ErrRepoFatal, id)
+		return nil, fmt.Errorf("%w: invalid index ID %q", ErrInvalidSnapshotRef, id)
 	}
 	_, file := repo.store.IndexAbsPath(id)
 	var index *entity.Index
@@ -61,11 +61,11 @@ func (repo *Repo) refIndex(id string, context map[string]interface{}) (*entity.I
 	}
 	if errors.Is(err, os.ErrNotExist) {
 		if repo.cloud == nil {
-			return nil, fmt.Errorf("%w: missing referenced index %s", ErrRepoFatal, id)
+			return nil, fmt.Errorf("%w: %s", ErrMissingSnapshotIndex, id)
 		}
 		_, index, err = repo.downloadCloudIndex(id, context)
 		if errors.Is(err, cloud.ErrCloudObjectNotFound) {
-			return nil, fmt.Errorf("%w: missing referenced index %s", ErrRepoFatal, id)
+			return nil, fmt.Errorf("%w: %s", missingRemote, id)
 		}
 		if err == nil {
 			err = repo.store.PutIndex(index)
@@ -75,7 +75,7 @@ func (repo *Repo) refIndex(id string, context map[string]interface{}) (*entity.I
 		return nil, err
 	}
 	if index.ID != id {
-		return nil, fmt.Errorf("%w: referenced index mismatch %s", ErrRepoFatal, id)
+		return nil, fmt.Errorf("%w: %s", ErrSnapshotIndexMismatch, id)
 	}
 	if !index.VerifyAESKey(repo.store.AesKey) {
 		return nil, cloud.ErrDecryptFailed

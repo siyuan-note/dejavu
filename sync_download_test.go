@@ -66,6 +66,19 @@ func newIndexDownloadRepo(t *testing.T, c *indexDownloadCloud) *Repo {
 	return &Repo{Path: dir, store: store, cloud: c}
 }
 
+func TestCloudChunkHashMismatch(t *testing.T) {
+	c := &indexDownloadCloud{}
+	repo := newIndexDownloadRepo(t, c)
+	data, err := repo.store.encodeData([]byte("wrong chunk"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.replies = []indexDownloadReply{{data: data}}
+	if _, chunk, err := repo.downloadCloudChunk(expectedIndexID, 1, 1, nil); chunk != nil || !errors.Is(err, ErrCloudChunkMismatch) || !errors.Is(err, ErrRepoFatal) {
+		t.Fatalf("unexpected chunk=%v, err=%v", chunk, err)
+	}
+}
+
 func TestCloudObjectDownloadValidatesID(t *testing.T) {
 	backend := &indexDownloadCloud{}
 	repo := &Repo{cloud: backend}
@@ -95,10 +108,10 @@ func TestCloudFileMetadataID(t *testing.T) {
 	if err != nil || got == nil || got.ID != want.ID || got.Size != want.Size || !slices.Equal(got.Chunks, want.Chunks) {
 		t.Fatalf("matching ID returned file %+v and error %v", got, err)
 	}
-	if got, err := decodeCloudFile(otherFileID, data); got != nil || !errors.Is(err, ErrRepoFatal) {
+	if got, err := decodeCloudFile(otherFileID, data); got != nil || !errors.Is(err, ErrCloudFileMismatch) {
 		t.Fatalf("different ID returned file %+v and error %v", got, err)
 	}
-	if got, err := decodeCloudFile(fileID, []byte(`{}`)); got != nil || !errors.Is(err, ErrRepoFatal) {
+	if got, err := decodeCloudFile(fileID, []byte(`{}`)); got != nil || !errors.Is(err, ErrCloudFileMismatch) {
 		t.Fatalf("missing ID returned file %+v and error %v", got, err)
 	}
 }
