@@ -1094,6 +1094,7 @@ func (repo *Repo) index0(memo string, checkChunks bool, context map[string]inter
 	}
 
 	var upserts, removes, latestFiles []*entity.File
+	recovered := false
 	fullLatest := repo.getFullLatest(latest)
 	if nil != fullLatest {
 		latestFiles = fullLatest.Files
@@ -1182,9 +1183,18 @@ func (repo *Repo) index0(memo string, checkChunks bool, context map[string]inter
 			}
 			logging.LogInfof("get latest files [files=%d] cost [%s]", len(latestFiles), time.Since(start))
 			if 0 < len(workerErrs) {
-				err = workerErrs[0]
-				logging.LogErrorf("get latest files failed: %s", err)
-				return
+				for _, failure := range workerErrs {
+					if failure != ErrMissingSnapshotFile {
+						return nil, failure
+					}
+				}
+				latestFiles, err = repo.legacySnapshotFiles(latest)
+				if err != nil {
+					return nil, err
+				}
+				// 即使工作空间没有变化，也必须发布完整的新快照，不能继续沿用缺少文件记录的索引。
+				recovered = true
+				fullCheck = true
 			}
 		}
 	}
@@ -1199,7 +1209,7 @@ func (repo *Repo) index0(memo string, checkChunks bool, context map[string]inter
 	if err = repo.checkoutCanceled(); err != nil {
 		return
 	}
-	if 1 > len(upserts) && 1 > len(removes) {
+	if !recovered && 1 > len(upserts) && 1 > len(removes) {
 		ret = latest
 		err = repo.promoteIndexedAssets()
 		if err == nil {
@@ -1290,6 +1300,9 @@ func (repo *Repo) index0(memo string, checkChunks bool, context map[string]inter
 	if nil != err {
 		logging.LogErrorf("update latest failed: %s", err)
 		return
+	}
+	if recovered {
+		logging.LogInfof("rebuilt snapshot [%s] with legacy file references as [%s]", latest.ID, ret.ID)
 	}
 	err = repo.promoteIndexedAssets()
 	return

@@ -78,6 +78,12 @@ func (repo *Repo) CheckSnapshot() (bool, error) {
 	}
 	// 读取实际文件对象，避免缓存文件缺失或损坏时触发缓存删除，也保留认证读取。
 	latestFiles, err := repo.getFiles(latest.Files)
+	if errors.Is(err, os.ErrNotExist) {
+		// 预检查只判断能否创建替代快照，不提前改写当前引用。
+		if _, recoveryErr := repo.legacySnapshotFiles(latest); recoveryErr == nil {
+			return true, nil
+		}
+	}
 	if err != nil {
 		return false, err
 	}

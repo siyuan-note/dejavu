@@ -383,15 +383,19 @@ func (store *Store) PutIndex(index *entity.Index) (err error) {
 }
 
 func (store *Store) GetIndex(id string) (ret *entity.Index, err error) {
+	return store.getIndex(id, true)
+}
+
+func (store *Store) getIndex(id string, useCache bool) (ret *entity.Index, err error) {
 	_, file, err := store.indexAbsPath(id)
 	if nil != err {
 		return
 	}
 
-	cached, _ := indexCache.Get(store.cachePrefix + id)
-	if nil != cached {
-		ret = cached.(*entity.Index)
-		return
+	if useCache {
+		if cached, _ := indexCache.Get(store.cachePrefix + id); cached != nil {
+			return cached.(*entity.Index), nil
+		}
 	}
 
 	var data []byte
@@ -449,7 +453,10 @@ func (store *Store) GetFile(id string) (ret *entity.File, err error) {
 		ret = cached.(*entity.File)
 		return
 	}
+	return store.readFile(id)
+}
 
+func (store *Store) readFile(id string) (ret *entity.File, err error) {
 	_, file, err := store.objectAbsPath(id)
 	if err != nil {
 		return
