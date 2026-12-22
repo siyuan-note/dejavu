@@ -24,7 +24,7 @@ func (repo *Repo) PreviewSyncSource(remote *entity.Index, context map[string]int
 	if err != nil {
 		return ret, err
 	}
-	remoteFiles, err := repo.getFiles(remote.Files)
+	remoteFiles, err := repo.syncIndexFiles(remote)
 	if err != nil {
 		return ret, err
 	}
@@ -46,7 +46,7 @@ func (repo *Repo) PreviewSyncSource(remote *entity.Index, context map[string]int
 			ret.UploadFiles++
 		}
 	}
-	upserts, removes := repo.diffUpsertRemove(remoteFiles, localFiles, false)
+	upserts, removes := repo.diffUpsertRemove(remoteFiles, localFiles)
 	for _, f := range upserts {
 		if localPaths[f.Path] {
 			ret.OverwriteFiles++

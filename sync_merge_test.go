@@ -48,6 +48,28 @@ func TestClassifySyncFileDelta(t *testing.T) {
 	}
 }
 
+func BenchmarkClassifySyncFileVersions(b *testing.B) {
+	const count = 50000
+	base := make([]*entity.File, count)
+	local := make([]*entity.File, count)
+	remote := make([]*entity.File, count)
+	for i := range base {
+		name := fmt.Sprintf("/notebook/%08d.sy", i*7919%count)
+		base[i] = newTestSyncFileAtPath(name, "base", 1)
+		local[i] = newTestSyncFileAtPath(name, "base", 1)
+		remote[i] = newTestSyncFileAtPath(name, "base", 1)
+		if i%100 == 0 {
+			local[i] = newTestSyncFileAtPath(name, "edited", 2)
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if got := classifySyncFileVersions(base, local, remote); len(got) != count {
+			b.Fatal(len(got))
+		}
+	}
+}
+
 func TestClassifySyncFileVersionsOrder(t *testing.T) {
 	baseB := newTestSyncFileAtPath("/b.txt", "base", 0)
 	localA := newTestSyncFileAtPath("/a.txt", "local", 1)

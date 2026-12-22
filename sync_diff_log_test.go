@@ -23,12 +23,11 @@ func TestSyncDiffLogSamplesPreserveAllChanges(t *testing.T) {
 		local = append(local, entity.NewFile(p, 1, 1000))
 		cloud = append(cloud, entity.NewFile(p, 1, 2000))
 	}
-	changes, removed := (&Repo{}).diffUpsertRemove(cloud, local, true)
+	changes, removed := (&Repo{}).diffUpsertRemove(cloud, local)
 	if len(changes) != len(cloud) || len(removed) != 0 {
 		t.Fatalf("unexpected difference: %d upserts, %d removes", len(changes), len(removed))
 	}
-	logSyncFiles("cloud upsert", changes)
-	logSyncFiles("cloud remove", removed)
+	logSyncDiff(classifySyncFileVersions(local, local, cloud))
 	data, err := os.ReadFile(name)
 	if err != nil {
 		t.Fatal(err)

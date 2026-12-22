@@ -31,7 +31,6 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 	defer repo.normalizeCheckoutError(&err)
 	lock.Lock()
 	defer lock.Unlock()
-	defer repo.finishSyncSource(&err)
 	if err = repo.checkAssetState(); err != nil {
 		return
 	}
@@ -58,7 +57,7 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 
 	// 从云端获取最新索引
 	var base cloudSyncBase
-	length, cloudLatest, err := repo.downloadCloudLatest0(context, cloudIndexFresh, &base)
+	length, cloudLatest, err := repo.downloadSyncHead(latest, context, cloudIndexFresh, &base)
 	if err != nil {
 		logging.LogErrorf("download cloud latest failed: %s", err)
 		return
@@ -74,7 +73,7 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 	}
 
 	if cloudLatest.ID == latest.ID || "" == cloudLatest.ID {
-		// 数据一致或者云端为空，直接返回
+		// 空目录没有可下载的快照，保留原来源和基点，避免下次将新来源中缺少的文件误判为删除。
 		if (repo.assetDownloads != nil || repo.syncSource != "") && cloudLatest.ID == latest.ID {
 			err = repo.updateLatestSyncSource(latest)
 			if err == nil && repo.assetDownloads != nil && !repo.assetDownloads.onDemand {
@@ -84,30 +83,8 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 		return
 	}
 
-	// 计算本地缺失的文件
-	fetchFileIDs, err := repo.localNotFoundFiles(cloudLatest.Files)
-	if nil != err {
-		logging.LogErrorf("get local not found files failed: %s", err)
-		return
-	}
-
-	// 下载缺失文件并入库
-	fileDownloadStat, _, err := repo.downloadCloudFilesPut(fetchFileIDs, context)
-	if nil != err {
-		logging.LogErrorf("download cloud files put failed: %s", err)
-		return
-	}
-	trafficStat.DownloadFileCount += len(fetchFileIDs)
-	trafficStat.DownloadBytes += fileDownloadStat.CloudBytes
-	trafficStat.APIGet += len(fetchFileIDs) - fileDownloadStat.PeerCount
-	trafficStat.PeerDownloadBytes += fileDownloadStat.PeerBytes
-	trafficStat.PeerDownloadFileCount += fileDownloadStat.PeerCount
-	trafficStat.PeerFallbackCount += fileDownloadStat.PeerFallbackCount
-
-	// 组装还原云端最新文件列表
-	cloudLatestFiles, err := repo.getFiles(cloudLatest.Files)
-	if nil != err {
-		logging.LogErrorf("get cloud latest files failed: %s", err)
+	cloudLatestFiles, err := repo.fetchSyncFiles(cloudLatest, trafficStat, context)
+	if err != nil {
 		return
 	}
 
@@ -152,7 +129,7 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 	if err != nil {
 		return
 	}
-	latestSyncFiles, err := repo.getFiles(latestSync.Files)
+	latestSyncFiles, err := repo.syncIndexFiles(latestSync)
 	if nil != err {
 		logging.LogErrorf("get latest sync files failed: %s", err)
 		return
@@ -162,13 +139,13 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 		return
 	}
 	links := buildSyncLinkView(cloudLatestFiles, linked)
-	localUpserts, localRemoves := repo.diffUpsertRemove(latestFiles, latestSyncFiles, false)
+	localUpserts, localRemoves := repo.diffUpsertRemove(latestFiles, latestSyncFiles)
 	localUpserts, localRemoves = links.unlinked(localUpserts), links.unlinked(localRemoves)
 	localChanged := 0 < len(localUpserts) || 0 < len(localRemoves)
 
 	// 计算云端最新相比本地最新的 upsert 和 remove 差异
 	// 在单向同步的情况下该结果可直接作为合并结果
-	mergeResult.Upserts, mergeResult.Removes = repo.diffUpsertRemove(cloudLatestFiles, latestFiles, false)
+	mergeResult.Upserts, mergeResult.Removes = repo.diffUpsertRemove(cloudLatestFiles, latestFiles)
 	mergeResult.Upserts, mergeResult.Removes = links.unlinked(mergeResult.Upserts), links.unlinked(mergeResult.Removes)
 	localPathConflicts, err := downloadPaths.applyDownloadDiff(mergeResult, latestFiles, links)
 	if err != nil {
@@ -298,7 +275,6 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 	defer repo.normalizeCheckoutError(&err)
 	lock.Lock()
 	defer lock.Unlock()
-	defer repo.finishSyncSource(&err)
 	if err = repo.checkAssetState(); err != nil {
 		return
 	}
@@ -323,14 +299,14 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 
 	// 从云端获取最新索引
 	var base cloudSyncBase
-	length, cloudLatest, err := repo.downloadCloudLatest0(context, cloudIndexFresh, &base)
+	length, cloudLatest, err := repo.downloadSyncHead(latest, context, cloudIndexFresh, &base)
 	if err != nil {
 		logging.LogErrorf("download cloud latest failed: %s", err)
 		return
 	}
 	trafficStat.DownloadFileCount++
 	trafficStat.DownloadBytes += length
-	trafficStat.APIPut++
+	trafficStat.APIGet++
 	if err = checkSyncSourcePreview(context, latest.ID, cloudLatest.ID); err != nil {
 		return
 	}
@@ -352,18 +328,7 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 		return
 	}
 
-	missing, err := repo.localNotFoundFiles(cloudLatest.Files)
-	if err != nil {
-		return
-	}
-	downloaded, _, err := repo.downloadCloudFilesPut(missing, context)
-	if err != nil {
-		return
-	}
-	trafficStat.DownloadBytes += downloaded.CloudBytes
-	trafficStat.DownloadFileCount += len(missing)
-	trafficStat.APIGet += len(missing)
-	cloudFiles, err := repo.getFiles(cloudLatest.Files)
+	cloudFiles, err := repo.fetchSyncFiles(cloudLatest, trafficStat, context)
 	if err != nil {
 		return
 	}
@@ -410,13 +375,6 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 	err = repo.updateCloudIndexes(latest, trafficStat, context, links, base)
 	if nil != err {
 		logging.LogErrorf("update cloud indexes failed: %s", err)
-		return
-	}
-
-	// 更新本地同步点
-	err = repo.updateLatestSyncSource(latest)
-	if nil != err {
-		logging.LogErrorf("update latest sync failed: %s", err)
 		return
 	}
 

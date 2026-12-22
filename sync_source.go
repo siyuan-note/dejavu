@@ -184,13 +184,6 @@ func (repo *Repo) checkSyncSource(cloudID string) error {
 	return nil
 }
 
-// finishSyncSource 在操作成功后记录二元组；基点先写、来源后写的中断会在下次检查中被拒绝。
-func (repo *Repo) finishSyncSource(err *error) {
-	if *err == nil {
-		*err = repo.writeSyncSource()
-	}
-}
-
 func checkSyncSourcePreview(context map[string]interface{}, localID, cloudID string) error {
 	if expected, ok := context[CtxExpectedSyncLocal].(string); ok && expected != localID {
 		return ErrSyncSourcePreviewChanged

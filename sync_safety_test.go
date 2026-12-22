@@ -30,12 +30,153 @@ func requireSyncBaseline(t *testing.T, repo *Repo) *entity.Index {
 	return base
 }
 
+type failedSyncListCloud struct {
+	cloud.Cloud
+	failure error
+}
+
+func (c failedSyncListCloud) UploadObject(key string, overwrite bool) (int64, error) {
+	if key == "indexes-v2.json" {
+		return 0, c.failure
+	}
+	return c.Cloud.UploadObject(key, overwrite)
+}
+
+func TestSyncRestoresFileAfterPublishedDeletionAndListFailure(t *testing.T) {
+	for _, mode := range []string{"sync", "on-demand", "upload"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			remote := filepath.Join(root, "cloud")
+			a := newAssetTestRepo(t, root, remote, "a", mode == "on-demand")
+			if err := a.ConfigureSyncSource("source"); err != nil {
+				t.Fatal(err)
+			}
+			const name = "/restored.txt"
+			writeAssetTestFile(t, a, name, "original", 2)
+			syncAssetTestRepo(t, a)
+			if err := os.Remove(a.absPath(name)); err != nil {
+				t.Fatal(err)
+			}
+			deletion, err := a.Index("remove", true, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			backend := a.cloud
+			failure := errors.New("injected list failure")
+			a.cloud = failedSyncListCloud{backend, failure}
+			if mode == "upload" {
+				_, err = a.SyncUpload(nil)
+			} else {
+				_, _, err = a.Sync(nil)
+			}
+			a.cloud = backend
+			if !errors.Is(err, failure) {
+				t.Fatalf("expected list failure, got %v", err)
+			}
+			if head, err := a.GetCloudLatest(nil); err != nil || head.ID != deletion.ID {
+				t.Fatalf("deletion was not published: %v, %v", head, err)
+			}
+			writeAssetTestFile(t, a, name, "original", 3)
+			syncAssetTestRepo(t, a)
+			requireSyncText(t, a, name, "original")
+			b := newAssetTestRepo(t, root, remote, "b", false)
+			syncAssetTestRepo(t, b)
+			requireSyncText(t, b, name, "original")
+		})
+	}
+}
+
+func TestSyncRejectsIncompleteCloudFileList(t *testing.T) {
+	for _, mode := range []string{"empty", "count", "duplicate", "size", "duplicate path", "same ID"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			r := newAssetTestRepo(t, root, filepath.Join(root, "cloud"), "a", false)
+			writeAssetTestFile(t, r, "/keep.txt", "keep", 2)
+			syncAssetTestRepo(t, r)
+			base := requireSyncBaseline(t, r)
+			seed := assetTestFile(t, r, "/seed.txt")
+			broken := *base
+			broken.ID = util.RandHash()
+			broken.Files = []string{seed.ID}
+			switch mode {
+			case "empty":
+				broken.Files, broken.Count, broken.Size = nil, 0, 0
+			case "count":
+				broken.Size = seed.Size
+			case "duplicate":
+				broken.Files = append(broken.Files, seed.ID)
+			case "size":
+				broken.Count = 1
+			case "same ID":
+				broken.ID, broken.Count, broken.Size = base.ID, 1, seed.Size
+			case "duplicate path":
+				other := *seed
+				other.Updated += 1000
+				other.ID = other.ContentID()
+				if err := r.store.PutFile(&other); err != nil {
+					t.Fatal(err)
+				}
+				broken.Files = append(broken.Files, other.ID)
+			}
+			data, err := json.Marshal(&broken)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.cloud.UploadBytes("indexes/"+broken.ID, r.store.compressEncoder.EncodeAll(data, nil), true); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.cloud.UploadBytes(cloudLatestRef, []byte(broken.ID), true); err != nil {
+				t.Fatal(err)
+			}
+			for _, action := range []string{"sync", "download", "upload"} {
+				var err error
+				switch action {
+				case "sync":
+					_, _, err = r.Sync(nil)
+				case "download":
+					_, _, err = r.SyncDownload(nil)
+				case "upload":
+					_, err = r.SyncUpload(nil)
+				}
+				requireSyncText(t, r, "/keep.txt", "keep")
+				if !errors.Is(err, cloud.ErrCloudCheckFailed) || requireSyncBaseline(t, r).ID != base.ID {
+					t.Fatalf("%s accepted an incomplete snapshot: %v", action, err)
+				}
+				if head, err := r.cloud.DownloadObject(cloudLatestRef); err != nil || string(head) != broken.ID {
+					t.Fatalf("%s changed the cloud head: %s, %v", action, head, err)
+				}
+			}
+		})
+	}
+}
+
 func requireSyncText(t *testing.T, repo *Repo, path, want string) {
 	t.Helper()
 	data, err := os.ReadFile(repo.absPath(path))
 	if err != nil || string(data) != want {
 		t.Fatalf("%s: %s = %q, want %q, err=%v", repo.DeviceID, path, data, want, err)
 	}
+}
+
+func TestSyncReadsLegacyIndexWithoutTotals(t *testing.T) {
+	root := t.TempDir()
+	remote := filepath.Join(root, "cloud")
+	a := newAssetTestRepo(t, root, remote, "a", false)
+	writeAssetTestFile(t, a, "/legacy.txt", "legacy", 2)
+	syncAssetTestRepo(t, a)
+	head := *requireSyncBaseline(t, a)
+	head.AesKeyVerifyVal, head.Count, head.Size = "", 0, 0
+	data, err := json.Marshal(&head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = a.cloud.UploadBytes("indexes/"+head.ID, a.store.compressEncoder.EncodeAll(data, nil), true); err != nil {
+		t.Fatal(err)
+	}
+	b := newAssetTestRepo(t, root, remote, "b", false)
+	syncAssetTestRepo(t, b)
+	requireSyncText(t, b, "/legacy.txt", "legacy")
+	syncAssetTestRepo(t, b)
 }
 
 func TestSyncSameSecondConflictPreservesBothBodies(t *testing.T) {

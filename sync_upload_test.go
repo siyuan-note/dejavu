@@ -321,6 +321,69 @@ func TestSyncUploadReusesStoredObjects(t *testing.T) {
 	})
 }
 
+type failingRepairCloud struct {
+	cloud.Cloud
+	started chan struct{}
+	release chan struct{}
+	failure error
+}
+
+func (c *failingRepairCloud) GetConcurrentReqs() int { return 2 }
+
+func (c *failingRepairCloud) UploadObject(key string, overwrite bool) (int64, error) {
+	if key == "objects/slow" {
+		close(c.started)
+		<-c.release
+		return 42, nil
+	}
+	<-c.started
+	close(c.release)
+	return 0, c.failure
+}
+
+func TestRepairCloudObjectsWaitsForInFlightUploadsOnFailure(t *testing.T) {
+	c := &failingRepairCloud{started: make(chan struct{}), release: make(chan struct{}), failure: errors.New("upload failed")}
+	r := &Repo{cloud: c}
+	missing := map[string]bool{"slow": true, "failed": true}
+	traffic := &TrafficStat{m: &sync.Mutex{}}
+	err := r.repairCloudObjects([]string{"slow", "failed"}, missing, traffic, nil)
+	if !errors.Is(err, c.failure) || missing["slow"] || !missing["failed"] ||
+		traffic.UploadBytes != 42 || traffic.UploadFileCount != 1 || traffic.APIPut != 1 {
+		t.Fatalf("unexpected repair result: %v, %v, %+v", err, missing, traffic)
+	}
+}
+
+func TestSyncRejectsDivergentLegacyFileInCurrentHead(t *testing.T) {
+	_, a, b := newSyncUploadS3Repos(t)
+	const name = "/legacy.txt"
+	remote := useLegacySyncUploadFile(t, a, indexSyncUploadFile(t, a, name, "remote", 2))
+	syncAssetTestRepo(t, a)
+	local := useLegacySyncUploadFile(t, b, indexSyncUploadFile(t, b, name, "edited", 2))
+	if remote.ID != local.ID || equalFileContent(remote, local) {
+		t.Fatal("expected different content with the same old file ID")
+	}
+	head := requireSyncBaseline(t, a)
+	for _, action := range []string{"sync", "download", "upload"} {
+		var err error
+		switch action {
+		case "sync":
+			_, _, err = b.Sync(nil)
+		case "download":
+			_, _, err = b.SyncDownload(nil)
+		case "upload":
+			_, err = b.SyncUpload(nil)
+		}
+		if !errors.Is(err, ErrCloudHistoryMismatch) {
+			t.Fatalf("%s silently accepted a different file under an old ID: %v", action, err)
+		}
+		if current, err := a.GetCloudLatest(nil); err != nil || current.ID != head.ID || requireSyncBaseline(t, b).ID != "" {
+			t.Fatalf("%s advanced the cloud head or local baseline: %v, %v", action, current, err)
+		}
+		requireSyncText(t, a, name, "remote")
+		requireSyncText(t, b, name, "edited")
+	}
+}
+
 func TestSyncUploadRejectsDifferentHistoricalLegacyRecord(t *testing.T) {
 	backend, a, b := newSyncUploadS3Repos(t)
 	const name = "/legacy.txt"
@@ -351,6 +414,54 @@ func TestSyncUploadRejectsDifferentHistoricalLegacyRecord(t *testing.T) {
 		t.Fatalf("historical record was overwritten: %+v, %v", saved, err)
 	}
 	requireSyncText(t, b, name, "new content")
+}
+
+func TestSyncRejectsTruncatedLocalObjects(t *testing.T) {
+	for _, kind := range []string{"file", "chunk", "empty", "index"} {
+		t.Run(kind, func(t *testing.T) {
+			root := t.TempDir()
+			r := newAssetTestRepo(t, root, filepath.Join(root, "cloud"), "local", false)
+			syncAssetTestRepo(t, r)
+			base := requireSyncBaseline(t, r)
+			file := indexSyncUploadFile(t, r, "/new.txt", "new content", 2)
+			id := file.ID
+			if kind == "chunk" {
+				id = file.Chunks[0]
+			}
+			key, err := objectKey(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kind == "index" {
+				head, err := r.Latest()
+				if err != nil {
+					t.Fatal(err)
+				}
+				key = "indexes/" + head.ID
+			}
+			payload, err := os.ReadFile(filepath.Join(r.Path, key))
+			if err != nil {
+				t.Fatal(err)
+			}
+			broken := payload[:len(payload)-3]
+			if kind == "empty" {
+				broken = nil
+			}
+			if _, err := r.cloud.UploadBytes(key, broken, false); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := r.Sync(nil); !errors.Is(err, cloud.ErrCloudCheckFailed) {
+				t.Fatalf("published snapshot with incomplete %s: %v", kind, err)
+			}
+			if head, err := r.cloud.DownloadObject(cloudLatestRef); err != nil || string(head) != base.ID || requireSyncBaseline(t, r).ID != base.ID {
+				t.Fatalf("commit advanced with an incomplete object: %s, %v", head, err)
+			}
+			if stored, err := r.cloud.DownloadObject(key); err != nil || !bytes.Equal(stored, broken) {
+				t.Fatalf("existing object was overwritten: %v", err)
+			}
+			requireSyncText(t, r, "/new.txt", "new content")
+		})
+	}
 }
 
 func TestSyncRetryRepairsTruncatedS3Objects(t *testing.T) {

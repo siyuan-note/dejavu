@@ -17,22 +17,12 @@
 package dejavu
 
 import (
-	"time"
-
 	"github.com/siyuan-note/dejavu/entity"
-	"github.com/siyuan-note/logging"
 )
 
 // diffUpsertRemove 比较 left 多于/变动 right 的文件以及 left 少于 right 的文件。
-func (repo *Repo) diffUpsertRemove(left, right []*entity.File, logUpdates bool) (upserts, removes []*entity.File) {
-	l := map[string]*entity.File{}
-	r := map[string]*entity.File{}
-	for _, f := range left {
-		l[f.Path] = f
-	}
-	for _, f := range right {
-		r[f.Path] = f
-	}
+func (repo *Repo) diffUpsertRemove(left, right []*entity.File) (upserts, removes []*entity.File) {
+	l, r := filesByPath(left), filesByPath(right)
 
 	for lPath, lFile := range l {
 		rFile := r[lPath]
@@ -41,12 +31,7 @@ func (repo *Repo) diffUpsertRemove(left, right []*entity.File, logUpdates bool) 
 			continue
 		}
 		if !equalSyncFileVersion(lFile, rFile) {
-			if logUpdates && len(upserts) < syncLogSampleSize {
-				logging.LogInfof("upsert [lID=%s, lPath=%s, lUpdated=%s, rID=%s, rPath=%s, rUpdated=%s]",
-					lFile.ID, lFile.Path, time.UnixMilli(lFile.Updated).Format("2006-01-02 15:04:05"),
-					rFile.ID, rFile.Path, time.UnixMilli(rFile.Updated).Format("2006-01-02 15:04:05"))
-			}
-			upserts = append(upserts, l[lPath])
+			upserts = append(upserts, lFile)
 			continue
 		}
 	}

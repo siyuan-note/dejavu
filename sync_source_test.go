@@ -2,11 +2,12 @@ package dejavu
 
 import (
 	"errors"
-	"github.com/siyuan-note/dejavu/cloud"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/siyuan-note/dejavu/cloud"
 )
 
 func TestSyncSourceSwitchRequiresDirection(t *testing.T) {
@@ -93,6 +94,31 @@ func TestSyncSourceSwitchRequiresDirection(t *testing.T) {
 				t.Fatalf("different latest: %v", err)
 			}
 		})
+	}
+}
+
+func TestSyncDownloadFromEmptySourceKeepsPreviousBinding(t *testing.T) {
+	root := t.TempDir()
+	a := newAssetTestRepo(t, root, filepath.Join(root, "A"), "a", false)
+	if err := a.ConfigureSyncSource("A"); err != nil {
+		t.Fatal(err)
+	}
+	writeAssetTestFile(t, a, "/keep.txt", "from A", 2)
+	syncAssetTestRepo(t, a)
+	b := newAssetTestRepo(t, root, filepath.Join(root, "B"), "b", false)
+	a.cloud = cloud.NewLocal(&cloud.BaseCloud{Conf: &cloud.Conf{Dir: "main", RepoPath: a.Path,
+		Local: &cloud.ConfLocal{Endpoint: filepath.Join(root, "B")}}})
+	if err := a.ConfigureSyncSource("B"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := a.SyncDownload(nil); err != nil {
+		t.Fatal(err)
+	}
+	syncAssetTestRepo(t, b)
+	_, _, err := a.Sync(nil)
+	requireSyncText(t, a, "/keep.txt", "from A")
+	if !errors.Is(err, ErrSyncSourceChanged) {
+		t.Fatalf("empty download confirmed a new source: %v", err)
 	}
 }
 

@@ -446,13 +446,12 @@ func TestCloudSnapshotCachePaginatedListingsAndSourceIsolation(t *testing.T) {
 	if calls := f.takeRequests(); len(calls) != 5 || calls[0].conditional != "" {
 		t.Fatalf("credentials shared cache: %v", calls)
 	}
-	wrong := *repo
 	store, err := NewStore(t.TempDir(), []byte("11234567890123456789012345678901"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	wrong.store = store
-	load, err := wrong.NewCloudRepoLogLoader(cache)
+	repo.store = store
+	load, err := repo.NewCloudRepoLogLoader(cache)
 	if err != nil {
 		t.Fatal(err)
 	}

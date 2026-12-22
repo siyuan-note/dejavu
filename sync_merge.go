@@ -17,7 +17,7 @@
 package dejavu
 
 import (
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/siyuan-note/dejavu/entity"
@@ -111,38 +111,40 @@ func classifySyncFileDelta(base, current *entity.File) syncFileDelta {
 }
 
 func classifySyncFileVersions(baseFiles, localFiles, cloudFiles []*entity.File) []*syncFileVersions {
-	baseByPath := filesByPath(baseFiles)
-	localByPath := filesByPath(localFiles)
-	cloudByPath := filesByPath(cloudFiles)
-	pathSet := map[string]bool{}
-	for path := range baseByPath {
-		pathSet[path] = true
+	// 大多数路径同时出现在三份快照中。共用一张路径表，按最大清单预分配版本记录。
+	n := max(len(baseFiles), len(localFiles), len(cloudFiles))
+	records := make([]syncFileVersions, n)
+	byPath := make(map[string]*syncFileVersions, n)
+	ret := make([]*syncFileVersions, 0, n)
+	get := func(path string) *syncFileVersions {
+		if v := byPath[path]; v != nil {
+			return v
+		}
+		var v *syncFileVersions
+		if len(ret) < n {
+			v = &records[len(ret)]
+		} else {
+			v = &syncFileVersions{}
+		}
+		v.Path = path
+		byPath[path] = v
+		ret = append(ret, v)
+		return v
 	}
-	for path := range localByPath {
-		pathSet[path] = true
+	for _, f := range baseFiles {
+		get(f.Path).Base = f
 	}
-	for path := range cloudByPath {
-		pathSet[path] = true
+	for _, f := range localFiles {
+		get(f.Path).Local = f
 	}
-
-	paths := make([]string, 0, len(pathSet))
-	for path := range pathSet {
-		paths = append(paths, path)
+	for _, f := range cloudFiles {
+		get(f.Path).Cloud = f
 	}
-	sort.Strings(paths)
-
-	ret := make([]*syncFileVersions, 0, len(paths))
-	for _, path := range paths {
-		base, local, cloud := baseByPath[path], localByPath[path], cloudByPath[path]
-		ret = append(ret, &syncFileVersions{
-			Path:       path,
-			Base:       base,
-			Local:      local,
-			Cloud:      cloud,
-			LocalDelta: classifySyncFileDelta(base, local),
-			CloudDelta: classifySyncFileDelta(base, cloud),
-		})
+	for _, v := range ret {
+		v.LocalDelta = classifySyncFileDelta(v.Base, v.Local)
+		v.CloudDelta = classifySyncFileDelta(v.Base, v.Cloud)
 	}
+	slices.SortFunc(ret, func(a, b *syncFileVersions) int { return strings.Compare(a.Path, b.Path) })
 	return ret
 }
 
