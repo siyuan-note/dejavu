@@ -613,3 +613,85 @@ func TestSyncResolvedSnapshotRestoresOnFreshS3Client(t *testing.T) {
 		}
 	}
 }
+
+func TestSyncRejectsInheritedLegacyChunkCollision(t *testing.T) {
+	for _, changedHead := range []bool{false, true} {
+		t.Run(fmt.Sprintf("advanced=%t", changedHead), func(t *testing.T) {
+			_, a, b := newSyncUploadS3Repos(t)
+			for _, r := range []*Repo{a, b} {
+				if err := r.ConfigureSyncSource("same-source"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const name = "/legacy.txt"
+			remote := useLegacySyncUploadFile(t, a, indexSyncUploadFile(t, a, name, "remote", 2))
+			syncAssetTestRepo(t, a)
+			local := useLegacySyncUploadFile(t, b, indexSyncUploadFile(t, b, name, "edited", 2))
+			if remote.ID != local.ID || equalFileContent(remote, local) {
+				t.Fatal("fixture needs different content under the same legacy ID")
+			}
+			// 旧客户端已将同 ID 的本地记录当作同步成功，云端原快照仍可完整下载。
+			baseline := requireSyncBaseline(t, a)
+			if err := b.store.PutIndex(baseline); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.updateLatestSyncSource(baseline); err != nil {
+				t.Fatal(err)
+			}
+			if changedHead {
+				writeAssetTestFile(t, a, "/another.txt", "new", 4)
+				syncAssetTestRepo(t, a)
+			}
+			head := requireSyncBaseline(t, a)
+			copyFile := indexSyncUploadFile(t, b, "/copy.txt", "edited", 3)
+			if copyFile.Chunks[0] != local.Chunks[0] {
+				t.Fatal("copy must need the unuploaded chunk")
+			}
+			if _, _, err := b.Sync(nil); !errors.Is(err, ErrCloudHistoryMismatch) {
+				t.Fatalf("inherited collision allowed: %v", err)
+			}
+			if latest, err := a.GetCloudLatest(nil); err != nil || latest.ID != head.ID || requireSyncBaseline(t, b).ID != baseline.ID {
+				t.Fatalf("unexpected publication: %+v, %v", latest, err)
+			}
+			if _, _, err := b.SyncDownload(nil); !errors.Is(err, ErrCloudHistoryMismatch) {
+				t.Fatalf("download accepted collision: %v", err)
+			}
+			if _, err := b.SyncUpload(nil); !errors.Is(err, ErrCloudHistoryMismatch) {
+				t.Fatalf("upload accepted collision: %v", err)
+			}
+		})
+	}
+}
+
+func TestSyncLegacyVerificationScope(t *testing.T) {
+	_, a, b := newSyncUploadS3Repos(t)
+	const name = "/legacy.txt"
+	f := useLegacySyncUploadFile(t, a, indexSyncUploadFile(t, a, name, "remote", 2))
+	syncAssetTestRepo(t, a)
+	head := requireSyncBaseline(t, a)
+	if err := b.ConfigureSyncSource("source"); err != nil {
+		t.Fatal(err)
+	}
+	fetch := func(want int) {
+		t.Helper()
+		stat := &TrafficStat{}
+		if _, err := b.fetchSyncFiles(head, stat, nil); err != nil || stat.APIGet != want {
+			t.Fatalf("got %d reads, want %d, err=%v", stat.APIGet, want, err)
+		}
+	}
+	fetch(1)
+	if b.readLegacySyncFiles()[f.ID] != f.ContentID() {
+		t.Fatal("downloaded record not cached")
+	}
+	fetch(0)
+	if err := b.ConfigureSyncSource("other"); err != nil {
+		t.Fatal(err)
+	}
+	fetch(1)
+	fetch(0)
+	if err := os.WriteFile(filepath.Join(b.Path, legacySyncFilesName), []byte("bad"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fetch(1)
+	fetch(0)
+}

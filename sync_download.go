@@ -1,14 +1,19 @@
 package dejavu
 
 import (
+	stdcontext "context"
+	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"time"
 
+	"github.com/88250/gulu"
 	"github.com/siyuan-note/dejavu/cloud"
 	"github.com/siyuan-note/dejavu/entity"
 	"github.com/siyuan-note/dejavu/util"
@@ -84,32 +89,39 @@ func (repo *Repo) fetchSyncFiles(index *entity.Index, traffic *TrafficStat, cont
 	traffic.PeerFallbackCount += stat.PeerFallbackCount
 
 	files, err := repo.syncIndexFiles(index)
-	if err != nil || len(missing) == len(files) {
-		return files, err
+	if err != nil {
+		return nil, err
 	}
-	// 旧文件 ID 只含路径和整秒时间。首次从当前来源复用本机已有的旧记录时，核对云端正文分块。
-	// 同源基点中的记录和本轮刚下载的记录无需再读。无法读取本机基点时保守地重新核对。
 	base, err := repo.localSyncBaseline()
 	if err != nil {
 		return nil, err
 	}
-	if base.ID == index.ID {
-		if !sameSyncManifest(base, index) {
-			return nil, cloud.ErrCloudCheckFailed
+	if base.ID != "" && base.ID == index.ID && !sameSyncManifest(base, index) {
+		return nil, cloud.ErrCloudCheckFailed
+	}
+
+	// 3.9.0 及更早版本的同步基点可能已经复用了同路径、同秒但分块不同的旧文件。
+	// 仅信任本轮直接从云端下载的记录和在当前来源核实过的版本，局域网副本也不能代替云端记录。
+	downloaded := make(map[string]bool, len(missing))
+	if stat.PeerCount == 0 {
+		for _, id := range missing {
+			downloaded[id] = true
 		}
-		return files, nil
 	}
-	known := make(map[string]bool, len(base.Files)+len(missing))
-	for _, id := range base.Files {
-		known[id] = true
-	}
-	for _, id := range missing {
-		known[id] = true
-	}
-	var checks errgroup.Group
+	verified := repo.readLegacySyncFiles()
+	current := make(map[string]string)
+	checks, ctx := errgroup.WithContext(stdcontext.Background())
 	checks.SetLimit(max(1, repo.cloud.GetConcurrentReqs()))
 	for _, file := range files {
-		if known[file.ID] || file.ID == file.ContentID() {
+		if ctx.Err() != nil {
+			break
+		}
+		content := file.ContentID()
+		if file.ID == content {
+			continue
+		}
+		current[file.ID] = content
+		if downloaded[file.ID] || verified[file.ID] == content {
 			continue
 		}
 		traffic.APIGet++
@@ -121,7 +133,52 @@ func (repo *Repo) fetchSyncFiles(index *entity.Index, traffic *TrafficStat, cont
 			return err
 		})
 	}
-	return files, checks.Wait()
+	if err := checks.Wait(); err != nil {
+		return nil, err
+	}
+	if !maps.Equal(verified, current) {
+		repo.writeLegacySyncFiles(current)
+	}
+	return files, nil
+}
+
+const legacySyncFilesName = "sync-legacy-files.json"
+
+// 只保存当前云端快照中的旧文件。缓存缺失或损坏只会重新核对，不影响旧客户端读取仓库。
+type legacySyncFiles struct {
+	Versions map[string]string `json:"versions"`
+	MAC      []byte            `json:"mac"`
+}
+
+func (repo *Repo) legacySyncMAC(versions map[string]string) []byte {
+	mac := hmac.New(sha256.New, repo.store.AesKey)
+	enc := json.NewEncoder(mac)
+	if enc.Encode("siyuan-sync-legacy-files-v1") != nil || enc.Encode(repo.syncSource) != nil || enc.Encode(versions) != nil {
+		return nil
+	}
+	return mac.Sum(nil)
+}
+
+func (repo *Repo) readLegacySyncFiles() map[string]string {
+	if repo.syncSource == "" || len(repo.store.AesKey) == 0 {
+		return nil
+	}
+	data, err := os.ReadFile(filepath.Join(repo.Path, legacySyncFilesName))
+	var cache legacySyncFiles
+	if err != nil || json.Unmarshal(data, &cache) != nil || len(cache.MAC) != sha256.Size || !hmac.Equal(cache.MAC, repo.legacySyncMAC(cache.Versions)) {
+		return nil
+	}
+	return cache.Versions
+}
+
+func (repo *Repo) writeLegacySyncFiles(versions map[string]string) {
+	if repo.syncSource == "" || len(repo.store.AesKey) == 0 {
+		return
+	}
+	cache := legacySyncFiles{Versions: versions, MAC: repo.legacySyncMAC(versions)}
+	if data, err := json.Marshal(cache); err == nil {
+		_ = gulu.File.WriteFileSafer(filepath.Join(repo.Path, legacySyncFilesName), data, 0600)
+	}
 }
 
 // 单向上传不依赖旧来源，检查本机已验证的文件记录时不向当前云端请求旧快照。
