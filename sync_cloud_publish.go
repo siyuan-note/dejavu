@@ -68,7 +68,7 @@ func (repo *Repo) readCloudSyncRef(context map[string]interface{}, versioned boo
 	return ref, nil
 }
 
-// confirmCloudSyncRef 仅在主引用与序号引用分歧时调用。优先用对象列表独立确认 GET 读到的版本。
+// 主引用与序号引用分歧或条件写入冲突时，优先用对象列表独立确认 GET 读到的版本。
 func (repo *Repo) confirmCloudSyncRef(ref cloudSyncRef, sequence cloudSyncSequence) error {
 	if err := repo.checkoutCanceled(); err != nil {
 		return err
@@ -128,6 +128,9 @@ func (repo *Repo) publishCloudSyncRef(base cloudSyncBase, id string, localRef bo
 	if backend, ok := repo.cloud.(conditionalCloudRef); ok {
 		length, err := backend.UploadBytesIfUnchanged(cloudLatestRef, data, base.ref.etag, base.ref.exists)
 		if errors.Is(err, cloud.ErrCloudObjectChanged) {
+			if s3, ok := repo.cloud.(*cloud.S3); ok {
+				return repo.resolveS3PublishConflict(s3, base, id, context, err)
+			}
 			logging.LogWarnf("cloud sync validation failed [stage=publish, reason=conditional-write-conflict]")
 			return 0, ErrCloudSyncChanged
 		}
@@ -150,6 +153,60 @@ func (repo *Repo) publishCloudSyncRef(base cloudSyncBase, id string, localRef bo
 		return length, err
 	}
 	return length, repo.verifyPublishedCloudSyncRef(base.ref, id)
+}
+
+// 条件写入的成功响应可能丢失，SDK 重发同一请求后会遇到冲突。先核对主引用和独立的对象列表，
+// 只有它们与同步基点一致且仍持有锁时才允许按原条件重试，冲突后禁止转入普通 PUT。
+func (repo *Repo) resolveS3PublishConflict(s3 *cloud.S3, base cloudSyncBase, id string, context map[string]interface{}, writeErr error) (int64, error) {
+	for attempt := range 2 {
+		retry := attempt == 0 && errors.Is(writeErr, cloud.ErrS3WriteRetryable)
+		if retry {
+			ctx := s3.Context()
+			select {
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			case <-time.After(200 * time.Millisecond):
+			}
+		}
+		ref, err := repo.readCloudSyncRef(context, true)
+		if err != nil {
+			return 0, err
+		}
+		sequence := repo.getSeqNumLatest()
+		if sequence.err != nil {
+			return 0, sequence.err
+		}
+		published := ref.exists && ref.id == id && ref.id != base.ref.id
+		sequenceChanged := sequence.number != base.sequence.number || sequence.id != base.sequence.id
+		logging.LogInfof("S3 conditional write readback [exists=%t, listed=%t, matches_base=%t, matches_target=%t, sequence_changed=%t, retried=%t]",
+			ref.exists, sequence.listedLatest, ref == base.ref, published, sequenceChanged, attempt > 0)
+		if sequenceChanged || sequence.listedLatest != ref.exists {
+			break
+		}
+		if !published && (!retry || ref != base.ref) {
+			break
+		}
+		if ref.exists {
+			if err = repo.confirmCloudSyncRef(ref, sequence); err != nil {
+				return 0, err
+			}
+		}
+		if err = repo.checkCloudLease("s3-conflict-readback"); err != nil {
+			return 0, err
+		}
+		if published {
+			return int64(len(id)), nil
+		}
+		length, err := s3.UploadBytesIfUnchanged(cloudLatestRef, []byte(id), base.ref.etag, base.ref.exists)
+		if errors.Is(err, cloud.ErrCloudConditionalWriteUnsupported) {
+			break
+		}
+		if !errors.Is(err, cloud.ErrCloudObjectChanged) {
+			return length, err
+		}
+	}
+	logging.LogWarnf("cloud sync validation failed [stage=publish, reason=conditional-write-conflict]")
+	return 0, ErrCloudSyncChanged
 }
 
 func (repo *Repo) verifyPublishedCloudSyncRef(base cloudSyncRef, id string) error {

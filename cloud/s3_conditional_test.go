@@ -2,6 +2,7 @@ package cloud
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	as3 "github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/siyuan-note/logging"
 )
 
 type conditionalTransport func(*http.Request) (*http.Response, error)
@@ -136,7 +138,12 @@ func TestS3UploadBytesIfUnchanged(t *testing.T) {
 		{name: "replace", exists: true, etag: `"old"`, status: http.StatusOK},
 		{name: "missing validator", exists: true, want: ErrCloudConditionalWriteUnsupported},
 		{name: "precondition failed", exists: true, etag: `"old"`, status: http.StatusPreconditionFailed, code: "PreconditionFailed", want: ErrCloudObjectChanged},
-		{name: "conflict", status: http.StatusConflict, code: "ConditionalRequestConflict", want: ErrCloudObjectChanged},
+		{name: "conflict", status: http.StatusConflict, code: "ConditionalRequestConflict", want: ErrS3WriteRetryable},
+		{name: "aborted update", exists: true, etag: `"old"`, status: http.StatusConflict, code: "OperationAborted", want: ErrS3WriteRetryable},
+		{name: "create collision", status: http.StatusConflict, code: "ObjectAlreadyExists", want: ErrS3WriteRetryable},
+		{name: "unknown conflict", status: http.StatusConflict, code: "Other", want: ErrCloudObjectChanged},
+		{name: "bucket state", status: http.StatusConflict, code: "InvalidBucketState"},
+		{name: "missing on replace", exists: true, etag: `"private-etag"`, status: http.StatusNotFound, code: "NoSuchKey", want: ErrCloudObjectChanged},
 		{name: "not implemented", status: http.StatusBadRequest, code: "NotImplemented", want: ErrCloudConditionalWriteUnsupported},
 		{name: "access denied", status: http.StatusForbidden, code: "AccessDenied"},
 		{name: "Spaces accepts quoted ETag", exists: true, etag: `"previous"`, status: http.StatusOK, endpoint: "https://ric1.digitaloceanspaces.com"},
@@ -154,6 +161,10 @@ func TestS3UploadBytesIfUnchanged(t *testing.T) {
 			endpoint: "https://sfo3.digitaloceanspaces.com.example.org", want: ErrCloudObjectChanged},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			logPath := filepath.Join(t.TempDir(), "sync.log")
+			previous := logging.LogPath
+			logging.SetLogPath(logPath)
+			t.Cleanup(func() { logging.SetLogPath(previous) })
 			calls := 0
 			client := &http.Client{Transport: conditionalTransport(func(r *http.Request) (*http.Response, error) {
 				calls++
@@ -171,16 +182,17 @@ func TestS3UploadBytesIfUnchanged(t *testing.T) {
 				}
 				body := ""
 				if status >= 400 && tc.code != "" {
-					body = "<Error><Code>" + tc.code + "</Code><Message>test</Message></Error>"
+					body = "<Error><Code>" + tc.code + "</Code><Message>private-message</Message></Error>"
 				}
-				return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/xml"}},
+				header := http.Header{"Content-Type": {"application/xml"}, "X-Amz-Request-Id": {fmt.Sprintf("req-%d", calls)}}
+				return &http.Response{StatusCode: status, Header: header,
 					Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 			})}
 			endpoint := tc.endpoint
 			if endpoint == "" {
 				endpoint = "http://localhost"
 			}
-			s3 := NewS3(&BaseCloud{Conf: &Conf{S3: &ConfS3{Bucket: "bucket", Endpoint: endpoint, Timeout: 5}}}, client)
+			s3 := NewS3(&BaseCloud{Conf: &Conf{S3: &ConfS3{Bucket: "private-bucket", Endpoint: endpoint, PathStyle: true, Timeout: 5}}}, client)
 			s3.service = as3.New(as3.Options{Region: "us-east-1", BaseEndpoint: aws.String(endpoint),
 				UsePathStyle: true, Credentials: aws.AnonymousCredentials{}, HTTPClient: client, RetryMaxAttempts: 1})
 			length, err := s3.UploadBytesIfUnchanged("refs/latest", []byte("new"), tc.etag, tc.exists)
@@ -189,9 +201,9 @@ func TestS3UploadBytesIfUnchanged(t *testing.T) {
 				if !errors.Is(err, tc.want) || length != 0 {
 					t.Fatalf("want %v, got (%d, %v)", tc.want, length, err)
 				}
-			case tc.status == http.StatusForbidden:
+			case tc.status == http.StatusForbidden || tc.code == "InvalidBucketState":
 				if err == nil || errors.Is(err, ErrCloudConditionalWriteUnsupported) || errors.Is(err, ErrCloudObjectChanged) {
-					t.Fatalf("access denial was classified as a retry: %v", err)
+					t.Fatalf("non-conflict error was classified as a retry: %v", err)
 				}
 			case tc.retryStatus == http.StatusNotImplemented:
 				if err == nil || errors.Is(err, ErrCloudConditionalWriteUnsupported) || errors.Is(err, ErrCloudObjectChanged) {
@@ -210,6 +222,30 @@ func TestS3UploadBytesIfUnchanged(t *testing.T) {
 			}
 			if calls != wantCalls {
 				t.Fatalf("got %d requests, want %d", calls, wantCalls)
+			}
+			data, readErr := os.ReadFile(logPath)
+			if readErr != nil && !os.IsNotExist(readErr) {
+				t.Fatal(readErr)
+			}
+			log := string(data)
+			if err == nil || calls == 0 {
+				if strings.Contains(log, "S3 conditional write failed") {
+					t.Fatalf("unexpected failure log: %s", log)
+				}
+				return
+			}
+			condition, status := "If-None-Match", tc.status
+			if tc.exists {
+				condition = "If-Match"
+			}
+			if calls == 2 {
+				status = tc.retryStatus
+			}
+			want := fmt.Sprintf("condition=%s, status=%d, code=%q, request_id=\"req-%d\", path_style=true, spaces_retry=%t",
+				condition, status, tc.code, calls, calls == 2)
+			if strings.Count(log, "S3 conditional write failed") != 1 || !strings.Contains(log, want) ||
+				strings.Contains(log, "private-") || strings.Contains(log, endpoint) {
+				t.Fatalf("want one sanitized diagnostic with %s, got %s", want, log)
 			}
 		})
 	}

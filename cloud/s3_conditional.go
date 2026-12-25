@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -15,11 +16,14 @@ import (
 	as3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/siyuan-note/logging"
 )
 
 var (
 	ErrCloudObjectChanged               = errors.New("cloud object changed")
 	ErrCloudConditionalWriteUnsupported = errors.New("cloud conditional write unsupported")
+	// ErrS3WriteRetryable 仅允许在重新校验同步基点和锁后按原条件重试。
+	ErrS3WriteRetryable = fmt.Errorf("transient S3 conditional write conflict: %w", ErrCloudObjectChanged)
 )
 
 // UploadBytesIfUnchanged 仅在读取到的版本仍存在，或目标仍不存在时写入。
@@ -43,56 +47,95 @@ func (s3 *S3) UploadBytesIfUnchanged(filePath string, data []byte, etag string, 
 	if err == nil {
 		return int64(len(data)), nil
 	}
-	var responseErr *smithyhttp.ResponseError
-	if errors.As(err, &responseErr) {
-		switch responseErr.HTTPStatusCode() {
-		case http.StatusPreconditionFailed:
-			if retryETag := spacesWriteETag(s3.Conf.S3.Endpoint, etag); exists && retryETag != "" {
-				input.IfMatch = aws.String(retryETag)
-				input.Body = bytes.NewReader(data)
-				_, err = service.PutObject(ctx, input)
-				if err == nil {
-					return int64(len(data)), nil
-				}
-				if !errors.As(err, &responseErr) {
-					return 0, err
-				}
-				switch responseErr.HTTPStatusCode() {
-				case http.StatusPreconditionFailed, http.StatusConflict:
-					return 0, ErrCloudObjectChanged
-				case http.StatusNotFound:
-					if s3.isErrNotFound(err) {
-						return 0, ErrCloudObjectChanged
-					}
-				}
-				return 0, err
+	status := s3WriteStatus(err)
+	spacesRetry := false
+	if exists && status == http.StatusPreconditionFailed {
+		if retryETag := spacesWriteETag(s3.Conf.S3.Endpoint, etag); retryETag != "" {
+			input.IfMatch = aws.String(retryETag)
+			input.Body = bytes.NewReader(data)
+			spacesRetry = true
+			_, err = service.PutObject(ctx, input)
+			if err == nil {
+				return int64(len(data)), nil
 			}
-			return 0, ErrCloudObjectChanged
-		case http.StatusConflict:
-			return 0, ErrCloudObjectChanged
-		case http.StatusNotFound:
-			if exists && s3.isErrNotFound(err) {
-				return 0, ErrCloudObjectChanged
+			status = s3WriteStatus(err)
+		}
+	}
+	return 0, s3.conditionalWriteError(err, status, exists, spacesRetry)
+}
+
+func s3WriteStatus(err error) int {
+	var response *smithyhttp.ResponseError
+	if errors.As(err, &response) {
+		return response.HTTPStatusCode()
+	}
+	return 0
+}
+
+func (s3 *S3) conditionalWriteError(err error, status int, exists, spacesRetry bool) error {
+	condition := "If-None-Match"
+	if exists {
+		condition = "If-Match"
+	}
+	var code, requestID string
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		code = apiErr.ErrorCode()
+	}
+	var s3Err as3.ResponseError
+	if errors.As(err, &s3Err) {
+		requestID = s3Err.ServiceRequestID()
+	}
+	// 错误正文和请求地址可能包含用户数据，只记录有长度限制的服务端标识。
+	logging.LogWarnf("S3 conditional write failed [condition=%s, status=%d, code=%.128q, request_id=%.128q, path_style=%t, spaces_retry=%t]",
+		condition, status, code, requestID, s3.Conf.S3.PathStyle, spacesRetry)
+
+	switch status {
+	case http.StatusConflict:
+		switch code {
+		case "InvalidBucketState", "InvalidObjectState", "InvalidBucketVersions":
+			return fmt.Errorf("S3 conditional write failed: %s", code)
+		case "OperationAborted", "ConditionalRequestConflict":
+			if !spacesRetry {
+				return ErrS3WriteRetryable
 			}
-		case http.StatusNotImplemented:
-			return 0, ErrCloudConditionalWriteUnsupported
-		case http.StatusBadRequest:
-			var apiErr smithy.APIError
-			if errors.As(err, &apiErr) {
-				switch apiErr.ErrorCode() {
-				case "NotImplemented", "UnsupportedHeader":
-					return 0, ErrCloudConditionalWriteUnsupported
-				case "InvalidArgument", "InvalidRequest":
-					message := strings.ToLower(apiErr.ErrorMessage())
-					if (strings.Contains(message, "if-match") || strings.Contains(message, "if-none-match")) &&
-						(strings.Contains(message, "not supported") || strings.Contains(message, "not implemented") || strings.Contains(message, "unsupported")) {
-						return 0, ErrCloudConditionalWriteUnsupported
-					}
-				}
+		case "ObjectAlreadyExists":
+			if !exists {
+				return ErrS3WriteRetryable
+			}
+		}
+		return ErrCloudObjectChanged
+	case http.StatusPreconditionFailed:
+		// 首次创建可能遇到短暂的可见性差异。重试仍必须使用 If-None-Match: *。
+		if !exists && code == "PreconditionFailed" {
+			return ErrS3WriteRetryable
+		}
+		return ErrCloudObjectChanged
+	case http.StatusNotFound:
+		if exists && (code == "NoSuchKey" || s3.isErrNotFound(err)) {
+			return ErrCloudObjectChanged
+		}
+	}
+	// 已经收到过 412，不能因重试返回不支持就允许无条件覆盖。
+	if spacesRetry {
+		return err
+	}
+	switch status {
+	case http.StatusNotImplemented:
+		return ErrCloudConditionalWriteUnsupported
+	case http.StatusBadRequest:
+		switch code {
+		case "NotImplemented", "UnsupportedHeader":
+			return ErrCloudConditionalWriteUnsupported
+		case "InvalidArgument", "InvalidRequest":
+			message := strings.ToLower(apiErr.ErrorMessage())
+			if (strings.Contains(message, "if-match") || strings.Contains(message, "if-none-match")) &&
+				(strings.Contains(message, "not supported") || strings.Contains(message, "not implemented") || strings.Contains(message, "unsupported")) {
+				return ErrCloudConditionalWriteUnsupported
 			}
 		}
 	}
-	return 0, err
+	return err
 }
 
 // 部分 Spaces 区域只接受不带引号的 If-Match。重试仍使用同一个 ETag。
