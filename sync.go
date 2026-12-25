@@ -299,8 +299,14 @@ func (repo *Repo) sync(context map[string]interface{}) (mergeResult *MergeResult
 func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, cloudLatest, latest *entity.Index, cloudLatestFiles []*entity.File,
 	mergeResult *MergeResult, trafficStat *TrafficStat, rechecked bool) (err error) {
 	originalCloudFiles := cloudLatestFiles
-	// 从文件列表中得到去重后的分块列表
-	cloudChunkIDs := repo.getChunks(cloudLatestFiles)
+	// 旧版文件 ID 没有绑定分块。即使已缓存文件校验结果，新增文件复用其分块时也要走云端对象检查和补传。
+	// 这里只筛选上传时可直接跳过的分块，下载及按需资源恢复仍使用完整清单。
+	var cloudChunkIDs []string
+	for _, file := range cloudLatestFiles {
+		if file.ID == file.ContentID() {
+			cloudChunkIDs = append(cloudChunkIDs, file.Chunks...)
+		}
+	}
 	downloadPaths, err := repo.planDownloadPaths(cloudLatestFiles)
 	if err != nil {
 		return err
@@ -1361,7 +1367,8 @@ func (repo *Repo) downloadCloudFilesPut(fileIDs []string, context map[string]int
 					fileID, objectSource.Name(), dcfErr)
 			}
 		}
-		if nil == file {
+		fromCloud := file == nil
+		if fromCloud {
 			cloudSemaphore <- struct{}{}
 			length, file, dcfErr = repo.downloadCloudFile(fileID, int(count.Load()), total, context)
 			<-cloudSemaphore
@@ -1388,6 +1395,14 @@ func (repo *Repo) downloadCloudFilesPut(fileIDs []string, context map[string]int
 
 		retLock.Lock()
 		ret = append(ret, file)
+		if fromCloud {
+			if version := file.ContentID(); version != file.ID {
+				if stat.CloudFileVersions == nil {
+					stat.CloudFileVersions = make(map[string]string)
+				}
+				stat.CloudFileVersions[file.ID] = version
+			}
+		}
 		retLock.Unlock()
 	})
 	if nil != err {

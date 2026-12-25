@@ -11,12 +11,14 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/88250/gulu"
 	"github.com/siyuan-note/dejavu/cloud"
 	"github.com/siyuan-note/dejavu/entity"
 	"github.com/siyuan-note/dejavu/util"
+	"github.com/siyuan-note/eventbus"
 	"github.com/siyuan-note/logging"
 	"golang.org/x/sync/errgroup"
 )
@@ -100,46 +102,80 @@ func (repo *Repo) fetchSyncFiles(index *entity.Index, traffic *TrafficStat, cont
 		return nil, cloud.ErrCloudCheckFailed
 	}
 
-	// 3.9.0 及更早版本的同步基点可能已经复用了同路径、同秒但分块不同的旧文件。
-	// 仅信任本轮直接从云端下载的记录和在当前来源核实过的版本，局域网副本也不能代替云端记录。
-	downloaded := make(map[string]bool, len(missing))
-	if stat.PeerCount == 0 {
-		for _, id := range missing {
-			downloaded[id] = true
-		}
+	if err = repo.verifyLegacySyncFiles(files, stat.CloudFileVersions, traffic, context); err != nil {
+		return nil, err
 	}
+	return files, nil
+}
+
+// EvtVerifyLegacySyncFiles 报告当前快照已核对的旧文件数和总数，包含从同一来源恢复的进度。
+const EvtVerifyLegacySyncFiles = "repo.verifyLegacySyncFiles"
+
+func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[string]string, traffic *TrafficStat, context map[string]interface{}) error {
+	// 3.9.0 及更早版本的同步基点可能已经复用了同路径、同秒但分块不同的旧文件。
+	// 只有当前来源已核实的版本和本轮直接从云端获取的版本可以作为复用分块的依据。
 	verified := repo.readLegacySyncFiles()
 	current := make(map[string]string)
+	var pending []*entity.File
+	for _, file := range files {
+		version := file.ContentID()
+		if file.ID == version {
+			continue
+		}
+		if verified[file.ID] == version || downloaded[file.ID] == version {
+			current[file.ID] = version
+		} else {
+			pending = append(pending, file)
+		}
+	}
+	// 中途取消或出错也保留已核实的版本。缓存不推进同步基点，未完成的记录下次仍要核对。
+	defer func() {
+		if !maps.Equal(verified, current) {
+			repo.writeLegacySyncFiles(current)
+		}
+	}()
+	if len(pending) == 0 {
+		return repo.checkoutCanceled()
+	}
+
+	total := len(current) + len(pending)
+	eventbus.Publish(EvtVerifyLegacySyncFiles, context, len(current), total)
+	lastSave := time.Now()
+	var mu sync.Mutex
 	checks, ctx := errgroup.WithContext(stdcontext.Background())
 	checks.SetLimit(max(1, repo.cloud.GetConcurrentReqs()))
-	for _, file := range files {
-		if ctx.Err() != nil {
+	for _, file := range pending {
+		if ctx.Err() != nil || repo.checkoutCanceled() != nil {
 			break
 		}
-		content := file.ContentID()
-		if file.ID == content {
-			continue
-		}
-		current[file.ID] = content
-		if downloaded[file.ID] || verified[file.ID] == content {
-			continue
-		}
-		traffic.APIGet++
 		checks.Go(func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			absent, err := repo.checkLegacySyncFile(file)
+			if err != nil {
+				return err
+			}
 			if absent {
 				return fmt.Errorf("%w: missing cloud file %s", cloud.ErrCloudCheckFailed, file.ID)
 			}
-			return err
+			mu.Lock()
+			defer mu.Unlock()
+			current[file.ID] = file.ContentID()
+			eventbus.Publish(EvtVerifyLegacySyncFiles, context, len(current), total)
+			// 移动端进程可能在收到取消信号前被回收，定期保存以限制重试开销。
+			if len(current) < total && time.Since(lastSave) >= 15*time.Second {
+				repo.writeLegacySyncFiles(current)
+				lastSave = time.Now()
+			}
+			return nil
 		})
+		traffic.APIGet++
 	}
 	if err := checks.Wait(); err != nil {
-		return nil, err
+		return err
 	}
-	if !maps.Equal(verified, current) {
-		repo.writeLegacySyncFiles(current)
-	}
-	return files, nil
+	return repo.checkoutCanceled()
 }
 
 const legacySyncFilesName = "sync-legacy-files.json"

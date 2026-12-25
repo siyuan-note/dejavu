@@ -2,6 +2,7 @@ package dejavu
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/xml"
 	"errors"
@@ -694,4 +695,162 @@ func TestSyncLegacyVerificationScope(t *testing.T) {
 	}
 	fetch(1)
 	fetch(0)
+}
+
+// 串行请求使取消位置确定，第二条记录已经发出请求但没有完成校验。
+type interruptLegacyCloud struct {
+	cloud.Cloud
+	reads  []string
+	cancel context.CancelFunc
+}
+
+func (c *interruptLegacyCloud) GetConcurrentReqs() int { return 1 }
+
+func (c *interruptLegacyCloud) DownloadObject(key string) ([]byte, error) {
+	c.reads = append(c.reads, key)
+	if len(c.reads) == 2 && c.cancel != nil {
+		c.cancel()
+	}
+	return c.Cloud.DownloadObject(key)
+}
+
+func TestSyncLegacyResumeAfterCancellation(t *testing.T) {
+	_, a, b := newSyncUploadS3Repos(t)
+	if err := b.ConfigureSyncSource("source"); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		useLegacySyncUploadFile(t, a, indexSyncUploadFile(t, a, fmt.Sprintf("/old%d.txt", i), "remote", 2))
+	}
+	syncAssetTestRepo(t, a)
+	head := requireSyncBaseline(t, a)
+	files, err := a.syncIndexFiles(head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var old []*entity.File
+	for _, f := range files {
+		if err := b.store.PutFile(f); err != nil {
+			t.Fatal(err)
+		}
+		if f.ID != f.ContentID() {
+			old = append(old, f)
+		}
+	}
+	if len(old) != 3 {
+		t.Fatalf("expected 3 legacy records, got %d", len(old))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	backend := &interruptLegacyCloud{Cloud: b.cloud, cancel: cancel}
+	b.cloud = backend
+	b.SetCheckoutHooks(CheckoutHooks{Context: ctx})
+	if _, err = b.fetchSyncFiles(head, &TrafficStat{}, nil); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	saved := b.readLegacySyncFiles()
+	if len(saved) != 1 || saved[old[0].ID] != old[0].ContentID() || len(backend.reads) != 2 {
+		t.Fatalf("unexpected checkpoint after cancellation: %v, reads=%v", saved, backend.reads)
+	}
+	b.SetCheckoutHooks(CheckoutHooks{})
+	backend.reads, backend.cancel = nil, nil
+	// 未完成的记录不能作为分块已存在的依据。
+	key, _ := objectKey(old[1].ID)
+	if err = b.cloud.RemoveObject(key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = b.fetchSyncFiles(head, &TrafficStat{}, nil); !errors.Is(err, cloud.ErrCloudCheckFailed) {
+		t.Fatal(err)
+	}
+	if len(backend.reads) != 1 || backend.reads[0] != key || len(b.readLegacySyncFiles()) != 1 {
+		t.Fatalf("retry reused missing file or reread completed files: %v", backend.reads)
+	}
+	if _, err = a.cloud.UploadObject(key, false); err != nil {
+		t.Fatal(err)
+	}
+	backend.reads = nil
+	if _, err = b.fetchSyncFiles(head, &TrafficStat{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(backend.reads) != 2 || len(b.readLegacySyncFiles()) != 3 {
+		t.Fatalf("retry reads: %v", backend.reads)
+	}
+	backend.reads = nil
+	if _, err = b.fetchSyncFiles(head, &TrafficStat{}, nil); err != nil || len(backend.reads) != 0 {
+		t.Fatalf("cached: %v, %v", backend.reads, err)
+	}
+}
+
+func TestSyncLegacyMixedDownloads(t *testing.T) {
+	_, a, b := newSyncUploadS3Repos(t)
+	if err := b.ConfigureSyncSource("source"); err != nil {
+		t.Fatal(err)
+	}
+	fromPeer := useLegacySyncUploadFile(t, a, indexSyncUploadFile(t, a, "/peer.txt", "remote", 2))
+	useLegacySyncUploadFile(t, a, indexSyncUploadFile(t, a, "/cloud.txt", "remote", 2))
+	syncAssetTestRepo(t, a)
+	head := requireSyncBaseline(t, a)
+	_, file, err := a.store.objectAbsPath(fromPeer.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.SetChunkSource(&testChunkSource{chunks: map[string][]byte{fromPeer.ID: data}})
+	stat := &TrafficStat{}
+	if _, err = b.fetchSyncFiles(head, stat, nil); err != nil {
+		t.Fatal(err)
+	}
+	if stat.PeerDownloadFileCount != 1 || stat.DownloadFileCount != 2 || stat.APIGet != 2 {
+		t.Fatalf("expected one cloud read per record, got %+v", stat)
+	}
+	// 相同来源、相同旧 ID 但本地分块不同，重复同步也必须拒绝，不得把失败结果记入缓存。
+	changed := *fromPeer
+	changed.Chunks = []string{util.Hash([]byte("edited"))}
+	for range 2 {
+		if err = b.verifyLegacySyncFiles([]*entity.File{&changed}, nil, &TrafficStat{}, nil); !errors.Is(err, ErrCloudHistoryMismatch) {
+			t.Fatalf("cached different version accepted: %v", err)
+		}
+		if b.readLegacySyncFiles()[changed.ID] == changed.ContentID() {
+			t.Fatal("cached unverified version")
+		}
+	}
+}
+
+func TestSyncLegacyCacheDoesNotProveChunkPresence(t *testing.T) {
+	backend, writer, reader := newSyncUploadS3Repos(t)
+	if err := writer.ConfigureSyncSource("source"); err != nil {
+		t.Fatal(err)
+	}
+	const content = "unique legacy content"
+	legacy := useLegacySyncUploadFile(t, writer, indexSyncUploadFile(t, writer, "/old.txt", content, 2))
+	syncAssetTestRepo(t, writer)
+	head := requireSyncBaseline(t, writer)
+	if _, err := writer.fetchSyncFiles(head, &TrafficStat{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if writer.readLegacySyncFiles()[legacy.ID] != legacy.ContentID() {
+		t.Fatal("missing verification cache")
+	}
+
+	// 文件记录已经核实也不能证明分块仍在云端。新文件复用该分块时必须先补齐它。
+	key, err := objectKey(legacy.Chunks[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend.mu.Lock()
+	delete(backend.objects, "repo/"+key)
+	clear(backend.puts)
+	backend.mu.Unlock()
+	copyFile := indexSyncUploadFile(t, writer, "/copy.txt", content, 3)
+	if copyFile.Chunks[0] != legacy.Chunks[0] {
+		t.Fatal("expected a shared chunk")
+	}
+	syncAssetTestRepo(t, writer)
+	backend.requireUploads(t, copyFile, 1, 1)
+	syncAssetTestRepo(t, reader)
+	requireSyncText(t, reader, "/copy.txt", content)
+	requireSyncText(t, reader, "/old.txt", content)
 }
