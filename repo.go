@@ -1230,22 +1230,24 @@ func (repo *Repo) index0(memo string, checkChunks bool, context map[string]inter
 						}
 
 						if errors.Is(statErr, os.ErrPermission) {
-							// 如果是权限问题，则尝试修改权限，不认为是分块文件损坏
-							// Improve checking local data chunk integrity before data sync https://github.com/siyuan-note/siyuan/issues/9688
-							if chmodErr := os.Chmod(chunk, 0644); nil != chmodErr {
-								logging.LogWarnf("chmod file [%s] failed: %s", chunk, chmodErr)
-							} else {
-								logging.LogInfof("chmod file [%s] to [0644]", chunk)
+							// 按仓库内的实际分块路径修复权限，修复后仍需确认对象可访问。
+							_, chunkPath := repo.store.AbsPath(chunk)
+							if chmodErr := os.Chmod(chunkPath, 0644); chmodErr == nil {
+								if _, statErr = repo.store.Stat(chunk); statErr == nil {
+									continue
+								}
 							}
-							continue
 						}
-
-						if errors.Is(statErr, os.ErrNotExist) {
-							workerErrLock.Lock()
-							workerErrs = append(workerErrs, ErrMissingSnapshotChunk)
-							workerErrLock.Unlock()
-							return
+						switch {
+						case errors.Is(statErr, os.ErrNotExist):
+							statErr = ErrMissingSnapshotChunk
+						case errors.Is(statErr, os.ErrPermission):
+							statErr = ErrRepoReadPermission
 						}
+						workerErrLock.Lock()
+						workerErrs = append(workerErrs, statErr)
+						workerErrLock.Unlock()
+						return
 					}
 				}
 			})
@@ -1762,6 +1764,9 @@ func (repo *Repo) checkoutFile(file *entity.File, checkoutDir string, count, tot
 		}
 	}
 
+	if written != file.Size {
+		return fmt.Errorf("%w: checkout size mismatch [%s], expected %d, got %d", ErrInconsistentIndexedFile, file.Path, file.Size, written)
+	}
 	if err = f.Sync(); nil != err {
 		logging.LogErrorf("write file [%s] failed: %s", absPath, err)
 		return

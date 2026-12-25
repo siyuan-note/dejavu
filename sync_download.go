@@ -111,7 +111,7 @@ func (repo *Repo) fetchSyncFiles(index *entity.Index, traffic *TrafficStat, cont
 		return nil, cloud.ErrCloudCheckFailed
 	}
 
-	if err = repo.verifyLegacySyncFiles(files, stat.CloudFileVersions, traffic, context, conflicts); err != nil {
+	if err = repo.verifyLegacySyncFiles(files, stat.CloudFileVersions, traffic, context, conflicts, true); err != nil {
 		return nil, err
 	}
 	if err = conflicts.checkSize(index, files, sizeErr); err != nil {
@@ -128,10 +128,14 @@ func (repo *Repo) fetchSyncFiles(index *entity.Index, traffic *TrafficStat, cont
 // EvtVerifyLegacySyncFiles 报告当前快照已核对的旧文件数和总数，包含从同一来源恢复的进度。
 const EvtVerifyLegacySyncFiles = "repo.verifyLegacySyncFiles"
 
-func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[string]string, traffic *TrafficStat, context map[string]interface{}, conflicts legacySyncConflicts) error {
+func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[string]string, traffic *TrafficStat, context map[string]interface{}, conflicts legacySyncConflicts, cache bool) error {
 	// 3.9.0 及更早版本的同步基点可能已经复用了同路径、同秒但分块不同的旧文件。
 	// 只有当前来源已核实的版本和本轮直接从云端获取的版本可以作为复用分块的依据。
-	verified := repo.readLegacySyncFiles()
+	// 历史快照独立核对，不能覆盖当前同步的断点进度。
+	var verified map[string]string
+	if cache {
+		verified = repo.readLegacySyncFiles()
+	}
 	current := make(map[string]string)
 	var pending []*entity.File
 	for _, file := range files {
@@ -147,7 +151,7 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 	}
 	// 中途取消或出错也保留已核实的版本。缓存不推进同步基点，未完成的记录下次仍要核对。
 	defer func() {
-		if !maps.Equal(verified, current) {
+		if cache && !maps.Equal(verified, current) {
 			repo.writeLegacySyncFiles(current)
 		}
 	}()
@@ -189,7 +193,7 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 			}
 			eventbus.Publish(EvtVerifyLegacySyncFiles, context, len(current)+len(conflicts), total)
 			// 移动端进程可能在收到取消信号前被回收，定期保存以限制重试开销。
-			if len(current) < total && time.Since(lastSave) >= 15*time.Second {
+			if cache && len(current) < total && time.Since(lastSave) >= 15*time.Second {
 				repo.writeLegacySyncFiles(current)
 				lastSave = time.Now()
 			}

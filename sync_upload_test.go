@@ -44,6 +44,7 @@ func (s *syncUploadS3) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		type object struct {
 			Key  string
 			Size int
+			ETag string
 		}
 		list := struct {
 			XMLName     xml.Name `xml:"ListBucketResult"`
@@ -53,7 +54,7 @@ func (s *syncUploadS3) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		query := req.URL.Query()
 		for key, data := range s.objects {
 			if strings.HasPrefix(key, query.Get("prefix")) && key > query.Get("marker") {
-				list.Contents = append(list.Contents, object{Key: key, Size: len(data)})
+				list.Contents = append(list.Contents, object{Key: key, Size: len(data), ETag: fmt.Sprintf("\"%x\"", sha256.Sum256(data))})
 			}
 		}
 		sort.Slice(list.Contents, func(i, j int) bool { return list.Contents[i].Key < list.Contents[j].Key })
@@ -324,6 +325,7 @@ func TestSyncUploadReusesStoredObjects(t *testing.T) {
 
 type failingRepairCloud struct {
 	cloud.Cloud
+	slowKey string
 	started chan struct{}
 	release chan struct{}
 	failure error
@@ -331,8 +333,8 @@ type failingRepairCloud struct {
 
 func (c *failingRepairCloud) GetConcurrentReqs() int { return 2 }
 
-func (c *failingRepairCloud) UploadObject(key string, overwrite bool) (int64, error) {
-	if key == "objects/slow" {
+func (c *failingRepairCloud) UploadBytes(key string, data []byte, overwrite bool) (int64, error) {
+	if key == c.slowKey {
 		close(c.started)
 		<-c.release
 		return 42, nil
@@ -343,12 +345,18 @@ func (c *failingRepairCloud) UploadObject(key string, overwrite bool) (int64, er
 }
 
 func TestRepairCloudObjectsWaitsForInFlightUploadsOnFailure(t *testing.T) {
+	root := t.TempDir()
+	r := newAssetTestRepo(t, root, filepath.Join(root, "cloud"), "repair", false)
+	file := assetTestFile(t, r, "/seed.txt")
 	c := &failingRepairCloud{started: make(chan struct{}), release: make(chan struct{}), failure: errors.New("upload failed")}
-	r := &Repo{cloud: c}
-	missing := map[string]bool{"slow": true, "failed": true}
+	r.cloud = c
+	c.slowKey, _ = objectKey(file.Chunks[0])
+	failedKey, _ := objectKey(file.ID)
+	slow, failed := strings.TrimPrefix(c.slowKey, "objects/"), strings.TrimPrefix(failedKey, "objects/")
+	missing := map[string]bool{slow: true, failed: true}
 	traffic := &TrafficStat{m: &sync.Mutex{}}
-	err := r.repairCloudObjects([]string{"slow", "failed"}, missing, traffic, nil)
-	if !errors.Is(err, c.failure) || missing["slow"] || !missing["failed"] ||
+	err := r.repairCloudObjects([]string{slow, failed}, missing, traffic, nil)
+	if !errors.Is(err, c.failure) || missing[slow] || !missing[failed] ||
 		traffic.UploadBytes != 42 || traffic.UploadFileCount != 1 || traffic.APIPut != 1 {
 		t.Fatalf("unexpected repair result: %v, %v, %+v", err, missing, traffic)
 	}
@@ -832,7 +840,7 @@ func TestSyncLegacyMixedDownloads(t *testing.T) {
 	changed := *fromPeer
 	changed.Chunks = []string{util.Hash([]byte("edited"))}
 	for range 2 {
-		if err = b.verifyLegacySyncFiles([]*entity.File{&changed}, nil, &TrafficStat{}, nil, nil); !errors.Is(err, ErrCloudHistoryMismatch) {
+		if err = b.verifyLegacySyncFiles([]*entity.File{&changed}, nil, &TrafficStat{}, nil, nil, true); !errors.Is(err, ErrCloudHistoryMismatch) {
 			t.Fatalf("cached different version accepted: %v", err)
 		}
 		if b.readLegacySyncFiles()[changed.ID] == changed.ContentID() {

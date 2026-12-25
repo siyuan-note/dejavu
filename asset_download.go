@@ -511,6 +511,13 @@ func (repo *Repo) EnsureFileChunks(file *entity.File, context map[string]interfa
 }
 
 func (repo *Repo) ensureFileChunks(file *entity.File, context map[string]interface{}) error {
+	if err := repo.fetchMissingFileChunks(file, context); err != nil {
+		return err
+	}
+	return repo.checkFileChunkSizes(file, nil)
+}
+
+func (repo *Repo) fetchMissingFileChunks(file *entity.File, context map[string]interface{}) error {
 	validated := file
 	if file != nil && repo.repairWidgetPathsOnDownload && strings.Contains(file.Path, "\\") {
 		target := strings.ReplaceAll(file.Path, "\\", "/")
@@ -547,14 +554,20 @@ func (repo *Repo) ensureFileChunks(file *entity.File, context map[string]interfa
 			return err
 		}
 	}
+	return nil
+}
+
+// 上传时复用本轮已核验分块的明文大小，避免重复读取和解码。
+func (repo *Repo) checkFileChunkSizes(file *entity.File, verified map[string]int64) error {
 	var size int64
 	for _, id := range file.Chunks {
+		if length, ok := verified[id]; ok {
+			size += length
+			continue
+		}
 		chunk, getErr := repo.store.GetChunk(id)
 		if getErr != nil {
 			return getErr
-		}
-		if util.Hash(chunk.Data) != id {
-			return fmt.Errorf("resource chunk authentication failed: %s", id)
 		}
 		size += int64(len(chunk.Data))
 	}
@@ -850,7 +863,7 @@ func (repo *Repo) matchesFileAt(absPath string, expected *entity.File) (bool, er
 }
 
 func (repo *Repo) finishAssetSync(merge *MergeResult, localChanged, publish bool, latest, cloudLatest *entity.Index,
-	cloudChunks []string, traffic *TrafficStat, context map[string]interface{}, ignoredAssets map[string]bool,
+	cloudFiles []*entity.File, traffic *TrafficStat, context map[string]interface{}, ignoredAssets map[string]bool,
 	links syncLinkView, repairedPaths bool, base cloudSyncBase, cloudFileVersions map[string]*entity.File) error {
 	files, err := repo.getFiles(latest.Files)
 	if err != nil {
@@ -915,7 +928,7 @@ func (repo *Repo) finishAssetSync(merge *MergeResult, localChanged, publish bool
 		return err
 	}
 	if publish && (cloudLatest.ID == "" || (localChanged && target.ID != cloudLatest.ID)) {
-		if target, err = repo.uploadCloud(context, target, cloudLatest, cloudChunks, traffic); err != nil {
+		if target, err = repo.uploadCloud(context, target, cloudLatest, cloudFiles, traffic); err != nil {
 			return err
 		}
 		if err = repo.updateCloudIndexes(target, traffic, context, links, base); err != nil {

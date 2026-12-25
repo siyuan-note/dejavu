@@ -25,10 +25,12 @@ type cloudSyncRef struct {
 }
 
 type cloudSyncSequence struct {
-	id     string
-	number int
-	refs   []string
-	err    error
+	listedLatest bool
+	latestETag   string
+	id           string
+	number       int
+	refs         []string
+	err          error
 }
 
 type cloudSyncBase struct {
@@ -47,7 +49,7 @@ func (repo *Repo) readCloudSyncRef(context map[string]interface{}, versioned boo
 	}
 	eventbus.Publish(eventbus.EvtCloudBeforeDownloadRef, context, cloudLatestRef)
 	var data []byte
-	if backend, ok := repo.cloud.(conditionalCloudRef); versioned && ok {
+	if backend, ok := repo.cloud.(conditionalCloudReader); versioned && ok {
 		data, ref.etag, _, err = backend.DownloadObjectIfChanged(cloudLatestRef, "")
 	} else {
 		data, err = repo.cloud.DownloadObject(cloudLatestRef)
@@ -64,6 +66,32 @@ func (repo *Repo) readCloudSyncRef(context map[string]interface{}, versioned boo
 	ref.id = strings.TrimSpace(string(data))
 	ref.exists = true
 	return ref, nil
+}
+
+// confirmCloudSyncRef 仅在主引用与序号引用分歧时调用。优先用对象列表独立确认 GET 读到的版本。
+func (repo *Repo) confirmCloudSyncRef(ref cloudSyncRef, sequence cloudSyncSequence) error {
+	if err := repo.checkoutCanceled(); err != nil {
+		return err
+	}
+	if sequence.latestETag != "" && ref.etag != "" && !strings.HasPrefix(sequence.latestETag, "W/") {
+		if strings.Trim(sequence.latestETag, `"`) != strings.Trim(ref.etag, `"`) {
+			return ErrCloudSyncChanged
+		}
+		return nil
+	}
+	// 部分存储的列表没有 ETag。重新向服务端验证主引用，遇到缓存切换则从头重试。
+	reader, ok := repo.cloud.(conditionalCloudReader)
+	if !ok {
+		return ErrCloudSyncChanged
+	}
+	data, _, unchanged, err := reader.DownloadObjectIfChanged(cloudLatestRef, ref.etag)
+	if err != nil {
+		return err
+	}
+	if !unchanged && strings.TrimSpace(string(data)) != ref.id {
+		return ErrCloudSyncChanged
+	}
+	return repo.checkoutCanceled()
 }
 
 // checkCloudSyncBase 在跨过下载、编辑确认或上传阶段后核对用于合并的云端版本。

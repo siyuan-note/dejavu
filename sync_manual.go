@@ -88,9 +88,6 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 		return
 	}
 
-	// 从文件列表中得到去重后的分块列表
-	cloudChunkIDs := repo.getChunks(cloudLatestFiles)
-
 	downloadPaths, err := repo.planDownloadPaths(cloudLatestFiles)
 	if err != nil {
 		return
@@ -239,7 +236,7 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 
 	// 数据变更后还原文件
 	if repo.usesAssetDownloads() {
-		err = repo.finishAssetSync(mergeResult, localChanged, false, latest, cloudLatest, cloudChunkIDs, trafficStat, context, ignoredAssets, links, len(downloadPaths.targets) > 0, base, nil)
+		err = repo.finishAssetSync(mergeResult, localChanged, false, latest, cloudLatest, nil, trafficStat, context, ignoredAssets, links, len(downloadPaths.targets) > 0, base, nil)
 		if err == nil {
 			go repo.cloud.AddTraffic(&cloud.Traffic{DownloadBytes: trafficStat.DownloadBytes, APIGet: trafficStat.APIGet})
 			gulu.File.RemoveEmptyDirs(repo.DataPath, removeEmptyDirExcludes...)
@@ -254,7 +251,7 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 
 	// 处理合并
 	applied := repo.downloadPathIndex(downloadPaths, latestFiles, mergeResult)
-	err = repo.mergeSync(mergeResult, localChanged, false, latest, cloudLatest, applied, cloudChunkIDs, trafficStat, context, links, base, nil)
+	err = repo.mergeSync(mergeResult, localChanged, false, latest, cloudLatest, applied, nil, trafficStat, context, links, base, nil)
 	if nil != err {
 		logging.LogErrorf("merge sync failed: %s", err)
 		return
@@ -367,7 +364,7 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 	}
 
 	// 单向上传需要补齐目标分块；即使最新快照引用了分块，也以对象是否存在为准。
-	if err = repo.uploadSyncObjects(uploadFiles, nil, trafficStat, context, nil); err != nil {
+	if err = repo.uploadSyncObjects(uploadFiles, trafficStat, context, syncUploadOptions{cloudFiles: cloudFiles}); err != nil {
 		return
 	}
 

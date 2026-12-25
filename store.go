@@ -507,18 +507,29 @@ func (store *Store) PutChunk(chunk *entity.Chunk) (err error) {
 }
 
 func (store *Store) GetChunk(id string) (ret *entity.Chunk, err error) {
+	ret, _, err = store.readChunk(id)
+	return
+}
+
+// 同时返回校验过的原始字节，上传无需再次打开对象文件。
+func (store *Store) readChunk(id string) (ret *entity.Chunk, encoded []byte, err error) {
 	_, file, err := store.objectAbsPath(id)
 	if err != nil {
 		return
 	}
 	filelock.Lock(file)
 	defer filelock.Unlock(file)
-	data, err := os.ReadFile(file)
+	encoded, err = os.ReadFile(file)
 	if nil != err {
 		return
 	}
-	if data, err = store.decodeData(data); nil != err {
+	data, err := store.decodeData(encoded)
+	if nil != err {
 		return
+	}
+	// 下载时核验过的分块仍可能在本地被放错位置，不能仅凭能解码就用于恢复。
+	if util.Hash(data) != id {
+		return nil, nil, fmt.Errorf("%w: snapshot chunk mismatch [%s]", ErrInconsistentIndexedFile, id)
 	}
 	ret = &entity.Chunk{ID: id, Data: data}
 	return

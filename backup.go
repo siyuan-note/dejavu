@@ -17,12 +17,13 @@
 package dejavu
 
 import (
-	"github.com/siyuan-note/dejavu/cloud"
+	"errors"
+	"fmt"
 	"os"
 	"path"
 	"strings"
 
-	"github.com/siyuan-note/dejavu/entity"
+	"github.com/siyuan-note/dejavu/cloud"
 	"github.com/siyuan-note/logging"
 )
 
@@ -44,7 +45,7 @@ func (repo *Repo) DownloadTagIndex(tag, id string, context map[string]interface{
 	}
 
 	// 更新本地标签
-	err = repo.AddTag(id, tag)
+	err = repo.addTagLocked(id, tag)
 	if nil != err {
 		logging.LogErrorf("add tag failed: %s", err)
 		return
@@ -64,6 +65,18 @@ func (repo *Repo) downloadIndex(id string, context map[string]interface{}) (down
 	downloadBytes += length
 	cloudDownloadBytes := length
 	apiGet := 1
+	if err = validateSyncIndex(index); err != nil {
+		return
+	}
+	if stored, readErr := repo.store.getIndex(id, false); readErr == nil {
+		if stored.ID != id || !sameSyncManifest(stored, index) {
+			err = fmt.Errorf("%w: inconsistent existing index %s", cloud.ErrCloudCheckFailed, id)
+			return
+		}
+	} else if !errors.Is(readErr, os.ErrNotExist) {
+		err = readErr
+		return
+	}
 
 	// 计算本地缺失的文件
 	fetchFileIDs, err := repo.localNotFoundFiles(index.Files)
@@ -84,10 +97,16 @@ func (repo *Repo) downloadIndex(id string, context map[string]interface{}) (down
 	apiGet += len(fetchFileIDs) - downloadStat.PeerCount
 
 	// 从文件列表中得到去重后的分块列表
-	files, err := repo.getFiles(index.Files)
+	files, err := repo.syncIndexFiles(index)
 	if err != nil {
 		return
 	}
+	// 已缓存或来自局域网的旧文件 ID 可能对应另一版内容。无法核对时保留本地历史，不发布下载标签。
+	traffic := &TrafficStat{}
+	if err = repo.verifyLegacySyncFiles(files, downloadStat.CloudFileVersions, traffic, context, nil, false); err != nil {
+		return
+	}
+	apiGet += traffic.APIGet
 	cloudChunkIDs := repo.getChunks(files)
 
 	// 计算本地缺失的分块
@@ -130,6 +149,14 @@ func (repo *Repo) UploadTagIndex(tag, id string, context map[string]interface{})
 	lock.Lock()
 	defer lock.Unlock()
 
+	target, err := repo.GetTag(tag)
+	if err != nil {
+		return
+	}
+	if target != id {
+		err = fmt.Errorf("%w: local snapshot tag changed", ErrCloudSyncChanged)
+		return
+	}
 	if err = repo.tryLockCloud("", context); err != nil {
 		return
 	}
@@ -149,21 +176,17 @@ func (repo *Repo) UploadTagIndex(tag, id string, context map[string]interface{})
 }
 
 func (repo *Repo) uploadTagIndex(tag, id string, context map[string]interface{}) (uploadFileCount, uploadChunkCount int, uploadBytes int64, err error) {
-	index, err := repo.store.GetIndex(id)
-	if nil != err {
-		logging.LogErrorf("get index failed: %s", err)
+	index, err := repo.store.getIndex(id, false)
+	if err != nil {
 		return
 	}
-	if repo.assetDownloads != nil {
-		var files []*entity.File
-		if files, err = repo.getFiles(index.Files); err != nil {
-			return
-		}
-		for _, file := range files {
-			if err = repo.ensureFileChunks(file, context); err != nil {
-				return
-			}
-		}
+	if index.ID != id || !index.VerifyAESKey(repo.store.AesKey) {
+		err = cloud.ErrCloudCheckFailed
+		return
+	}
+	files, err := repo.syncIndexFiles(index)
+	if err != nil {
+		return
 	}
 
 	availableSize := repo.cloud.GetAvailableSize()
@@ -188,79 +211,26 @@ func (repo *Repo) uploadTagIndex(tag, id string, context map[string]interface{})
 		return
 	}
 
-	apiGet := 1
-	var uploadFiles []*entity.File
-	var uploadChunkIDs []string
-	_, cloudLatest, latestErr := repo.downloadCloudLatest(context)
-	cloudLatestMatched := nil == latestErr && nil != cloudLatest && "" != index.ID && index.ID == cloudLatest.ID
-	if nil != latestErr {
-		logging.LogWarnf("download cloud latest before uploading tag index failed: %s", latestErr)
-	} else if cloudLatestMatched {
-		logging.LogInfof("cloud latest matches tag index [%s], skipping cloud refs files", index.ID)
-	}
-
-	if !cloudLatestMatched {
-		// 从云端获取文件列表
-		var cloudFileIDs []string
-		var refs []*cloud.Ref
-		cloudFileIDs, refs, err = repo.cloud.GetRefsFiles()
-		if nil != err {
-			logging.LogErrorf("get cloud repo refs files failed: %s", err)
+	// 备份需要独立可恢复。已发布的快照引用不保证文件记录和分块仍存在，也不能证明旧 ID 的版本相同。
+	if _, stored, readErr := repo.downloadCloudIndex(id, context); readErr == nil {
+		if !sameSyncManifest(stored, index) {
+			err = fmt.Errorf("%w: inconsistent existing cloud index %s", cloud.ErrCloudCheckFailed, id)
 			return
 		}
-		apiGet += len(refs) + 1
-
-		// 计算云端缺失的文件
-		remote := make(map[string]bool, len(cloudFileIDs))
-		for _, id := range cloudFileIDs {
-			remote[id] = true
-		}
-		for _, localFileID := range index.Files {
-			if !remote[localFileID] {
-				var uploadFile *entity.File
-				uploadFile, err = repo.store.GetFile(localFileID)
-				if nil != err {
-					logging.LogErrorf("get file failed: %s", err)
-					return
-				}
-				uploadFiles = append(uploadFiles, uploadFile)
-			}
-		}
-
-		// 从文件列表中得到去重后的分块列表
-		uploadChunkIDs = repo.getChunks(uploadFiles)
-
-		// 计算云端缺失的分块
-		uploadChunkIDs, err = repo.cloud.GetChunks(uploadChunkIDs)
-		if nil != err {
-			logging.LogErrorf("get cloud repo upload chunks failed: %s", err)
-			return
-		}
-		apiGet += len(uploadChunkIDs)
-	}
-
-	// 上传分块
-	length, err := repo.uploadChunks(uploadChunkIDs, context)
-	if nil != err {
-		logging.LogErrorf("upload chunks failed: %s", err)
+	} else if !errors.Is(readErr, cloud.ErrCloudObjectNotFound) {
+		err = readErr
 		return
 	}
-	uploadChunkCount = len(uploadChunkIDs)
-	uploadBytes += length
-	apiPut := uploadChunkCount
-
-	// 上传文件
-	length, err = repo.uploadFiles(uploadFiles, context)
-	if nil != err {
-		logging.LogErrorf("upload files failed: %s", err)
+	traffic := &TrafficStat{}
+	traffic.APIGet = 2
+	if err = repo.uploadSyncObjects(files, traffic, context, syncUploadOptions{backup: true}); err != nil {
 		return
 	}
-	uploadFileCount = len(uploadFiles)
-	uploadBytes += length
-	apiPut += uploadFileCount
+	uploadFileCount, uploadChunkCount, uploadBytes = traffic.UploadFileCount, traffic.UploadChunkCount, traffic.UploadBytes
+	apiGet, apiPut := traffic.APIGet, traffic.APIPut
 
 	// 上传索引
-	length, err = repo.uploadIndex(index, context)
+	length, err := repo.uploadIndex(index, context)
 	if nil != err {
 		logging.LogErrorf("upload index failed: %s", err)
 		return
@@ -273,7 +243,7 @@ func (repo *Repo) uploadTagIndex(tag, id string, context map[string]interface{})
 		return
 	}
 	// 上传标签
-	length, err = repo.updateCloudRef("refs/tags/"+tag, context)
+	length, err = repo.updateCloudRef("refs/tags/"+tag, id, context)
 	if nil != err {
 		logging.LogErrorf("update cloud tag ref failed: %s", err)
 		return

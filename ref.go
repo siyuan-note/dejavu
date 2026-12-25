@@ -162,6 +162,15 @@ func (repo *Repo) getFullLatest(latest *entity.Index) (ret *FullIndex) {
 		return
 	}
 
+	// 完整索引只是加速缓存。先核对整份清单，避免部分记录污染文件缓存后再回退。
+	if len(ret.Files) != len(latest.Files) {
+		return nil
+	}
+	for i, file := range ret.Files {
+		if file == nil || file.ID != latest.Files[i] || file.Path == "" || file.Size < 0 || len(file.Chunks) == 0 {
+			return nil
+		}
+	}
 	for _, f := range ret.Files {
 		repo.store.cacheFile(f)
 	}
@@ -184,11 +193,13 @@ func (repo *Repo) GetTag(tag string) (id string, err error) {
 }
 
 func (repo *Repo) AddTag(id, tag string) (err error) {
-	// Index validation and publishing the retention root must be indivisible
-	// with respect to repository purge.
 	lock.Lock()
 	defer lock.Unlock()
+	return repo.addTagLocked(id, tag)
+}
 
+// 快照校验与标签写入共用调用方持有的仓库锁，避免清理穿插执行或下载完成后重复加锁。
+func (repo *Repo) addTagLocked(id, tag string) (err error) {
 	if !gulu.File.IsValidFilename(tag) {
 		return errors.New("invalid tag name")
 	}
@@ -208,6 +219,8 @@ func (repo *Repo) AddTag(id, tag string) (err error) {
 }
 
 func (repo *Repo) RemoveTag(tag string) (err error) {
+	lock.Lock()
+	defer lock.Unlock()
 	tag = filepath.Join(repo.Path, "refs", "tags", tag)
 	if !gulu.File.IsExist(tag) {
 		return

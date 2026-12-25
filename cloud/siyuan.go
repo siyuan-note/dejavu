@@ -213,6 +213,9 @@ func (siyuan *SiYuan) downloadObjectIfChanged(ctx context.Context, filePath, eta
 	if etag != "" {
 		request.SetHeader("If-None-Match", etag)
 	}
+	if filePath == siyuanSyncLatestRef {
+		request.SetHeader("Cache-Control", "no-cache")
+	}
 	started := time.Now()
 	resp, err := request.Get(siyuan.Endpoint + key)
 	if err != nil {
@@ -516,10 +519,20 @@ func (siyuan *SiYuan) GetChunks(excludeChunkIDs []string) (chunkIDs []string, er
 		return
 	}
 
-	retData := result.Data.(map[string]interface{})
-	retChunks := retData["chunks"].([]interface{})
+	retData, ok := result.Data.(map[string]interface{})
+	if !ok {
+		return nil, ErrCloudCheckFailed
+	}
+	retChunks, ok := retData["chunks"].([]interface{})
+	if !ok {
+		return nil, ErrCloudCheckFailed
+	}
 	for _, retChunk := range retChunks {
-		chunkIDs = append(chunkIDs, retChunk.(string))
+		id, ok := retChunk.(string)
+		if !ok || id == "" {
+			return nil, ErrCloudCheckFailed
+		}
+		chunkIDs = append(chunkIDs, id)
 	}
 	return
 }

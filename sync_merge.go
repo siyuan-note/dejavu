@@ -17,6 +17,10 @@
 package dejavu
 
 import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -266,4 +270,45 @@ func filesByPath(files []*entity.File) map[string]*entity.File {
 		ret[file.Path] = file
 	}
 	return ret
+}
+
+// 仅当文档整体等价时才省略冲突副本。逐块比较纯文本会漏掉标题、块顺序、层级和行内格式。
+func (repo *Repo) onlyLocalFoldChanged(local, base *entity.File) bool {
+	if base == nil || !strings.HasSuffix(local.Path, ".sy") {
+		return false
+	}
+	read := func(file *entity.File) map[string]any {
+		data, err := repo.openFile(file)
+		if err != nil || int64(len(data)) != file.Size {
+			return nil
+		}
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.UseNumber()
+		var doc map[string]any
+		if decoder.Decode(&doc) != nil || doc["Type"] != "NodeDocument" {
+			return nil
+		}
+		if _, err = decoder.Token(); err != io.EOF {
+			return nil
+		}
+		stripSyncFoldAttributes(doc)
+		return doc
+	}
+	current := read(local)
+	return current != nil && reflect.DeepEqual(current, read(base))
+}
+
+// 保留未知字段和子节点顺序，只忽略折叠时会改写的属性。
+func stripSyncFoldAttributes(node map[string]any) {
+	if props, ok := node["Properties"].(map[string]any); ok {
+		delete(props, "fold")
+		delete(props, "heading-fold")
+		delete(props, "updated")
+	}
+	children, _ := node["Children"].([]any)
+	for _, child := range children {
+		if next, ok := child.(map[string]any); ok {
+			stripSyncFoldAttributes(next)
+		}
+	}
 }

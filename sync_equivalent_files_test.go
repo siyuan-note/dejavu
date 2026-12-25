@@ -27,6 +27,13 @@ func (backend *syncObjectRequests) UploadObject(key string, overwrite bool) (int
 	return backend.Cloud.UploadObject(key, overwrite)
 }
 
+func (backend *syncObjectRequests) UploadBytes(key string, data []byte, overwrite bool) (int64, error) {
+	backend.mu.Lock()
+	backend.puts[key]++
+	backend.mu.Unlock()
+	return backend.Cloud.UploadBytes(key, data, overwrite)
+}
+
 func TestSyncReusesEquivalentCloudFileVersions(t *testing.T) {
 	for _, onDemand := range []bool{false, true} {
 		for _, localEdits := range []bool{false, true} {

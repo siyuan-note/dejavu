@@ -50,10 +50,14 @@ func (tracking *trackingLocalCloud) UploadObject(filePath string, overwrite bool
 			return 0, errTestIndexUpload
 		}
 	}
+	return tracking.Local.UploadObject(filePath, overwrite)
+}
+
+func (tracking *trackingLocalCloud) UploadBytes(filePath string, data []byte, overwrite bool) (int64, error) {
 	if strings.HasPrefix(filePath, "refs/tags/") {
 		tracking.tagUploads.Add(1)
 	}
-	return tracking.Local.UploadObject(filePath, overwrite)
+	return tracking.Local.UploadBytes(filePath, data, overwrite)
 }
 
 func TestUploadTagIndexUsesCloudLatestFastPath(t *testing.T) {
@@ -75,6 +79,105 @@ func TestUploadTagIndexUsesCloudLatestFastPath(t *testing.T) {
 	if 1 != tracking.indexUploads.Load() || 1 != tracking.tagUploads.Load() {
 		t.Fatalf("unexpected uploads [indexes=%d, tags=%d]", tracking.indexUploads.Load(), tracking.tagUploads.Load())
 	}
+}
+
+func TestDownloadTagIndexRetainsCompletedSnapshot(t *testing.T) {
+	repo, index, _ := newUploadTagIndexTestRepo(t)
+	root := t.TempDir()
+	reader := newAssetTestRepo(t, root, repo.cloud.GetConf().Local.Endpoint, "receiver", false)
+	if _, _, _, err := reader.DownloadTagIndex("retained", index.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if id, err := reader.GetTag("retained"); err != nil || id != index.ID {
+		t.Fatalf("downloaded tag = %q, %v", id, err)
+	}
+	if _, err := reader.Purge(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := snapshotFileStateContent(t, reader, index, "/doc.txt"); got != "data" {
+		t.Fatalf("downloaded snapshot content = %q", got)
+	}
+}
+
+func TestUploadTagIndexRejectsMovedTag(t *testing.T) {
+	repo, index, tracking := newUploadTagIndexTestRepo(t)
+	indexSyncUploadFile(t, repo, "/second.txt", "later", 3)
+	next, err := repo.Latest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.AddTag(next.ID, "moved"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := repo.UploadTagIndex("moved", index.ID, nil); err == nil || tracking.tagUploads.Load() != 0 {
+		t.Fatalf("uploaded a tag for a different local snapshot: %v", err)
+	}
+}
+
+func TestUploadTagIndexRepairsSharedObjects(t *testing.T) {
+	for _, kind := range []string{"file", "chunk"} {
+		t.Run(kind, func(t *testing.T) {
+			repo, index, tracking := newUploadTagIndexTestRepo(t)
+			if err := repo.AddTag(index.ID, "backup"); err != nil {
+				t.Fatal(err)
+			}
+			file := assetTestFile(t, repo, "/doc.txt")
+			id := file.ID
+			if kind == "chunk" {
+				id = file.Chunks[0]
+			}
+			key, err := objectKey(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = tracking.RemoveObject(key); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, _, err = repo.UploadTagIndex("backup", index.ID, nil); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = tracking.DownloadObject(key); err != nil {
+				t.Fatalf("published tag is missing %s: %v", kind, err)
+			}
+		})
+	}
+}
+
+func TestTagRejectsDivergentLegacyRecord(t *testing.T) {
+	root := t.TempDir()
+	remote := filepath.Join(root, "cloud")
+	a := newAssetTestRepo(t, root, remote, "a", false)
+	b := newAssetTestRepo(t, root, remote, "b", false)
+	const name = "/same-second.txt"
+	left := useLegacySyncUploadFile(t, a, indexSyncUploadFile(t, a, name, "first", 2))
+	right := useLegacySyncUploadFile(t, b, indexSyncUploadFile(t, b, name, "other", 2))
+	if left.ID != right.ID {
+		t.Fatal("expected the same legacy ID")
+	}
+	if _, _, err := a.Sync(nil); err != nil {
+		t.Fatal(err)
+	}
+	published := requireSyncBaseline(t, a)
+	local, err := b.Latest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = b.AddTag(local.ID, "other"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err = b.UploadTagIndex("other", local.ID, nil); !errors.Is(err, ErrCloudHistoryMismatch) {
+		t.Fatalf("uploaded a different legacy version: %v", err)
+	}
+	if _, _, _, err = b.DownloadTagIndex("first", published.ID, nil); !errors.Is(err, ErrCloudHistoryMismatch) {
+		t.Fatalf("download reused a different legacy version: %v", err)
+	}
+	if _, err := b.GetTag("first"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("download created a tag: %v", err)
+	}
+	if _, err := a.cloud.DownloadObject("refs/tags/other"); !errors.Is(err, cloud.ErrCloudObjectNotFound) {
+		t.Fatalf("upload created a tag: %v", err)
+	}
+	requireSyncText(t, b, name, "other")
 }
 
 func TestUploadTagIndexDoesNotUpdateRefAfterIndexUploadFailure(t *testing.T) {
