@@ -354,7 +354,7 @@ func TestRepairCloudObjectsWaitsForInFlightUploadsOnFailure(t *testing.T) {
 	}
 }
 
-func TestSyncRejectsDivergentLegacyFileInCurrentHead(t *testing.T) {
+func TestManualSyncRejectsDivergentLegacyFileInCurrentHead(t *testing.T) {
 	_, a, b := newSyncUploadS3Repos(t)
 	const name = "/legacy.txt"
 	remote := useLegacySyncUploadFile(t, a, indexSyncUploadFile(t, a, name, "remote", 2))
@@ -364,11 +364,9 @@ func TestSyncRejectsDivergentLegacyFileInCurrentHead(t *testing.T) {
 		t.Fatal("expected different content with the same old file ID")
 	}
 	head := requireSyncBaseline(t, a)
-	for _, action := range []string{"sync", "download", "upload"} {
+	for _, action := range []string{"download", "upload"} {
 		var err error
 		switch action {
-		case "sync":
-			_, _, err = b.Sync(nil)
 		case "download":
 			_, _, err = b.SyncDownload(nil)
 		case "upload":
@@ -402,6 +400,12 @@ func TestSyncUploadRejectsDifferentHistoricalLegacyRecord(t *testing.T) {
 		t.Fatalf("expected historical record conflict, got %v", err)
 	}
 	backend.requireUploads(t, historical, 1, 1)
+	syncAssetTestRepo(t, b)
+	if assetTestFile(t, b, name).ID != local.ContentID() {
+		t.Fatal("a new upload must not alias a historical cloud object")
+	}
+	syncAssetTestRepo(t, a)
+	requireSyncText(t, a, name, "new content")
 	key, err := objectKey(historical.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -615,7 +619,7 @@ func TestSyncResolvedSnapshotRestoresOnFreshS3Client(t *testing.T) {
 	}
 }
 
-func TestSyncRejectsInheritedLegacyChunkCollision(t *testing.T) {
+func TestSyncRecoversInheritedLegacyChunkCollision(t *testing.T) {
 	for _, changedHead := range []bool{false, true} {
 		t.Run(fmt.Sprintf("advanced=%t", changedHead), func(t *testing.T) {
 			_, a, b := newSyncUploadS3Repos(t)
@@ -648,9 +652,6 @@ func TestSyncRejectsInheritedLegacyChunkCollision(t *testing.T) {
 			if copyFile.Chunks[0] != local.Chunks[0] {
 				t.Fatal("copy must need the unuploaded chunk")
 			}
-			if _, _, err := b.Sync(nil); !errors.Is(err, ErrCloudHistoryMismatch) {
-				t.Fatalf("inherited collision allowed: %v", err)
-			}
 			if latest, err := a.GetCloudLatest(nil); err != nil || latest.ID != head.ID || requireSyncBaseline(t, b).ID != baseline.ID {
 				t.Fatalf("unexpected publication: %+v, %v", latest, err)
 			}
@@ -659,6 +660,27 @@ func TestSyncRejectsInheritedLegacyChunkCollision(t *testing.T) {
 			}
 			if _, err := b.SyncUpload(nil); !errors.Is(err, ErrCloudHistoryMismatch) {
 				t.Fatalf("upload accepted collision: %v", err)
+			}
+			result, _, err := b.Sync(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireLegacyHistory(t, b, result, name, "edited")
+			requireSyncText(t, b, name, "remote")
+			published := assetTestFile(t, b, name)
+			if requireSyncBaseline(t, b).ID == head.ID || published.ID != published.ContentID() ||
+				!equalFileContent(published, remote) || equalFile(published, local) {
+				t.Fatal("merged snapshot must be identifiable by both old and new clients")
+			}
+			// 同时复用未上传的本地分块，另一台设备必须能从云端获取该分块。
+			syncAssetTestRepo(t, a)
+			requireSyncText(t, a, name, "remote")
+			requireSyncText(t, a, "/copy.txt", "edited")
+			if old, err := b.store.readFile(local.ID); err != nil || !equalSyncFileVersion(old, local) {
+				t.Fatalf("local history changed: %v", err)
+			}
+			if _, old, err := a.downloadCloudFile(remote.ID, 1, 1, nil); err != nil || !equalSyncFileVersion(old, remote) {
+				t.Fatalf("cloud history changed: %v", err)
 			}
 		})
 	}
@@ -676,7 +698,7 @@ func TestSyncLegacyVerificationScope(t *testing.T) {
 	fetch := func(want int) {
 		t.Helper()
 		stat := &TrafficStat{}
-		if _, err := b.fetchSyncFiles(head, stat, nil); err != nil || stat.APIGet != want {
+		if _, err := b.fetchSyncFiles(head, stat, nil, nil); err != nil || stat.APIGet != want {
 			t.Fatalf("got %d reads, want %d, err=%v", stat.APIGet, want, err)
 		}
 	}
@@ -745,7 +767,7 @@ func TestSyncLegacyResumeAfterCancellation(t *testing.T) {
 	backend := &interruptLegacyCloud{Cloud: b.cloud, cancel: cancel}
 	b.cloud = backend
 	b.SetCheckoutHooks(CheckoutHooks{Context: ctx})
-	if _, err = b.fetchSyncFiles(head, &TrafficStat{}, nil); !errors.Is(err, context.Canceled) {
+	if _, err = b.fetchSyncFiles(head, &TrafficStat{}, nil, nil); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 	saved := b.readLegacySyncFiles()
@@ -759,7 +781,7 @@ func TestSyncLegacyResumeAfterCancellation(t *testing.T) {
 	if err = b.cloud.RemoveObject(key); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = b.fetchSyncFiles(head, &TrafficStat{}, nil); !errors.Is(err, cloud.ErrCloudCheckFailed) {
+	if _, err = b.fetchSyncFiles(head, &TrafficStat{}, nil, nil); !errors.Is(err, cloud.ErrCloudCheckFailed) {
 		t.Fatal(err)
 	}
 	if len(backend.reads) != 1 || backend.reads[0] != key || len(b.readLegacySyncFiles()) != 1 {
@@ -769,14 +791,14 @@ func TestSyncLegacyResumeAfterCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	backend.reads = nil
-	if _, err = b.fetchSyncFiles(head, &TrafficStat{}, nil); err != nil {
+	if _, err = b.fetchSyncFiles(head, &TrafficStat{}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(backend.reads) != 2 || len(b.readLegacySyncFiles()) != 3 {
 		t.Fatalf("retry reads: %v", backend.reads)
 	}
 	backend.reads = nil
-	if _, err = b.fetchSyncFiles(head, &TrafficStat{}, nil); err != nil || len(backend.reads) != 0 {
+	if _, err = b.fetchSyncFiles(head, &TrafficStat{}, nil, nil); err != nil || len(backend.reads) != 0 {
 		t.Fatalf("cached: %v, %v", backend.reads, err)
 	}
 }
@@ -800,7 +822,7 @@ func TestSyncLegacyMixedDownloads(t *testing.T) {
 	}
 	b.SetChunkSource(&testChunkSource{chunks: map[string][]byte{fromPeer.ID: data}})
 	stat := &TrafficStat{}
-	if _, err = b.fetchSyncFiles(head, stat, nil); err != nil {
+	if _, err = b.fetchSyncFiles(head, stat, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if stat.PeerDownloadFileCount != 1 || stat.DownloadFileCount != 2 || stat.APIGet != 2 {
@@ -810,7 +832,7 @@ func TestSyncLegacyMixedDownloads(t *testing.T) {
 	changed := *fromPeer
 	changed.Chunks = []string{util.Hash([]byte("edited"))}
 	for range 2 {
-		if err = b.verifyLegacySyncFiles([]*entity.File{&changed}, nil, &TrafficStat{}, nil); !errors.Is(err, ErrCloudHistoryMismatch) {
+		if err = b.verifyLegacySyncFiles([]*entity.File{&changed}, nil, &TrafficStat{}, nil, nil); !errors.Is(err, ErrCloudHistoryMismatch) {
 			t.Fatalf("cached different version accepted: %v", err)
 		}
 		if b.readLegacySyncFiles()[changed.ID] == changed.ContentID() {
@@ -828,7 +850,7 @@ func TestSyncLegacyCacheDoesNotProveChunkPresence(t *testing.T) {
 	legacy := useLegacySyncUploadFile(t, writer, indexSyncUploadFile(t, writer, "/old.txt", content, 2))
 	syncAssetTestRepo(t, writer)
 	head := requireSyncBaseline(t, writer)
-	if _, err := writer.fetchSyncFiles(head, &TrafficStat{}, nil); err != nil {
+	if _, err := writer.fetchSyncFiles(head, &TrafficStat{}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if writer.readLegacySyncFiles()[legacy.ID] != legacy.ContentID() {

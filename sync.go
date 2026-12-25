@@ -287,23 +287,24 @@ func (repo *Repo) sync(context map[string]interface{}) (mergeResult *MergeResult
 		return
 	}
 
-	cloudFiles, err := repo.fetchSyncFiles(cloudLatest, trafficStat, context)
+	conflicts := legacySyncConflicts{}
+	cloudFiles, err := repo.fetchSyncFiles(cloudLatest, trafficStat, context, conflicts)
 	if err != nil {
 		return
 	}
-	err = repo.sync0(context, base, cloudLatest, latest, cloudFiles, mergeResult, trafficStat, false)
+	err = repo.sync0(context, base, cloudLatest, latest, cloudFiles, conflicts, mergeResult, trafficStat, false)
 	return
 }
 
 // sync0 在应用前重新索引时，复用本轮锁内已经核对的云端文件。
 func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, cloudLatest, latest *entity.Index, cloudLatestFiles []*entity.File,
-	mergeResult *MergeResult, trafficStat *TrafficStat, rechecked bool) (err error) {
+	conflicts legacySyncConflicts, mergeResult *MergeResult, trafficStat *TrafficStat, rechecked bool) (err error) {
 	originalCloudFiles := cloudLatestFiles
 	// 旧版文件 ID 没有绑定分块。即使已缓存文件校验结果，新增文件复用其分块时也要走云端对象检查和补传。
 	// 这里只筛选上传时可直接跳过的分块，下载及按需资源恢复仍使用完整清单。
 	var cloudChunkIDs []string
 	for _, file := range cloudLatestFiles {
-		if file.ID == file.ContentID() {
+		if conflicts[file.Path] == nil && file.ID == file.ContentID() {
 			cloudChunkIDs = append(cloudChunkIDs, file.Chunks...)
 		}
 	}
@@ -344,7 +345,8 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 	}
 	latestSyncFiles := cloudLatestFiles
 	if latestSync.ID != cloudLatest.ID {
-		latestSyncFiles, err = repo.syncIndexFiles(latestSync)
+		latestSyncFiles, err = repo.readSyncIndexFiles(latestSync)
+		err = conflicts.checkSize(latestSync, latestSyncFiles, err)
 		if err != nil {
 			logging.LogErrorf("get latest sync files failed: %s", err)
 			return
@@ -362,6 +364,12 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 		return err
 	}
 	linkDownloadPathAliases(linked, downloadPaths, baseDownloadPaths)
+	for p, file := range conflicts {
+		// 联接下的云端记录会原样投影，不能发布尚未上传的替代 ID。
+		if linked[p] || downloadPaths.targets[p] != nil {
+			return fmt.Errorf("%w [%s]", ErrCloudHistoryMismatch, file.ID)
+		}
+	}
 	links := buildSyncLinkView(cloudLatestFiles, linked)
 	if err = downloadPaths.checkLocalTargets(latestFiles, links); err != nil {
 		return err
@@ -379,7 +387,7 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 	}
 	versionsList := classifySyncFileVersions(latestSyncFiles, latestFiles, cloudMergeFiles)
 	logSyncDiff(versionsList)
-	localChanged := false
+	localChanged := len(conflicts) != 0
 	var historyFiles []*entity.File
 	legacyTimes := map[string]int64{}
 	cloudFileVersions := map[string]*entity.File{}
@@ -397,7 +405,9 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 		}
 
 		decision := decideSyncFile(versions)
-		if ConflictTypeLocalUpsertCloudUpsert == decision.ConflictType &&
+		if original := conflicts[versions.Path]; original != nil {
+			decision = decideLegacySyncFile(versions, original)
+		} else if ConflictTypeLocalUpsertCloudUpsert == decision.ConflictType &&
 			repo.ignoreLocalUpsert(versions.Local, versions.Base, nowStr, context) {
 			// 本地仅变更了折叠属性，使用云端内容进行合并
 			decision = syncFileDecision{Winner: syncFileWinnerCloud, HistoryFile: versions.Local}
@@ -446,7 +456,17 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 			}
 			continue
 		}
-		mergeResult.Upserts = append(mergeResult.Upserts, versions.Cloud)
+		upsert := versions.Cloud
+		if conflicts[versions.Path] != nil && versions.Local != nil && equalFile(versions.Local, upsert) {
+			// 同秒同大小时旧客户端会跳过下载。只调整新发布版本，保留参与决策的原始时间。
+			promoted := *upsert
+			promoted.Updated += 1000
+			if err = repo.putRecoveredFile(&promoted); err != nil {
+				return err
+			}
+			upsert = &promoted
+		}
+		mergeResult.Upserts = append(mergeResult.Upserts, upsert)
 	}
 	logSyncFiles("sync merge upsert", mergeResult.Upserts)
 	logSyncFiles("sync merge remove", mergeResult.Removes)
@@ -505,7 +525,7 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 		}
 		if fresh.ID != latest.ID {
 			next := &MergeResult{Time: mergeResult.Time}
-			err = repo.sync0(context, base, cloudLatest, fresh, originalCloudFiles, next, trafficStat, true)
+			err = repo.sync0(context, base, cloudLatest, fresh, originalCloudFiles, conflicts, next, trafficStat, true)
 			*mergeResult = *next
 			return
 		}
@@ -572,6 +592,10 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 
 	// 处理合并
 	applied := repo.downloadPathIndex(downloadPaths, latestFiles, mergeResult)
+	if len(conflicts) != 0 {
+		// 同秒同大小时重新扫描可能复用旧记录，按本轮实际采用的文件生成独立快照。
+		applied = repo.newSyncMergeIndex(appliedSyncFiles(latestFiles, mergeResult))
+	}
 	err = repo.mergeSync(mergeResult, localChanged, true, latest, cloudLatest, applied, cloudChunkIDs, trafficStat, context, links, base, cloudFileVersions)
 	if nil != err {
 		logging.LogErrorf("merge sync failed: %s", err)
@@ -976,7 +1000,7 @@ func (repo *Repo) mergeSync(mergeResult *MergeResult, localChanged, needSyncClou
 	}
 	repo.completeCheckout()
 	if publish {
-		if err = repo.uploadCloud(context, latest, cloudLatest, cloudChunkIDs, trafficStat); err != nil {
+		if latest, err = repo.uploadCloud(context, latest, cloudLatest, cloudChunkIDs, trafficStat); err != nil {
 			return
 		}
 		return repo.updateCloudIndexes(latest, trafficStat, context, links, base)
@@ -1946,16 +1970,25 @@ func (repo *Repo) UpdateLatestSync(index *entity.Index) (err error) {
 }
 
 func (repo *Repo) uploadCloud(context map[string]interface{},
-	latest, cloudLatest *entity.Index, cloudChunkIDs []string, trafficStat *TrafficStat) error {
+	latest, cloudLatest *entity.Index, cloudChunkIDs []string, trafficStat *TrafficStat) (*entity.Index, error) {
 	upserts, err := repo.localUpsertFiles(latest, cloudLatest)
 	if err != nil {
-		logging.LogErrorf("get local upsert files failed: %s", err)
-		return err
+		return nil, err
 	}
-	return repo.uploadSyncObjects(upserts, cloudChunkIDs, trafficStat, context)
+	replacements := map[string]*entity.File{}
+	if err = repo.uploadSyncObjects(upserts, cloudChunkIDs, trafficStat, context, replacements); err != nil {
+		return nil, err
+	}
+	if len(replacements) != 0 {
+		latest = reuseCloudFileVersions(latest, cloudLatest, replacements)
+		if err = repo.UpdateLatest(latest); err != nil {
+			return nil, err
+		}
+	}
+	return latest, nil
 }
 
-func (repo *Repo) uploadSyncObjects(upserts []*entity.File, cloudChunkIDs []string, trafficStat *TrafficStat, context map[string]interface{}) error {
+func (repo *Repo) uploadSyncObjects(upserts []*entity.File, cloudChunkIDs []string, trafficStat *TrafficStat, context map[string]interface{}, replacements map[string]*entity.File) error {
 	if len(upserts) == 0 {
 		return nil
 	}
@@ -1967,40 +2000,68 @@ func (repo *Repo) uploadSyncObjects(upserts []*entity.File, cloudChunkIDs []stri
 	}
 	objectIDs := make([]string, 0, len(upserts)+len(chunkIDs))
 	objectIDs = append(objectIDs, chunkIDs...)
-	legacy := make([]bool, len(upserts))
-	for i, file := range upserts {
-		legacy[i] = file.ID != file.ContentID()
-		if !legacy[i] {
-			objectIDs = append(objectIDs, file.ID)
-		}
-	}
-
-	missing, err := repo.missingSyncObjects(objectIDs, chunkIDs, trafficStat)
-	if err != nil {
-		return err
-	}
-
 	files := make([]*entity.File, len(upserts))
 	var checks errgroup.Group
+	var mu sync.Mutex
+	var historical []*entity.File
 	checks.SetLimit(max(1, repo.cloud.GetConcurrentReqs()))
 	for i, file := range upserts {
-		if !legacy[i] {
-			if missing[file.ID] {
-				files[i] = file
-			}
+		if file.ID == file.ContentID() {
+			objectIDs = append(objectIDs, file.ID)
 			continue
 		}
 		trafficStat.APIGet++
 		checks.Go(func() error {
-			absent, err := repo.checkLegacySyncFile(file)
-			if absent {
-				files[i] = file
+			remote, err := repo.readLegacySyncFile(file.ID)
+			if err != nil {
+				return err
 			}
-			return err
+			if remote == nil {
+				files[i] = file
+			} else if !equalSyncFileVersion(file, remote) {
+				if replacements == nil || !isLegacySyncConflict(file, remote) || repo.deferredVersion(file) {
+					return fmt.Errorf("%w [%s]", ErrCloudHistoryMismatch, file.ID)
+				}
+				mu.Lock()
+				if historical == nil {
+					historical = make([]*entity.File, len(upserts))
+				}
+				historical[i] = remote
+				mu.Unlock()
+			}
+			return nil
 		})
 	}
 	if err := checks.Wait(); err != nil {
 		return err
+	}
+	// 云端最新快照已不引用此 ID，只有旧快照仍需原对象。沿用合并结果，仅为新上传版本换用内容 ID。
+	for i, remote := range historical {
+		if remote == nil {
+			continue
+		}
+		local := upserts[i]
+		if err := repo.verifyLegacyPair(local, remote, context); err != nil {
+			return err
+		}
+		promoted := *local
+		if err := repo.putRecoveredFile(&promoted); err != nil {
+			return err
+		}
+		replacements[local.ID] = &promoted
+		objectIDs = append(objectIDs, promoted.ID)
+	}
+	missing, err := repo.missingSyncObjects(objectIDs, chunkIDs, trafficStat)
+	if err != nil {
+		return err
+	}
+	for i, file := range upserts {
+		if replacement := replacements[file.ID]; replacement != nil {
+			file = replacement
+		}
+		if missing[file.ID] {
+			files[i] = file
+		}
 	}
 	files = slices.DeleteFunc(files, func(file *entity.File) bool { return file == nil })
 	chunkIDs = slices.DeleteFunc(chunkIDs, func(id string) bool { return !missing[id] })
@@ -2167,26 +2228,19 @@ func (repo *Repo) verifySyncObject(id string, chunk bool) (bool, error) {
 }
 
 // 旧文件 ID 可能对应不同版本；校验已有记录以保留历史快照。
-func (repo *Repo) checkLegacySyncFile(file *entity.File) (bool, error) {
-	key, err := objectKey(file.ID)
+func (repo *Repo) readLegacySyncFile(id string) (*entity.File, error) {
+	key, err := objectKey(id)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	data, err := repo.downloadCloudObject(key)
 	if errors.Is(err, cloud.ErrCloudObjectNotFound) {
-		return true, nil
+		return nil, nil
 	}
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	remote, err := decodeCloudFile(file.ID, data)
-	if err != nil {
-		return false, err
-	}
-	if !equalSyncFileVersion(file, remote) {
-		return false, fmt.Errorf("%w [%s]", ErrCloudHistoryMismatch, file.ID)
-	}
-	return false, nil
+	return decodeCloudFile(id, data)
 }
 
 func (repo *Repo) latestSync(context map[string]interface{}) (*entity.Index, error) {

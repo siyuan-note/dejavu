@@ -83,7 +83,7 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 		return
 	}
 
-	cloudLatestFiles, err := repo.fetchSyncFiles(cloudLatest, trafficStat, context)
+	cloudLatestFiles, err := repo.fetchSyncFiles(cloudLatest, trafficStat, context, nil)
 	if err != nil {
 		return
 	}
@@ -328,7 +328,7 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 		return
 	}
 
-	cloudFiles, err := repo.fetchSyncFiles(cloudLatest, trafficStat, context)
+	cloudFiles, err := repo.fetchSyncFiles(cloudLatest, trafficStat, context, nil)
 	if err != nil {
 		return
 	}
@@ -367,7 +367,7 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 	}
 
 	// 单向上传需要补齐目标分块；即使最新快照引用了分块，也以对象是否存在为准。
-	if err = repo.uploadSyncObjects(uploadFiles, nil, trafficStat, context); err != nil {
+	if err = repo.uploadSyncObjects(uploadFiles, nil, trafficStat, context, nil); err != nil {
 		return
 	}
 

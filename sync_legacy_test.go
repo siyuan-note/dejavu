@@ -1,0 +1,251 @@
+package dejavu
+
+import (
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/siyuan-note/dejavu/cloud"
+	"github.com/siyuan-note/dejavu/entity"
+	"github.com/studio-b12/gowebdav"
+	"golang.org/x/net/webdav"
+)
+
+func requireLegacyHistory(t *testing.T, r *Repo, m *MergeResult, path, want string) {
+	t.Helper()
+	if !slices.Contains(m.HistoryPaths, path) || !slices.Contains(m.ConflictPaths(), path) {
+		t.Fatalf("missing conflict notice or history for %s: %+v", path, m)
+	}
+	data, err := os.ReadFile(filepath.Join(r.HistoryPath, m.Time.Format("2006-01-02-150405")+"-sync", path))
+	if err != nil || string(data) != want {
+		t.Fatalf("archived %s = %q, want %q, err=%v", path, data, want, err)
+	}
+}
+
+func timedLegacyFile(t *testing.T, r *Repo, path, body string, updated int64) *entity.File {
+	t.Helper()
+	writeAssetTestFile(t, r, path, body, 2)
+	stamp := time.UnixMilli(updated)
+	if err := os.Chtimes(r.absPath(path), stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Index("legacy", true, nil); err != nil {
+		t.Fatal(err)
+	}
+	return useLegacySyncUploadFile(t, r, assetTestFile(t, r, path))
+}
+
+func TestLegacySyncRecoveryVersions(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "cloud")
+	a := newAssetTestRepo(t, root, dir, "a", false)
+	b := newAssetTestRepo(t, root, dir, "b", true)
+	cases := []struct {
+		path          string
+		local, remote int64
+		keepLocal     bool
+	}{
+		{"/local.txt", 1700000002900, 1700000002100, true},
+		{"/remote.txt", 1700000002100, 1700000002900, false},
+		{"/snippets/QYLconfig.json", 1748253193, 1748253007, false},
+	}
+	for _, tc := range cases {
+		remote := timedLegacyFile(t, a, tc.path, "remote data", tc.remote)
+		local := timedLegacyFile(t, b, tc.path, "edited", tc.local)
+		if remote.ID != local.ID {
+			t.Fatalf("not a collision: %v %v", remote, local)
+		}
+	}
+	syncAssetTestRepo(t, a)
+	m, _, err := b.Sync(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.ConflictCount() != len(cases) {
+		t.Fatalf("conflicts: %+v", m)
+	}
+	c := newAssetTestRepo(t, root, dir, "c", false)
+	syncAssetTestRepo(t, c)
+	syncAssetTestRepo(t, a)
+	for _, tc := range cases {
+		keep, archive := "remote data", "edited"
+		if tc.keepLocal {
+			keep, archive = archive, keep
+		}
+		requireLegacyHistory(t, b, m, tc.path, archive)
+		for _, r := range []*Repo{a, b, c} {
+			requireSyncText(t, r, tc.path, keep)
+			f := assetTestFile(t, r, tc.path)
+			if f.ID != f.ContentID() {
+				t.Fatalf("old ID still referenced: %v", f)
+			}
+		}
+	}
+	syncAssetTestRepo(t, b)
+	if _, _, err = b.Sync(nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLegacySyncRecoveryDeletion(t *testing.T) {
+	backend, a, b := newSyncUploadS3Repos(t)
+	const name = "/snippets/QYLconfig.json"
+	remote := timedLegacyFile(t, a, name, "remote", 1748253007)
+	local := timedLegacyFile(t, b, name, "edit", 1748253193)
+	if remote.ID != local.ID || local.ID != "321880e68940d15acb5f7f7b48ad8f4864ecab8f" {
+		t.Fatal("unexpected old ID")
+	}
+	// 模拟旧客户端以上传方的本地大小发布了索引，云端原对象没有被覆盖。
+	syncAssetTestRepo(t, a)
+	head := *requireSyncBaseline(t, a)
+	head.Size += local.Size - remote.Size
+	if err := b.store.PutIndex(&head); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.cloud.UploadObject("indexes/"+head.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.updateLatestSyncSource(&head); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(b.absPath(name)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Index("removed", true, nil); err != nil {
+		t.Fatal(err)
+	}
+	backend.mu.Lock()
+	backend.rejectSnapshot = true
+	backend.mu.Unlock()
+	if _, _, err := b.Sync(nil); !errors.Is(err, ErrCloudSyncChanged) {
+		t.Fatalf("rejected publication: %v", err)
+	}
+	backend.mu.Lock()
+	backend.rejectSnapshot = false
+	backend.mu.Unlock()
+	m, _, err := b.Sync(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireLegacyHistory(t, b, m, name, "remote")
+	if _, err = os.Stat(b.absPath(name)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("deletion lost: %v", err)
+	}
+	if slices.Contains(requireSyncBaseline(t, b).Files, local.ID) {
+		t.Fatal("stale reference published")
+	}
+}
+
+func TestLegacySyncRecoveryFailsClosed(t *testing.T) {
+	backend, a, b := newSyncUploadS3Repos(t)
+	const name = "/legacy.txt"
+	remote := useLegacySyncUploadFile(t, a, indexSyncUploadFile(t, a, name, "remote", 2))
+	syncAssetTestRepo(t, a)
+	local := useLegacySyncUploadFile(t, b, indexSyncUploadFile(t, b, name, "edit", 2))
+	head := requireSyncBaseline(t, a)
+	wrong := *head
+	wrong.Size++
+	if _, err := b.fetchSyncFiles(&wrong, &TrafficStat{}, nil, legacySyncConflicts{}); !errors.Is(err, cloud.ErrCloudCheckFailed) {
+		t.Fatalf("unexplained size: %v", err)
+	}
+	key, _ := objectKey(remote.Chunks[0])
+	backend.mu.Lock()
+	delete(backend.objects, "repo/"+key)
+	backend.mu.Unlock()
+	if _, _, err := b.Sync(nil); err == nil {
+		t.Fatal("missing chunk accepted")
+	}
+	if current, err := a.GetCloudLatest(nil); err != nil || current.ID != head.ID || requireSyncBaseline(t, b).ID != "" {
+		t.Fatal("advanced on failure")
+	}
+	requireSyncText(t, b, name, "edit")
+	fake := *remote
+	fake.Path = "/other.txt"
+	if isLegacySyncConflict(local, &fake) {
+		t.Fatal("unrelated path accepted")
+	}
+}
+
+func TestLegacySyncRecoveryWebDAV(t *testing.T) {
+	root := t.TempDir()
+	server := httptest.NewServer(&webdav.Handler{FileSystem: webdav.Dir(t.TempDir()), LockSystem: webdav.NewMemLS()})
+	t.Cleanup(server.Close)
+	open := func(device string) *Repo {
+		r := newAssetTestRepo(t, root, filepath.Join(root, "unused"), device, false)
+		r.cloud = cloud.NewWebDAV(&cloud.BaseCloud{Conf: &cloud.Conf{Dir: "main", RepoPath: r.Path, AvailableSize: 1 << 30, WebDAV: &cloud.ConfWebDAV{ConcurrentReqs: 3}}}, gowebdav.NewClient(server.URL, "", ""))
+		return r
+	}
+	a, b := open("a"), open("b")
+	const path = "/doc.txt"
+	timedLegacyFile(t, a, path, "original cloud", 1700000002100)
+	timedLegacyFile(t, b, path, "local", 1700000002200)
+	syncAssetTestRepo(t, a)
+	base := requireSyncBaseline(t, a)
+	if err := b.store.PutIndex(base); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.updateLatestSyncSource(base); err != nil {
+		t.Fatal(err)
+	}
+	// 原基点及新快照均引用冲突 ID，本地另有晚于该基点的编辑。
+	indexSyncUploadFile(t, b, path, "edited after sync", 6)
+	writeAssetTestFile(t, a, "/another.txt", "another", 4)
+	syncAssetTestRepo(t, a)
+	m, _, err := b.Sync(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireLegacyHistory(t, b, m, path, "original cloud")
+	requireSyncText(t, b, "/another.txt", "another")
+	syncAssetTestRepo(t, a)
+	requireSyncText(t, a, path, "edited after sync")
+}
+
+func TestLegacySyncRecoverySiYuanRead(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "unused")
+	a, b := newAssetTestRepo(t, root, dir, "a", false), newAssetTestRepo(t, root, dir, "b", false)
+	const path = "/snippets/QYLconfig.json"
+	remote := timedLegacyFile(t, a, path, strings.Repeat("r", 686), 1748253007)
+	local := timedLegacyFile(t, b, path, strings.Repeat("l", 684), 1748253193)
+	head, err := a.Latest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/apis/siyuan/dejavu/addTraffic" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte("{\"code\":0}"))
+			return
+		}
+		for _, id := range []string{remote.ID, remote.Chunks[0]} {
+			key, _ := objectKey(id)
+			if r.URL.Path == "/siyuan/test/repo/main/"+key {
+				http.ServeFile(w, r, filepath.Join(a.Path, key))
+				return
+			}
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(server.Close)
+	b.cloud = cloud.NewSiYuan(&cloud.BaseCloud{Conf: &cloud.Conf{Server: server.URL, Endpoint: server.URL + "/", UserID: "test", Dir: "main", RepoPath: b.Path}})
+	conflicts := legacySyncConflicts{}
+	files, err := b.fetchSyncFiles(head, &TrafficStat{}, nil, conflicts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := filesByPath(files)[path]
+	if f == nil || f.ID != remote.ContentID() || !equalFileContent(f, remote) || !equalFileContent(conflicts[path], remote) {
+		t.Fatal("lost cloud version")
+	}
+	old, err := b.GetFile(local.ID)
+	if err != nil || !equalFileContent(old, local) {
+		t.Fatalf("changed local history: %v", err)
+	}
+}

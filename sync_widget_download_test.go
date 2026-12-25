@@ -37,7 +37,7 @@ func uploadWidgetDownloadFixture(t *testing.T, repo *Repo, entries map[string]st
 	}
 	index.Count = len(index.Files)
 	traffic := &TrafficStat{m: &sync.Mutex{}}
-	if err = repo.uploadCloud(nil, &index, &entity.Index{}, nil, traffic); err != nil {
+	if _, err = repo.uploadCloud(nil, &index, &entity.Index{}, nil, traffic); err != nil {
 		t.Fatal(err)
 	}
 	if err = repo.store.PutIndex(&index); err != nil {

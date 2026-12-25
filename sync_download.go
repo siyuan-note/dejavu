@@ -50,6 +50,14 @@ func validateSyncIndex(index *entity.Index) error {
 
 // 在路径规整和计算删除差异前检查原始清单，防止重复路径覆盖另一条记录。
 func (repo *Repo) syncIndexFiles(index *entity.Index) ([]*entity.File, error) {
+	files, err := repo.readSyncIndexFiles(index)
+	if err != nil {
+		return nil, err
+	}
+	return files, nil
+}
+
+func (repo *Repo) readSyncIndexFiles(index *entity.Index) ([]*entity.File, error) {
 	if err := validateSyncIndex(index); err != nil {
 		return nil, err
 	}
@@ -69,12 +77,13 @@ func (repo *Repo) syncIndexFiles(index *entity.Index) ([]*entity.File, error) {
 		files = append(files, file)
 	}
 	if (index.Size != 0 || index.AesKeyVerifyVal != "") && size != index.Size {
-		return nil, fmt.Errorf("%w: inconsistent size in sync index %s", cloud.ErrCloudCheckFailed, index.ID)
+		// 本地同 ID 的旧对象可能使总大小不符。只允许用逐个核实的云端版本再校验一次。
+		return files, fmt.Errorf("%w: inconsistent size in sync index %s", cloud.ErrCloudCheckFailed, index.ID)
 	}
 	return files, nil
 }
 
-func (repo *Repo) fetchSyncFiles(index *entity.Index, traffic *TrafficStat, context map[string]interface{}) ([]*entity.File, error) {
+func (repo *Repo) fetchSyncFiles(index *entity.Index, traffic *TrafficStat, context map[string]interface{}, conflicts legacySyncConflicts) ([]*entity.File, error) {
 	missing, err := repo.localNotFoundFiles(index.Files)
 	if err != nil {
 		return nil, err
@@ -90,9 +99,9 @@ func (repo *Repo) fetchSyncFiles(index *entity.Index, traffic *TrafficStat, cont
 	traffic.PeerDownloadFileCount += stat.PeerCount
 	traffic.PeerFallbackCount += stat.PeerFallbackCount
 
-	files, err := repo.syncIndexFiles(index)
-	if err != nil {
-		return nil, err
+	files, sizeErr := repo.readSyncIndexFiles(index)
+	if sizeErr != nil && (files == nil || conflicts == nil) {
+		return nil, sizeErr
 	}
 	base, err := repo.localSyncBaseline()
 	if err != nil {
@@ -102,8 +111,16 @@ func (repo *Repo) fetchSyncFiles(index *entity.Index, traffic *TrafficStat, cont
 		return nil, cloud.ErrCloudCheckFailed
 	}
 
-	if err = repo.verifyLegacySyncFiles(files, stat.CloudFileVersions, traffic, context); err != nil {
+	if err = repo.verifyLegacySyncFiles(files, stat.CloudFileVersions, traffic, context, conflicts); err != nil {
 		return nil, err
+	}
+	if err = conflicts.checkSize(index, files, sizeErr); err != nil {
+		return nil, err
+	}
+	if len(conflicts) != 0 {
+		if err = repo.prepareLegacySyncFiles(files, conflicts, context); err != nil {
+			return nil, err
+		}
 	}
 	return files, nil
 }
@@ -111,7 +128,7 @@ func (repo *Repo) fetchSyncFiles(index *entity.Index, traffic *TrafficStat, cont
 // EvtVerifyLegacySyncFiles 报告当前快照已核对的旧文件数和总数，包含从同一来源恢复的进度。
 const EvtVerifyLegacySyncFiles = "repo.verifyLegacySyncFiles"
 
-func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[string]string, traffic *TrafficStat, context map[string]interface{}) error {
+func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[string]string, traffic *TrafficStat, context map[string]interface{}, conflicts legacySyncConflicts) error {
 	// 3.9.0 及更早版本的同步基点可能已经复用了同路径、同秒但分块不同的旧文件。
 	// 只有当前来源已核实的版本和本轮直接从云端获取的版本可以作为复用分块的依据。
 	verified := repo.readLegacySyncFiles()
@@ -152,17 +169,25 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			absent, err := repo.checkLegacySyncFile(file)
+			remote, err := repo.readLegacySyncFile(file.ID)
 			if err != nil {
 				return err
 			}
-			if absent {
+			if remote == nil {
 				return fmt.Errorf("%w: missing cloud file %s", cloud.ErrCloudCheckFailed, file.ID)
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			current[file.ID] = file.ContentID()
-			eventbus.Publish(EvtVerifyLegacySyncFiles, context, len(current), total)
+			if !equalSyncFileVersion(file, remote) {
+				if conflicts == nil || !isLegacySyncConflict(file, remote) {
+					return fmt.Errorf("%w [%s]", ErrCloudHistoryMismatch, file.ID)
+				}
+				// 不将存在分歧的旧 ID 记入校验缓存，发布失败后必须重新读取云端版本。
+				conflicts[file.Path] = remote
+			} else {
+				current[file.ID] = file.ContentID()
+			}
+			eventbus.Publish(EvtVerifyLegacySyncFiles, context, len(current)+len(conflicts), total)
 			// 移动端进程可能在收到取消信号前被回收，定期保存以限制重试开销。
 			if len(current) < total && time.Since(lastSave) >= 15*time.Second {
 				repo.writeLegacySyncFiles(current)

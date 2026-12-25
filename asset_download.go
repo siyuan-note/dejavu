@@ -915,7 +915,7 @@ func (repo *Repo) finishAssetSync(merge *MergeResult, localChanged, publish bool
 		return err
 	}
 	if publish && (cloudLatest.ID == "" || (localChanged && target.ID != cloudLatest.ID)) {
-		if err = repo.uploadCloud(context, target, cloudLatest, cloudChunks, traffic); err != nil {
+		if target, err = repo.uploadCloud(context, target, cloudLatest, cloudChunks, traffic); err != nil {
 			return err
 		}
 		if err = repo.updateCloudIndexes(target, traffic, context, links, base); err != nil {
