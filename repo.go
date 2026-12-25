@@ -28,6 +28,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -215,8 +216,13 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 	// .s 是 S3 配置探针的专用前缀，独立于快照引用和十六进制对象。
 	var unreferencedObjPaths []string
 	var probeSize int64
-	for key, info := range objInfos {
+	listedObjects := objInfos
+	for key, info := range listedObjects {
 		if cloudProbeObject.MatchString(key) && info != nil {
+			if len(unreferencedObjPaths) == 0 {
+				// 保存清理前的完整列表，只有存在探针对象时才需要独立副本。
+				objInfos = maps.Clone(listedObjects)
+			}
 			unreferencedObjPaths = append(unreferencedObjPaths, "objects/"+key)
 			probeSize += info.Size
 			delete(objInfos, key)
@@ -250,7 +256,7 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 	}
 
 	eventbus.Publish(eventbus.EvtCloudPurgeListRefs, context)
-	refs, err := repo.cloudPurgeRefs()
+	refs, err := repo.cloudPurgeRefs(false)
 	if err != nil {
 		return nil, err
 	}
@@ -281,7 +287,7 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 	referencedFileIDs := map[string]bool{}
 	referencedObjIDs := map[string]bool{}
 	for refID := range refIndexIDs {
-		_, index, getErr := repo.downloadCloudIndex(refID, context)
+		_, index, getErr := repo.readPurgeIndex(refID, indexIDs[refID], context)
 		if nil != getErr {
 			logging.LogWarnf("get index [%s] failed: %s", refID, getErr)
 			return nil, getErr
@@ -333,12 +339,12 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 	_, hasLatest := refs["latest"]
 	if saved.Summary != "" && len(unreferencedIndexIDs)+len(unreferencedCheckIndexPaths)+len(unreferencedObjPaths) == 0 &&
 		saved.Summary == purgeSummary(refs, indexDigests, objInfos) {
-		pending, readErr := repo.readPurgeIndexesV2(refIndexIDs, hasLatest)
+		pending, _, readErr := repo.readPurgeIndexesV2(refIndexIDs, indexIDs, hasLatest)
 		if readErr != nil {
 			return nil, readErr
 		}
 		if pending == nil {
-			if err = repo.checkPurgeRefs(refs); err != nil {
+			if err = repo.checkPurgeRefs(refs, false); err != nil {
 				return nil, err
 			}
 			return &entity.PurgeStat{}, nil
@@ -346,6 +352,7 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 	}
 
 	next := purgeCache{Files: make(map[string]purgeFile)}
+	legacyFiles := make(map[string][]string)
 	s3, _ := repo.cloud.(*cloud.S3)
 	var versions map[string]string
 	if s3 != nil && len(saved.Files) > 0 && len(unreferencedObjPaths) == 0 {
@@ -389,6 +396,9 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 			if file.Version != "" {
 				next.Files[fileID] = file
 			}
+			if file.recheck {
+				legacyFiles[fileID] = file.Chunks
+			}
 			for _, id := range file.Chunks {
 				referencedObjIDs[id] = true
 			}
@@ -423,15 +433,56 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 	}
 	// 清理索引列表
 	eventbus.Publish(eventbus.EvtCloudPurgeRemoveIndexesV2, context)
-	indexes, err := repo.readPurgeIndexesV2(refIndexIDs, hasLatest)
+	indexes, historyVersion, err := repo.readPurgeIndexesV2(refIndexIDs, indexIDs, hasLatest)
 	if err != nil {
 		return nil, err
 	}
-	if err = repo.checkPurgeRefs(refs); err != nil {
+	// 只在需要写入或删除时重新核对保留集合和待删对象。版本列表已逐项核对过对象时，不再重复列举。
+	commit := indexes != nil || len(unreferencedIndexIDs)+len(unreferencedCheckIndexPaths)+len(unreferencedObjPaths) > 0
+	if len(unreferencedObjPaths) != 0 && versions == nil {
+		if err = repo.checkPurgeListing("objects/", listedObjects); err != nil {
+			return nil, err
+		}
+	}
+	if len(unreferencedObjPaths) != 0 && len(legacyFiles) != 0 {
+		if err = repo.checkPurgeLegacyFiles(legacyFiles, lockCtx); err != nil {
+			return nil, err
+		}
+	}
+	if len(unreferencedIndexIDs) != 0 {
+		if err = repo.checkPurgeListing("indexes/", indexIDs); err != nil {
+			return nil, err
+		}
+	}
+	if len(unreferencedCheckIndexPaths) != 0 {
+		if err = repo.checkPurgeListing("check/indexes/", checkIndexIDs); err != nil {
+			return nil, err
+		}
+	}
+	if err = repo.checkPurgeRefs(refs, commit); err != nil {
 		return nil, err
 	}
-	if indexes != nil {
-		err = repo.publishPurgeIndexesV2(indexes)
+	if commit {
+		// 两个目录也可能同时漏项。只用同一同步来源此前核实过的云端标签名补查，不依据缓存决定保留或删除。
+		var unlisted []string
+		for _, name := range saved.Tags {
+			if refs[name] == "" && strings.HasPrefix(name, "tags/") && fs.ValidPath(name) && !strings.Contains(name, "\\") {
+				unlisted = append(unlisted, "refs/"+name)
+			}
+		}
+		if err = repo.checkUnlistedPurgeObjects(unlisted); err != nil {
+			return nil, err
+		}
+		if err = repo.checkPurgeIndexes(indexDigests, indexIDs, lockCtx); err != nil {
+			return nil, err
+		}
+		if indexes == nil {
+			if err = repo.checkCloudHistory(historyVersion, &TrafficStat{}); err != nil {
+				return nil, err
+			}
+		} else {
+			err = repo.writeCloudHistory(indexes, historyVersion, &TrafficStat{})
+		}
 	}
 	if nil != err {
 		logging.LogErrorf("purge indexes-v2.json failed: %s", err)
@@ -471,6 +522,19 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 		for _, key := range unreferencedObjPaths {
 			delete(objInfos, strings.TrimPrefix(key, "objects/"))
 		}
+		for name := range refs {
+			if strings.HasPrefix(name, "tags/") {
+				next.Tags = append(next.Tags, name)
+			}
+		}
+		// 本轮无需改写云端时没有补查目录中消失的标签，下次删除前仍需核对。
+		if !commit {
+			for _, name := range saved.Tags {
+				if refs[name] == "" {
+					next.Tags = append(next.Tags, name)
+				}
+			}
+		}
 		next.Summary = purgeSummary(refs, indexDigests, objInfos)
 		repo.writePurgeCache(cacheKey, next)
 	}
@@ -478,32 +542,77 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 	return
 }
 
-func (repo *Repo) cloudPurgeRefs() (map[string]string, error) {
+func (repo *Repo) cloudPurgeRefs(checkTags bool) (map[string]string, error) {
 	refs, err := repo.cloud.ListObjects("refs/")
 	if err != nil {
 		return nil, err
 	}
-	result := make(map[string]string, len(refs))
-	for r := range refs {
-		if !fs.ValidPath(r) || r == "." || strings.Contains(r, "\\") {
-			return nil, fmt.Errorf("%w: invalid cloud ref %q", cloud.ErrCloudCheckFailed, r)
+	if checkTags {
+		// 两次列举父目录都可能遗漏整个标签目录。清理前单独核对备份标签，不能把仍被引用的快照当作孤立快照。
+		tags := map[string]*entity.ObjectInfo{}
+		for name, info := range refs {
+			if tag, ok := strings.CutPrefix(name, "tags/"); ok {
+				tags[tag] = info
+			}
 		}
-		ref, getErr := repo.cloud.DownloadObject(path.Join("refs", r))
-		if nil != getErr {
-			return nil, getErr
+		if err := repo.checkPurgeListing("refs/tags/", tags); err != nil {
+			return nil, err
 		}
-
-		refID := strings.TrimSpace(string(ref))
-		if !util.IsValidID(refID) {
-			return nil, fmt.Errorf("%w: invalid cloud ref %q", cloud.ErrCloudCheckFailed, r)
+	}
+	names := slices.Sorted(maps.Keys(refs))
+	ids := make([]string, len(names))
+	err = cloud.ReadMetadataBatch(repo.cloud, len(names), func(i int) error {
+		if err := repo.checkoutCanceled(); err != nil {
+			return err
 		}
-		result[r] = refID
+		name := names[i]
+		if refs[name] == nil || !fs.ValidPath(name) || name == "." || strings.Contains(name, "\\") {
+			return fmt.Errorf("%w: invalid cloud ref %q", cloud.ErrCloudCheckFailed, name)
+		}
+		data, readErr := repo.readPurgeMetadata(path.Join("refs", name), refs[name])
+		if readErr != nil {
+			return readErr
+		}
+		ids[i] = strings.TrimSpace(string(data))
+		if !util.IsValidID(ids[i]) {
+			return fmt.Errorf("%w: invalid cloud ref %q", cloud.ErrCloudCheckFailed, name)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[string]string, len(names))
+	for i, name := range names {
+		result[name] = ids[i]
 	}
 	return result, nil
 }
 
-func (repo *Repo) checkPurgeRefs(refs map[string]string) error {
-	currentRefs, err := repo.cloudPurgeRefs()
+// 同一份缓存可能连续两次返回旧内容。清理所用的引用和索引还要与目录列出的版本核对。
+func (repo *Repo) readPurgeMetadata(key string, listed *entity.ObjectInfo) ([]byte, error) {
+	reader, ok := repo.cloud.(conditionalCloudReader)
+	if !ok || listed == nil || listed.ETag == "" || strings.HasPrefix(listed.ETag, "W/") {
+		return repo.cloud.DownloadObject(key)
+	}
+	data, tag, unchanged, err := reader.DownloadObjectIfChanged(key, "")
+	if err != nil {
+		return nil, err
+	}
+	if unchanged || repo.cloudVersionMismatch(listed.ETag, tag) {
+		return nil, ErrCloudSyncChanged
+	}
+	return data, nil
+}
+
+func (repo *Repo) readPurgeIndex(id string, listed *entity.ObjectInfo, ctx map[string]interface{}) (int64, *entity.Index, error) {
+	return repo.readCloudIndex(id, ctx, func(key string) ([]byte, error) {
+		return repo.readPurgeMetadata(key, listed)
+	})
+}
+
+func (repo *Repo) checkPurgeRefs(refs map[string]string, checkTags bool) error {
+	currentRefs, err := repo.cloudPurgeRefs(checkTags)
 	if err != nil {
 		return err
 	}
@@ -516,8 +625,43 @@ func (repo *Repo) checkPurgeRefs(refs map[string]string) error {
 	return repo.checkCloudLease("before-purge-commit")
 }
 
-func (repo *Repo) readPurgeIndexesV2(refIndexIDs map[string]bool, hasLatest bool) (indexes *cloud.Indexes, err error) {
-	data, err := repo.cloud.DownloadObject("indexes-v2.json")
+func (repo *Repo) checkPurgeListing(prefix string, listed map[string]*entity.ObjectInfo) error {
+	if err := repo.checkoutCanceled(); err != nil {
+		return err
+	}
+	current, err := repo.cloud.ListObjects(prefix)
+	if err != nil {
+		return err
+	}
+	if !maps.EqualFunc(current, listed, func(a, b *entity.ObjectInfo) bool {
+		return a != nil && b != nil && a.Size == b.Size && a.ETag == b.ETag && a.LastModified.Equal(b.LastModified)
+	}) {
+		return ErrCloudSyncChanged
+	}
+	return nil
+}
+
+// 引用本身未变时，旧客户端仍可能用不同的文件清单覆盖同 ID 的索引。
+func (repo *Repo) checkPurgeIndexes(digests map[string]string, listed map[string]*entity.ObjectInfo, ctx map[string]interface{}) error {
+	ids := slices.Sorted(maps.Keys(digests))
+	return cloud.ReadMetadataBatch(repo.cloud, len(ids), func(i int) error {
+		if err := repo.checkoutCanceled(); err != nil {
+			return err
+		}
+		id := ids[i]
+		_, index, err := repo.readPurgeIndex(id, listed[id], ctx)
+		if err != nil {
+			return err
+		}
+		if purgeIndexDigest(index) != digests[id] {
+			return ErrCloudSyncChanged
+		}
+		return nil
+	})
+}
+
+func (repo *Repo) readPurgeIndexesV2(refIndexIDs map[string]bool, listed map[string]*entity.ObjectInfo, hasLatest bool) (indexes *cloud.Indexes, version cloudHistoryVersion, err error) {
+	data, version, err := repo.readCloudHistory()
 	if nil != err {
 		if !errors.Is(err, cloud.ErrCloudObjectNotFound) {
 			return
@@ -531,46 +675,47 @@ func (repo *Repo) readPurgeIndexesV2(refIndexIDs map[string]bool, hasLatest bool
 		return
 	}
 
-	if err = gulu.JSON.UnmarshalJSON(data, &indexes); err != nil {
-		return nil, err
+	indexes, err = cloud.DecodeIndexes(data)
+	if err != nil {
+		return nil, cloudHistoryVersion{}, err
 	}
-
-	if indexes == nil || (!hasLatest && len(indexes.Indexes) != 0) {
-		return nil, cloud.ErrCloudCheckFailed
+	if !hasLatest && len(indexes.Indexes) != 0 {
+		return nil, cloudHistoryVersion{}, cloud.ErrCloudCheckFailed
 	}
-	var tmp []*cloud.Index
+	tmp := make([]*cloud.Index, 0, len(indexes.Indexes))
+	var unlisted []string
 	for _, index := range indexes.Indexes {
-		if index == nil || !util.IsValidID(index.ID) {
-			return nil, cloud.ErrCloudCheckFailed
-		}
 		if refIndexIDs[index.ID] {
 			tmp = append(tmp, index)
+		} else if listed[index.ID] == nil {
+			unlisted = append(unlisted, "indexes/"+index.ID)
 		}
 	}
+	if err = repo.checkUnlistedPurgeObjects(unlisted); err != nil {
+		return nil, cloudHistoryVersion{}, err
+	}
 	if len(tmp) == len(indexes.Indexes) {
-		return nil, nil
+		return nil, version, nil
 	}
 	indexes.Indexes = tmp
-	return indexes, nil
+	return indexes, version, nil
 }
 
-func (repo *Repo) publishPurgeIndexesV2(indexes *cloud.Indexes) (err error) {
-	var data []byte
-	if data, err = gulu.JSON.MarshalIndentJSON(indexes, "", "\t"); nil != err {
-		return
-	}
-
-	data = repo.store.compressEncoder.EncodeAll(data, nil)
-
-	if err = gulu.File.WriteFileSafer(filepath.Join(repo.Path, "indexes-v2.json"), data, 0644); nil != err {
-		return
-	}
-
-	if err = repo.checkCloudLease("before-purge-index-publish"); err != nil {
-		return err
-	}
-	_, err = repo.cloud.UploadObject("indexes-v2.json", true)
-	return
+// 旧清单或缓存里可能保留已删除的条目。直接读取仍存在的条目说明目录不完整，不能继续删除它所引用的对象。
+func (repo *Repo) checkUnlistedPurgeObjects(keys []string) error {
+	return cloud.ReadMetadataBatch(repo.cloud, len(keys), func(i int) error {
+		if err := repo.checkoutCanceled(); err != nil {
+			return err
+		}
+		_, err := repo.cloud.DownloadObject(keys[i])
+		if errors.Is(err, cloud.ErrCloudObjectNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		return ErrCloudSyncChanged
+	})
 }
 
 // GetIndex 从仓库根据 id 获取索引。
@@ -678,7 +823,7 @@ func (repo *Repo) Checkout(id string, context map[string]interface{}) (upserts, 
 	}
 	if 1 > len(upserts) && 1 > len(removes) {
 		gulu.File.RemoveEmptyDirs(repo.DataPath, removeEmptyDirExcludes...)
-		err = repo.saveFileState(index)
+		err = repo.saveFileState(index, latestFiles)
 		return
 	}
 	stage = "preflight"
@@ -707,7 +852,7 @@ func (repo *Repo) Checkout(id string, context map[string]interface{}) (upserts, 
 		}
 		eventbus.Publish(eventbus.EvtCheckoutRemoveFile, context, i+1, total)
 	}
-	err = repo.saveFileState(index)
+	err = repo.saveFileState(index, latestFiles)
 	return
 }
 
@@ -1173,6 +1318,7 @@ func (repo *Repo) index0(memo string, checkChunks bool, context map[string]inter
 		}
 		latest.InitAESKeyVerifyVal(repo.store.AesKey)
 		init = true
+		err = nil
 	}
 
 	var upserts, removes, latestFiles []*entity.File
@@ -1212,44 +1358,6 @@ func (repo *Repo) index0(memo string, checkChunks bool, context map[string]inter
 				lock.Lock()
 				latestFiles = append(latestFiles, file)
 				lock.Unlock()
-
-				if checkChunks && !repo.deferredVersion(file) { // 尚未下载的资源仅允许缺少其自身版本的分块。
-					// Check local data chunk integrity before data synchronization https://github.com/siyuan-note/siyuan/issues/8853
-					for _, chunk := range file.Chunks {
-						info, statErr := repo.store.Stat(chunk)
-						if nil == statErr {
-							continue
-						}
-
-						if nil != info {
-							logging.LogWarnf("stat file [%s, %s, %s, %d] chunk [%s, perm=%04o] failed: %s",
-								file.ID, file.Path, time.UnixMilli(file.Updated).Format("2006-01-02 15:04:05"), file.Size, chunk, info.Mode().Perm(), statErr)
-						} else {
-							logging.LogWarnf("stat file [%s, %s, %s, %d] chunk [%s] failed: %s",
-								file.ID, file.Path, time.UnixMilli(file.Updated).Format("2006-01-02 15:04:05"), file.Size, chunk, statErr)
-						}
-
-						if errors.Is(statErr, os.ErrPermission) {
-							// 按仓库内的实际分块路径修复权限，修复后仍需确认对象可访问。
-							_, chunkPath := repo.store.AbsPath(chunk)
-							if chmodErr := os.Chmod(chunkPath, 0644); chmodErr == nil {
-								if _, statErr = repo.store.Stat(chunk); statErr == nil {
-									continue
-								}
-							}
-						}
-						switch {
-						case errors.Is(statErr, os.ErrNotExist):
-							statErr = ErrMissingSnapshotChunk
-						case errors.Is(statErr, os.ErrPermission):
-							statErr = ErrRepoReadPermission
-						}
-						workerErrLock.Lock()
-						workerErrs = append(workerErrs, statErr)
-						workerErrLock.Unlock()
-						return
-					}
-				}
 			})
 
 			for _, f := range latest.Files {
@@ -1272,17 +1380,27 @@ func (repo *Repo) index0(memo string, checkChunks bool, context map[string]inter
 						return nil, failure
 					}
 				}
-				latestFiles, err = repo.legacySnapshotFiles(latest)
-				if err != nil {
-					return nil, err
-				}
-				// 即使工作空间没有变化，也必须发布完整的新快照，不能继续沿用缺少文件记录的索引。
-				recovered = true
-				fullCheck = true
+				err = ErrMissingSnapshotFile
 			}
 		}
 	}
 
+	if err == nil && checkChunks {
+		err = repo.checkIndexObjects(latestFiles)
+	}
+	// 旧版缺失记录可能仍在缓存中。无论在哪一步发现缺失，都只从本机上次同步的快照恢复。
+	if errors.Is(err, ErrMissingSnapshotFile) {
+		latestFiles, err = repo.legacySnapshotFiles(latest)
+		if err == nil && checkChunks {
+			err = repo.checkIndexObjects(latestFiles)
+		}
+		// 即使工作空间没有变化，也必须发布完整的新快照，不能继续沿用缺少文件记录的索引。
+		recovered = true
+		fullCheck = true
+	}
+	if err != nil {
+		return nil, err
+	}
 	if err = repo.loadFileState(latest.ID); err != nil {
 		return
 	}
@@ -1297,7 +1415,7 @@ func (repo *Repo) index0(memo string, checkChunks bool, context map[string]inter
 		ret = latest
 		err = repo.promoteIndexedAssets()
 		if err == nil {
-			err = repo.saveFileState(latest)
+			err = repo.saveFileState(latest, latestFiles)
 		}
 		return
 	}
@@ -1615,8 +1733,6 @@ func (repo *Repo) checkoutFiles(files []*entity.File, context map[string]interfa
 		repo.checkoutHooks.Cleaned(released)
 	}
 
-	//now := time.Now()
-
 	var dotSiYuans, assets, emojis, storage, plugins, widgets, templates, public, others, all []*entity.File
 	for _, file := range files {
 		if strings.Contains(file.Path, ".siyuan") {
@@ -1682,55 +1798,123 @@ func (repo *Repo) checkoutFiles(files []*entity.File, context map[string]interfa
 	others = nil
 
 	files = all
-	count, total := 0, len(files)
+	total := len(files)
 	eventbus.Publish(eventbus.EvtCheckoutUpsertFiles, context, total)
-	for _, file := range files {
-		count++
+	for count := 0; count < total; {
+		n := 1
 		if len(before) > 0 {
-			err = repo.checkoutFile(file, repo.DataPath, count, total, context, before[0][file.Path])
-		} else {
-			err = repo.checkoutFile(file, repo.DataPath, count, total, context)
+			n = syncCheckoutBatchSize(files[count:], before[0])
 		}
-		if nil != err {
-			return
-		}
-	}
-
-	//logging.LogInfof("checkout files done, total: %d, cost: %s", total, time.Since(now))
-	return
-}
-
-func (repo *Repo) checkoutFile(file *entity.File, checkoutDir string, count, total int, context map[string]interface{}, before ...*entity.File) (err error) {
-	active := filepath.Clean(checkoutDir) == filepath.Clean(repo.DataPath)
-	if active {
-		if err = repo.prepareCheckout(); err != nil {
+		if err = repo.checkoutBatch(files[count:count+n], repo.DataPath, count+1, total, context, before...); err != nil {
 			return err
 		}
-		if repo.checkoutHooks.Before != nil {
-			if err = repo.checkoutHooks.Before([]*entity.File{file}); err != nil {
+		count += n
+	}
+	return nil
+}
+
+// 仅同步新增的小文件可以一起刷盘。覆盖、大小写重命名和单独恢复仍逐个处理，避免同时保留多份旧文件和临时文件。
+func syncCheckoutBatchSize(files []*entity.File, before map[string]*entity.File) int {
+	const maxBatch = 4
+	n := 0
+	for _, file := range files[:min(len(files), maxBatch)] {
+		if before[file.Path] != nil || file.Size > 1<<20 {
+			break
+		}
+		n++
+	}
+	return max(1, n)
+}
+
+func (repo *Repo) checkoutFile(file *entity.File, checkoutDir string, count, total int, context map[string]interface{}, before ...*entity.File) error {
+	files := []*entity.File{file}
+	if len(before) != 0 {
+		return repo.checkoutBatch(files, checkoutDir, count, total, context, map[string]*entity.File{file.Path: before[0]})
+	}
+	return repo.checkoutBatch(files, checkoutDir, count, total, context)
+}
+
+func (repo *Repo) checkoutBatch(files []*entity.File, checkoutDir string, first, total int, context map[string]interface{}, before ...map[string]*entity.File) error {
+	active := filepath.Clean(checkoutDir) == filepath.Clean(repo.DataPath)
+	temps := make([]*os.File, len(files))
+	defer func() {
+		for _, f := range temps {
+			if f != nil {
+				f.Close()
+				os.Remove(f.Name())
+			}
+		}
+	}()
+
+	// 顺序检查空间、写入和报告进度，回调不并发。整个小批次刷盘、关闭都成功后才逐个加锁复核并替换。
+	for i, file := range files {
+		var err error
+		temps[i], err = repo.openCheckoutTemp(file, checkoutDir, first+i, total, active)
+		if err != nil {
+			return err
+		}
+		if err = repo.writeCheckoutTemp(temps[i], file, first+i, total, active); err != nil {
+			return err
+		}
+	}
+	if err := flushCheckoutTemps(temps); err != nil {
+		return err
+	}
+	for i, file := range files {
+		if active {
+			if err := repo.checkoutCanceled(); err != nil {
 				return err
 			}
 		}
+		if err := repo.installCheckoutFile(file, checkoutDir, temps[i].Name(), first+i, total, active, context, before...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func flushCheckoutTemps(temps []*os.File) error {
+	flush := func(f *os.File) error {
+		if err := f.Sync(); err != nil {
+			return err
+		}
+		return f.Close()
+	}
+	if len(temps) == 1 {
+		return flush(temps[0])
+	}
+	var group errgroup.Group
+	for _, f := range temps {
+		group.Go(func() error { return flush(f) })
+	}
+	return group.Wait()
+}
+
+func (repo *Repo) openCheckoutTemp(file *entity.File, checkoutDir string, count, total int, active bool) (*os.File, error) {
+	if active {
+		if err := repo.prepareCheckout(); err != nil {
+			return nil, err
+		}
+		if repo.checkoutHooks.Before != nil {
+			if err := repo.checkoutHooks.Before([]*entity.File{file}); err != nil {
+				return nil, err
+			}
+		}
 		repo.reportCheckout(file, 0, count, total)
-		if err = repo.rejectWorkspaceLink(file.Path); err != nil {
-			return
+		if err := repo.rejectWorkspaceLink(file.Path); err != nil {
+			return nil, err
 		}
 	}
 	absPath := filepath.Join(checkoutDir, file.Path)
 	dir, _ := filepath.Split(absPath)
-	if err = os.MkdirAll(dir, 0755); nil != err {
-		return
+	if err := os.MkdirAll(dir, 0755); nil != err {
+		return nil, err
 	}
 
-	f, err := os.CreateTemp(dir, ".siyuan-checkout-"+util.Hash([]byte(file.Path))+"-*.tmp")
-	if nil != err {
-		return
-	}
-	defer func() {
-		f.Close()
-		os.Remove(f.Name())
-	}()
+	return os.CreateTemp(dir, ".siyuan-checkout-"+util.Hash([]byte(file.Path))+"-*.tmp")
+}
 
+func (repo *Repo) writeCheckoutTemp(f *os.File, file *entity.File, count, total int, active bool) (err error) {
 	written := int64(0)
 	for _, c := range file.Chunks {
 		if active {
@@ -1767,15 +1951,14 @@ func (repo *Repo) checkoutFile(file *entity.File, checkoutDir string, count, tot
 	if written != file.Size {
 		return fmt.Errorf("%w: checkout size mismatch [%s], expected %d, got %d", ErrInconsistentIndexedFile, file.Path, file.Size, written)
 	}
-	if err = f.Sync(); nil != err {
-		logging.LogErrorf("write file [%s] failed: %s", absPath, err)
-		return
+	if active {
+		return repo.checkoutCanceled()
 	}
-	if err = f.Close(); nil != err {
-		logging.LogErrorf("write file [%s] failed: %s", absPath, err)
-		return
-	}
+	return nil
+}
 
+func (repo *Repo) installCheckoutFile(file *entity.File, checkoutDir, temp string, count, total int, active bool, context map[string]interface{}, before ...map[string]*entity.File) (err error) {
+	absPath := filepath.Join(checkoutDir, file.Path)
 	filelock.Lock(absPath)
 	defer filelock.Unlock(absPath)
 	if active {
@@ -1784,7 +1967,7 @@ func (repo *Repo) checkoutFile(file *entity.File, checkoutDir string, count, tot
 		}
 	}
 	if len(before) != 0 {
-		prior := before[0]
+		prior := before[0][file.Path]
 		if matches, matchErr := repo.alignMatchingFileTime(file, prior == nil || prior.Path != file.Path); matchErr != nil {
 			return matchErr
 		} else if matches {
@@ -1801,9 +1984,8 @@ func (repo *Repo) checkoutFile(file *entity.File, checkoutDir string, count, tot
 	}
 
 	for i := 0; i < 3; i++ {
-		err = os.Rename(f.Name(), absPath) // Windows 上重命名是非原子的
+		err = os.Rename(temp, absPath) // Windows 上重命名是非原子的
 		if nil == err {
-			os.Remove(f.Name())
 			break
 		}
 

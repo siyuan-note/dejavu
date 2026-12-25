@@ -23,7 +23,10 @@ import (
 	"path"
 	"strings"
 
+	"github.com/88250/gulu"
 	"github.com/siyuan-note/dejavu/cloud"
+	"github.com/siyuan-note/dejavu/entity"
+	"github.com/siyuan-note/eventbus"
 	"github.com/siyuan-note/logging"
 )
 
@@ -176,7 +179,7 @@ func (repo *Repo) UploadTagIndex(tag, id string, context map[string]interface{})
 }
 
 func (repo *Repo) uploadTagIndex(tag, id string, context map[string]interface{}) (uploadFileCount, uploadChunkCount int, uploadBytes int64, err error) {
-	index, err := repo.store.getIndex(id, false)
+	index, encoded, err := repo.store.readIndex(id, false)
 	if err != nil {
 		return
 	}
@@ -212,7 +215,8 @@ func (repo *Repo) uploadTagIndex(tag, id string, context map[string]interface{})
 	}
 
 	// 备份需要独立可恢复。已发布的快照引用不保证文件记录和分块仍存在，也不能证明旧 ID 的版本相同。
-	if _, stored, readErr := repo.downloadCloudIndex(id, context); readErr == nil {
+	readBytes, stored, readErr := repo.downloadCloudIndex(id, context)
+	if readErr == nil {
 		if !sameSyncManifest(stored, index) {
 			err = fmt.Errorf("%w: inconsistent existing cloud index %s", cloud.ErrCloudCheckFailed, id)
 			return
@@ -223,38 +227,67 @@ func (repo *Repo) uploadTagIndex(tag, id string, context map[string]interface{})
 	}
 	traffic := &TrafficStat{}
 	traffic.APIGet = 2
+	traffic.DownloadBytes = readBytes
 	if err = repo.uploadSyncObjects(files, traffic, context, syncUploadOptions{backup: true}); err != nil {
 		return
 	}
 	uploadFileCount, uploadChunkCount, uploadBytes = traffic.UploadFileCount, traffic.UploadChunkCount, traffic.UploadBytes
-	apiGet, apiPut := traffic.APIGet, traffic.APIPut
-
-	// 上传索引
-	length, err := repo.uploadIndex(index, context)
-	if nil != err {
-		logging.LogErrorf("upload index failed: %s", err)
+	// 直接备份尚未同步的快照时，官方云也需要对应的分块清单。已上传的旧索引仍按原格式复用。
+	if readErr != nil && repo.isCloudSiYuan() {
+		err = repo.uploadNewSiYuanBackup(index, files, traffic, context)
+	} else {
+		err = repo.uploadIndex(index, encoded, traffic, context)
+	}
+	if err != nil {
 		return
 	}
-	uploadFileCount++
-	uploadBytes += length
-	apiPut++
 
 	if err = repo.checkCloudLease("before-tag-publish"); err != nil {
 		return
 	}
-	// 上传标签
-	length, err = repo.updateCloudRef("refs/tags/"+tag, id, context)
-	if nil != err {
-		logging.LogErrorf("update cloud tag ref failed: %s", err)
+	ref := "refs/tags/" + tag
+	eventbus.Publish(eventbus.EvtCloudBeforeUploadRef, context, ref)
+	length, err := repo.cloud.UploadBytes(ref, []byte(id), true)
+	if err != nil {
 		return
 	}
-	uploadFileCount++
-	uploadBytes += length
-	apiPut++
-
-	// 统计流量
-	go repo.cloud.AddTraffic(&cloud.Traffic{UploadBytes: uploadBytes, APIGet: apiGet, APIPut: apiPut})
+	// 上传接口返回成功仍可能读不到目标或只能读到旧标签。回读确认后再通知调用方备份成功。
+	got, err := repo.cloud.DownloadObject(ref)
+	if err != nil {
+		return
+	}
+	if string(got) != id {
+		err = fmt.Errorf("%w: backup tag readback mismatch", cloud.ErrCloudCheckFailed)
+		return
+	}
+	repo.rememberCloudTag("tags/" + tag)
+	uploadFileCount, uploadBytes = traffic.UploadFileCount+1, traffic.UploadBytes+length
+	go repo.cloud.AddTraffic(&cloud.Traffic{
+		UploadBytes: uploadBytes, DownloadBytes: traffic.DownloadBytes + int64(len(got)),
+		APIGet: traffic.APIGet + 1, APIPut: traffic.APIPut + 1,
+	})
 	return
+}
+
+// 官方云按索引里的校验清单保留仍在使用的分块。只为新备份生成云端副本，不改写本机快照或已有云端索引。
+func (repo *Repo) uploadNewSiYuanBackup(index *entity.Index, files []*entity.File, traffic *TrafficStat, context map[string]interface{}) error {
+	check := newCloudCheckIndex(index.ID, files)
+	snapshot := *index
+	snapshot.CheckIndexID = check.ID
+	put := func(key string, value any) error {
+		raw, err := gulu.JSON.MarshalJSON(value)
+		if err != nil {
+			return err
+		}
+		data := repo.store.compressEncoder.EncodeAll(raw, nil)
+		return repo.uploadMetadata(key, data, traffic, nil)
+	}
+	eventbus.Publish(eventbus.EvtCloudBeforeUploadCheckIndex, context)
+	if err := put("check/indexes/"+check.ID, check); err != nil {
+		return err
+	}
+	eventbus.Publish(eventbus.EvtCloudBeforeUploadIndex, context, index.ID)
+	return put("indexes/"+index.ID, &snapshot)
 }
 
 func (repo *Repo) getCloudRepoStat() (repoSize int64, backupCount int, err error) {

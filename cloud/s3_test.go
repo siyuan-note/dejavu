@@ -27,10 +27,12 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	as3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	as3Types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/siyuan-note/dejavu/entity"
 )
 
 func TestS3GetNotFoundConcurrentResults(t *testing.T) {
@@ -217,19 +219,38 @@ func TestListS3ObjectsReturnsEmptyList(t *testing.T) {
 	}
 }
 
+func TestListS3ObjectsRejectsMismatchedPage(t *testing.T) {
+	for _, page := range []*as3.ListObjectsOutput{
+		{Prefix: aws.String("repo/indexes/")},
+		{Marker: aws.String("repo/refs/other")},
+		{Contents: []as3Types.Object{{Key: aws.String("repo/refs/before")}}},
+	} {
+		page.IsTruncated = aws.Bool(false)
+		stub := &listObjectsStub{errAt: -1, pages: []*as3.ListObjectsOutput{page}}
+		entries, err := listS3Objects(context.Background(), stub, &as3.ListObjectsInput{
+			Prefix: aws.String("repo/refs/"), Marker: aws.String("repo/refs/latest"),
+		})
+		if err == nil || len(entries) != 0 {
+			t.Errorf("accepted a page from another range: %+v", page)
+		}
+	}
+}
+
 func TestS3GetChunksBatchesObjectChecks(t *testing.T) {
 	keys := make([]string, 8)
 	for i := range keys {
 		keys[i] = fmt.Sprintf("ab%038x", i)
 	}
 	for _, tc := range []struct {
-		name              string
-		truncated, denied bool
-		wantHeads         int32
+		name                                      string
+		truncated, denied, duplicate, wrongPrefix bool
+		wantHeads                                 int32
 	}{
 		{name: "complete"},
 		{name: "truncated", truncated: true, wantHeads: 2},
 		{name: "denied", denied: true, wantHeads: 8},
+		{name: "duplicate", duplicate: true, wantHeads: 3},
+		{name: "wrong prefix", wrongPrefix: true, wantHeads: 8},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var lists, heads atomic.Int32
@@ -246,8 +267,14 @@ func TestS3GetChunksBatchesObjectChecks(t *testing.T) {
 					}
 					w.Header().Set("Content-Type", "application/xml")
 					_, _ = fmt.Fprintf(w, "<ListBucketResult><IsTruncated>%t</IsTruncated>", tc.truncated)
+					if tc.wrongPrefix {
+						_, _ = fmt.Fprint(w, "<Prefix>repo/objects/cd/</Prefix>")
+					}
 					for _, id := range keys[:6] {
 						_, _ = fmt.Fprintf(w, "<Contents><Key>repo/objects/ab/%s</Key><Size>1</Size></Contents>", id[2:])
+					}
+					if tc.duplicate {
+						_, _ = fmt.Fprintf(w, "<Contents><Key>repo/objects/ab/%s</Key><Size>2</Size></Contents>", keys[5][2:])
 					}
 					_, _ = fmt.Fprintf(w, "<Contents><Key>repo/objects/ab/%s</Key><Size>0</Size></Contents>", keys[6][2:])
 					_, _ = fmt.Fprint(w, "</ListBucketResult>")
@@ -279,6 +306,69 @@ func TestS3GetChunksBatchesObjectChecks(t *testing.T) {
 			}
 			if lists.Load() != 1 || heads.Load() != tc.wantHeads {
 				t.Fatalf("lists=%d heads=%d, want 1 and %d", lists.Load(), heads.Load(), tc.wantHeads)
+			}
+		})
+	}
+}
+
+func TestS3SyncObjectPages(t *testing.T) {
+	ids := make([]string, 1002)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("%040x", i)
+	}
+	for _, fallback := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fallback=%t", fallback), func(t *testing.T) {
+			var lists, heads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.Method == http.MethodHead {
+					heads.Add(1)
+					w.Header().Set("Content-Length", "31")
+					w.Header().Set("ETag", `"head"`)
+					return
+				}
+				lists.Add(1)
+				if req.URL.Query().Get("prefix") != "repo/objects/" {
+					t.Errorf("unexpected list prefix")
+				}
+				page := ids[:1000]
+				marker := req.URL.Query().Get("marker")
+				if marker != "" {
+					if marker != "repo/objects/00/"+ids[999][2:] {
+						t.Error("incorrect marker")
+					}
+					if fallback {
+						w.WriteHeader(http.StatusForbidden)
+						return
+					}
+					page = ids[1000:1001]
+				}
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = fmt.Fprintf(w, "<ListBucketResult><IsTruncated>%t</IsTruncated>", marker == "")
+				for _, id := range page {
+					_, _ = fmt.Fprintf(w, `<Contents><Key>repo/objects/00/%s</Key><Size>30</Size><ETag>"list"</ETag></Contents>`, id[2:])
+				}
+				_, _ = fmt.Fprint(w, "</ListBucketResult>")
+			}))
+			t.Cleanup(server.Close)
+			backend := NewS3(&BaseCloud{Conf: &Conf{S3: &ConfS3{
+				Endpoint: server.URL, Region: "test", Bucket: "bucket", PathStyle: true,
+				AccessKey: "test", SecretKey: "test", Timeout: 5,
+			}}}, server.Client())
+			found, requests := backend.GetSyncObjects(ids)
+			want := SyncObjectStat{Size: 30, ETag: `"list"`}
+			for _, id := range ids[:1000] {
+				if found[id] != want {
+					t.Fatalf("missing page metadata for %s", id)
+				}
+			}
+			var wantHeads int32
+			if fallback {
+				wantHeads = 2
+				want = SyncObjectStat{Size: 31, ETag: `"head"`}
+			}
+			_, last := found[ids[1001]]
+			if found[ids[1000]] != want || last != fallback || lists.Load() != 2 || heads.Load() != wantHeads || requests != 2+int(wantHeads) {
+				t.Fatalf("objects=%d lists=%d heads=%d requests=%d", len(found), lists.Load(), heads.Load(), requests)
 			}
 		})
 	}
@@ -318,5 +408,113 @@ func TestS3GetChunksUsesSinglePageForSparseUploads(t *testing.T) {
 	}
 	if lists.Load() != 1 || heads.Load() != 0 {
 		t.Fatalf("lists=%d heads=%d, want one list and no individual checks", lists.Load(), heads.Load())
+	}
+}
+
+func TestListS3ObjectsRejectsSkippedMarker(t *testing.T) {
+	const key = "repo/refs/tags/a"
+	stub := &listObjectsStub{errAt: -1, pages: []*as3.ListObjectsOutput{
+		{IsTruncated: aws.Bool(true), Contents: []as3Types.Object{{Key: aws.String(key)}}, NextMarker: aws.String("repo/refs/tags/z")},
+		{IsTruncated: aws.Bool(false)},
+	}}
+	if _, err := listS3Objects(context.Background(), stub, &as3.ListObjectsInput{Prefix: aws.String("repo/refs/")}); err == nil || stub.calls != 1 {
+		t.Fatalf("accepted marker skipping unlisted tags: calls=%d err=%v", stub.calls, err)
+	}
+}
+
+func TestS3IncrementalSyncPages(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		hits, pages, concurrent int
+		latency, elapsed        time.Duration
+		want                    bool
+	}{
+		{"dispersed additions", 24, 1, 8, 30, 45, true},
+		{"slow response", 24, 1, 8, 30, 350, false},
+		{"few hits", 1, 1, 8, 30, 45, false},
+		{"no timing", 24, 1, 8, 0, 50, true},
+		{"last allowed page", 16, 31, 8, 30, 60, true},
+		{"limited scan", 24, 32, 8, 30, 45, false},
+		{"more parallel heads", 24, 1, 16, 30, 85, false},
+	} {
+		if got := listIncrementalS3Page(tc.hits, tc.pages, tc.concurrent, tc.latency*time.Millisecond, tc.elapsed*time.Millisecond); got != tc.want {
+			t.Errorf("%s: got %t, want %t", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestS3PurgeRejectsInconsistentFileRead(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", "\"stored\"")
+		w.Header().Set("x-amz-version-id", "version-2")
+		_, _ = w.Write([]byte("data"))
+	}))
+	defer server.Close()
+	s3 := NewS3(&BaseCloud{Conf: &Conf{S3: &ConfS3{Endpoint: server.URL, Bucket: "bucket",
+		Region: "test", AccessKey: "test", SecretKey: "test", PathStyle: true, Timeout: 5, ConcurrentReqs: 4}}}, server.Client())
+	for _, tt := range []struct {
+		name    string
+		tag     string
+		size    int64
+		changed bool
+		version string
+	}{
+		{"changed", "\"current\"", 4, true, ""},
+		{"different size", "\"stored\"", 5, true, ""},
+		{"same", "\"stored\"", 4, false, "version-2"},
+		{"unquoted", "stored", 4, false, ""},
+		{"no tag", "", 4, false, ""},
+		{"weak version", "W/\"changed\"", 4, false, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			data, version, err := s3.DownloadObjectWithVersion("objects/ab/file", &entity.ObjectInfo{Size: tt.size, ETag: tt.tag})
+			if tt.changed {
+				if !errors.Is(err, ErrCloudObjectChanged) || data != nil || version != "" {
+					t.Fatalf("accepted inconsistent file record: bytes=%d version=%q error=%v", len(data), version, err)
+				}
+				return
+			}
+			if err != nil || string(data) != "data" || version != tt.version {
+				t.Fatalf("consistent file record: bytes=%d version=%q error=%v", len(data), version, err)
+			}
+		})
+	}
+}
+
+func TestConditionalReadConfirmsReturnedVersion(t *testing.T) {
+	const etag = "\"current\""
+	for _, backend := range []string{"s3", "siyuan"} {
+		for _, returned := range []string{"", etag, "W/" + etag, "\"current.gz\"", "\"different\""} {
+			t.Run(backend+"/"+returned, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Header.Get("If-None-Match") != etag {
+						t.Error("missing conditional request")
+					}
+					if returned != "" {
+						w.Header().Set("ETag", returned)
+					}
+					w.WriteHeader(http.StatusNotModified)
+				}))
+				defer srv.Close()
+				var reader interface {
+					DownloadObjectIfChanged(string, string) ([]byte, string, bool, error)
+				}
+				if backend == "siyuan" {
+					reader = NewSiYuan(&BaseCloud{Conf: &Conf{Server: srv.URL, Endpoint: srv.URL + "/", Dir: "main", UserID: "test"}})
+				} else {
+					reader = NewS3(&BaseCloud{Conf: &Conf{S3: &ConfS3{Endpoint: srv.URL, Bucket: "bucket", Region: "test", AccessKey: "test", SecretKey: "test", PathStyle: true, Timeout: 5}}}, srv.Client())
+				}
+				data, tag, unchanged, err := reader.DownloadObjectIfChanged("indexes/example", etag)
+				if returned == "\"different\"" || backend == "s3" && returned == "\"current.gz\"" {
+					if !errors.Is(err, ErrCloudObjectChanged) || unchanged || data != nil {
+						t.Fatalf("accepted conflicting 304: got=%q unchanged=%t error=%v", tag, unchanged, err)
+					}
+					return
+				}
+				if err != nil || !unchanged || tag != etag || data != nil {
+					t.Fatalf("invalid 304 handling: got=%q unchanged=%t error=%v", tag, unchanged, err)
+				}
+			})
+		}
 	}
 }

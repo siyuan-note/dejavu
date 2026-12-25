@@ -263,7 +263,6 @@ func (repo *Repo) archiveDiscardedDownloadPaths(files []*entity.File, merge *Mer
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	now := merge.Time.Format("2006-01-02-150405")
 	for i, file := range files {
 		target := strings.ReplaceAll(file.Path, "\\", "/")
 		copyFile := *file
@@ -301,7 +300,7 @@ func (repo *Repo) archiveDiscardedDownloadPaths(files []*entity.File, merge *Mer
 		if err := repo.checkoutCanceled(); err != nil {
 			return err
 		}
-		history, err := repo.getHistoryDirNow(now, "sync")
+		history, err := repo.syncHistoryDir(merge)
 		if err != nil {
 			return err
 		}

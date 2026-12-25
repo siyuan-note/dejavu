@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -39,6 +40,7 @@ type snapshotS3Fixture struct {
 	conditionalStatus int
 	getStatus         map[string]int
 	gateKey           string
+	readGate          func(string)
 	entered           chan struct{}
 	release           chan struct{}
 	encoder           *zstd.Encoder
@@ -82,7 +84,7 @@ func snapshotTestID(i int) string { return fmt.Sprintf("%040x", i) }
 
 func (f *snapshotS3Fixture) index(i int, memo string) {
 	index := &entity.Index{ID: snapshotTestID(i), Created: int64(i), Memo: memo, Count: 3, Size: 2048,
-		SystemID: "device", SystemName: "Device", SystemOS: "test", Files: []string{"file"}}
+		SystemID: "device", SystemName: "Device", SystemOS: "test", Files: []string{snapshotTestID(10), snapshotTestID(11), snapshotTestID(12)}}
 	index.InitAESKeyVerifyVal(f.key)
 	data, _ := json.Marshal(index)
 	f.put("indexes/"+index.ID, f.encoder.EncodeAll(data, nil))
@@ -104,6 +106,11 @@ func (f *snapshotS3Fixture) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		key = "LIST:" + prefix
 	}
 	f.mu.Lock()
+	if gate := f.readGate; gate != nil {
+		f.mu.Unlock()
+		gate(key)
+		f.mu.Lock()
+	}
 	f.requests = append(f.requests, snapshotS3Request{key, r.Header.Get("If-None-Match")})
 	if key == f.gateKey && f.entered != nil {
 		entered, release := f.entered, f.release
@@ -335,6 +342,31 @@ func TestCloudSnapshotCacheMissingAndFailedObjects(t *testing.T) {
 	}
 }
 
+func TestCloudSnapshotCacheRejectsIncompleteMetadata(t *testing.T) {
+	f, repo := newSnapshotS3Fixture(t)
+	cache := &CloudSnapshotCache{}
+	f.put("indexes-v2.json", f.encoder.EncodeAll([]byte("{}"), nil))
+	if _, err := repo.NewCloudRepoLogLoader(cache); err == nil {
+		t.Fatal("incomplete history accepted")
+	}
+	f.manifest(1)
+	id := snapshotTestID(1)
+	data, _ := json.Marshal(&entity.Index{ID: id, Count: 2, Files: []string{snapshotTestID(2)}})
+	f.put("indexes/"+id, f.encoder.EncodeAll(data, nil))
+	load, err := repo.NewCloudRepoLogLoader(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if logs, _, _, err := load(1); err == nil || len(logs) != 0 {
+		t.Fatal("partial index accepted")
+	}
+	f.index(1, "recovered")
+	logs, _, _ := loadSnapshotPage(t, repo, cache, 1)
+	if len(logs) != 1 || logs[0].Memo != "recovered" {
+		t.Fatal("damaged entry poisoned cache")
+	}
+}
+
 func TestCloudSnapshotCacheFallbacks(t *testing.T) {
 	for _, mode := range []string{"conditional", "missing-etag", "listing"} {
 		t.Run(mode, func(t *testing.T) {
@@ -457,6 +489,121 @@ func TestCloudSnapshotCachePaginatedListingsAndSourceIsolation(t *testing.T) {
 	}
 	if _, _, _, err = load(1); err == nil {
 		t.Fatal("cached index bypassed key validation")
+	}
+}
+
+func TestCloudTagLogsRejectDamagedLocalIndexes(t *testing.T) {
+	for _, fault := range []string{"wrong ID", "incomplete", "malformed", "missing"} {
+		t.Run(fault, func(t *testing.T) {
+			f, repo := newSnapshotS3Fixture(t)
+			id := snapshotTestID(1)
+			f.index(1, "remote")
+			f.put("refs/tags/a", []byte(id))
+			f.put("refs/tags/b", []byte(id))
+			if fault != "missing" {
+				local := &entity.Index{ID: id, Memo: "damaged", Count: 1, Files: []string{snapshotTestID(3)}}
+				if fault == "wrong ID" {
+					local.ID = snapshotTestID(2)
+				} else if fault == "incomplete" {
+					local.Count++
+				}
+				data, _ := json.Marshal(local)
+				if fault == "malformed" {
+					data = data[:len(data)-1]
+				}
+				_, name := repo.store.IndexAbsPath(id)
+				if err := os.MkdirAll(filepath.Dir(name), 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(name, f.encoder.EncodeAll(data, nil), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			logs, err := repo.GetCloudRepoTagLogs(nil)
+			if err != nil || len(logs) != 2 || logs[0].Tag != "a" || logs[1].Tag != "b" {
+				t.Fatalf("unexpected tags: %+v %v", logs, err)
+			}
+			for _, log := range logs {
+				if log.ID != id || log.Memo != "remote" {
+					t.Errorf("used inconsistent local snapshot: %+v", log)
+				}
+			}
+			reads := 0
+			for _, req := range f.takeRequests() {
+				if req.key == "indexes/"+id {
+					reads++
+				}
+			}
+			if reads != 1 {
+				t.Errorf("expected one index read for two tags, got %d", reads)
+			}
+		})
+	}
+}
+
+func TestCloudSnapshotCacheParallelReads(t *testing.T) {
+	for _, mode := range []string{"page", "cached tags", "uncached tags"} {
+		t.Run(mode, func(t *testing.T) {
+			tags := mode != "page"
+			f, repo := newSnapshotS3Fixture(t)
+			f.index(1, "one")
+			f.index(2, "two")
+			f.manifest(1, 2)
+			f.put("refs/tags/b", []byte(snapshotTestID(2)))
+			f.put("refs/tags/a", []byte(snapshotTestID(1)))
+			prefix := "indexes/"
+			if mode == "cached tags" {
+				prefix = "refs/tags/"
+			}
+			entered := make(chan struct{}, 2)
+			release := make(chan struct{})
+			f.mu.Lock()
+			f.readGate = func(key string) {
+				if strings.HasPrefix(key, prefix) {
+					select {
+					case entered <- struct{}{}:
+					default:
+					}
+					<-release
+				}
+			}
+			f.mu.Unlock()
+			cache := &CloudSnapshotCache{}
+			var logs []*Log
+			var err error
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				if mode == "uncached tags" {
+					logs, err = repo.GetCloudRepoTagLogs(nil)
+				} else if tags {
+					logs, err = repo.GetCloudRepoTagLogsCached(cache, nil)
+				} else {
+					var load func(int) ([]*Log, int, int, error)
+					load, err = repo.NewCloudRepoLogLoader(cache)
+					if err == nil {
+						logs, _, _, err = load(1)
+					}
+				}
+			}()
+			select {
+			case <-entered:
+			case <-done:
+				t.Fatalf("expected metadata requests: %v", err)
+			}
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				close(release)
+				<-done
+				t.Fatalf("independent reads stalled: %v", err)
+			}
+			close(release)
+			<-done
+			if err != nil || len(logs) != 2 || (!tags && logs[0].Memo != "one") || (tags && logs[0].Tag != "b") {
+				t.Fatalf("unexpected result: count=%d err=%v", len(logs), err)
+			}
+		})
 	}
 }
 

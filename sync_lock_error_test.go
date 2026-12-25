@@ -17,7 +17,7 @@ type failingLockCloud struct {
 	err error
 }
 
-func (c *failingLockCloud) UploadObject(string, bool) (int64, error) {
+func (c *failingLockCloud) UploadBytes(string, []byte, bool) (int64, error) {
 	return 0, c.err
 }
 

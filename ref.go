@@ -93,39 +93,34 @@ type FullIndex struct {
 func (repo *Repo) UpdateLatest(index *entity.Index) (err error) {
 	start := time.Now()
 
-	// 先保存索引，再发布引用，避免中断后引用指向尚未落盘的索引。
+	// 先读取所有文件记录。即使更新同一个 ID，缺少记录时也不能覆盖可用索引或推进引用。
+	files, err := repo.GetFiles(index)
+	if err != nil {
+		return
+	}
+	fullIndex := &FullIndex{ID: index.ID, Files: files, Spec: 0}
+	data, err := msgpack.Marshal(fullIndex)
+	if err != nil {
+		return
+	}
 	if err = repo.store.PutIndex(index); err != nil {
 		return
 	}
 
 	refs := filepath.Join(repo.Path, "refs")
-	err = os.MkdirAll(refs, 0755)
-	if nil != err {
+	if err = os.MkdirAll(refs, 0755); err != nil {
 		return
 	}
-	err = gulu.File.WriteFileSafer(filepath.Join(refs, "latest"), []byte(index.ID), 0644)
-	if nil != err {
+	// 完整索引是派生缓存，引用写入失败时会按旧引用回退，不能让引用先于快照准备完成。
+	if err = gulu.File.WriteFileSafer(filepath.Join(repo.Path, "full-latest.json"), data, 0644); err != nil {
 		return
 	}
-
-	fullLatestPath := filepath.Join(repo.Path, "full-latest.json")
-	files, err := repo.GetFiles(index)
-	if nil != err {
-		return
-	}
-
-	fullIndex := &FullIndex{ID: index.ID, Files: files, Spec: 0}
-	data, err := msgpack.Marshal(fullIndex)
-	if nil != err {
-		return
-	}
-	err = gulu.File.WriteFileSafer(fullLatestPath, data, 0644)
-	if nil != err {
+	if err = gulu.File.WriteFileSafer(filepath.Join(refs, "latest"), []byte(index.ID), 0644); err != nil {
 		return
 	}
 
 	logging.LogInfof("updated local latest to [%s], full latest [size=%s], cost [%s]", index.String(), humanize.Bytes(uint64(len(data))), time.Since(start))
-	err = repo.saveFileState(index)
+	err = repo.saveFileState(index, files)
 	return
 }
 
@@ -167,7 +162,7 @@ func (repo *Repo) getFullLatest(latest *entity.Index) (ret *FullIndex) {
 		return nil
 	}
 	for i, file := range ret.Files {
-		if file == nil || file.ID != latest.Files[i] || file.Path == "" || file.Size < 0 || len(file.Chunks) == 0 {
+		if !validRecoveryFile(file, latest.Files[i]) {
 			return nil
 		}
 	}

@@ -19,6 +19,7 @@ package cloud
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -26,6 +27,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/88250/gulu"
 	"github.com/siyuan-note/dejavu/entity"
@@ -102,27 +104,47 @@ func (local *Local) upload(filePath string, body io.Reader, size int64, overwrit
 	if err := os.MkdirAll(folder, 0755); err != nil {
 		return 0, err
 	}
-	if overwrite {
-		if err := gulu.File.WriteFileSaferByReader(key, body, 0644); err != nil {
-			return 0, err
-		}
-		return size, nil
-	}
-	// 完整写入临时文件后发布，目标路径上的并发创建由文件系统裁决。
+	// 新建和覆盖都先写到同一目录的临时文件。源文件可能在 Stat 后被改写，正常 EOF 也不足以证明已读到预期长度。
 	temp := filepath.Join(folder, ".upload-"+util.RandHash())
-	file, err := os.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	mode := os.FileMode(0644)
+	if overwrite {
+		mode = 0600
+	}
+	file, err := os.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
 		return 0, err
 	}
 	defer os.Remove(temp)
+	defer file.Close()
 	length, err := io.Copy(file, body)
-	closeErr := file.Close()
 	if err != nil {
 		return 0, err
 	}
-	if closeErr != nil {
-		return 0, closeErr
+	if length != size {
+		return 0, fmt.Errorf("%w: local upload size changed from %d to %d", ErrCloudCheckFailed, size, length)
 	}
+	if err = file.Sync(); err != nil {
+		return 0, err
+	}
+	if err = file.Close(); err != nil {
+		return 0, err
+	}
+	if overwrite {
+		if err = os.Chmod(temp, 0644); err != nil {
+			return 0, err
+		}
+		// 保留 Windows 目标文件短暂被占用时的替换重试。
+		for attempt := 0; ; attempt++ {
+			if err = os.Rename(temp, key); err == nil {
+				return length, nil
+			}
+			if attempt >= 2 || (!errors.Is(err, fs.ErrPermission) && !strings.Contains(strings.ToLower(err.Error()), "used by another process")) {
+				return 0, err
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+	// 只创建不可变对象时，目标路径上的并发创建由文件系统裁决。
 	if err = publishLocalUpload(temp, key); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return 0, nil
@@ -194,71 +216,15 @@ func (local *Local) ListObjects(pathPrefix string) (map[string]*entity.ObjectInf
 }
 
 func (local *Local) GetTags() (tags []*Ref, err error) {
-	tags, err = local.listRepoRefs("tags")
-	if err != nil {
-		return
-	}
-	if 1 > len(tags) {
-		tags = []*Ref{}
-	}
-	return
+	return readRepositoryRefs(local, "refs/tags/")
 }
 
 func (local *Local) GetIndexes(page int) (indexes []*entity.Index, pageCount, totalCount int, err error) {
-	data, err := local.DownloadObject("indexes-v2.json")
-	if err != nil {
-		if os.IsNotExist(err) {
-			err = nil
-		}
-		return
-	}
-
-	data, err = util.DecodeCloudMetadata(data)
-	if err != nil {
-		return
-	}
-
-	indexesJSON := &Indexes{}
-	if err = gulu.JSON.UnmarshalJSON(data, indexesJSON); err != nil {
-		return
-	}
-
-	totalCount = len(indexesJSON.Indexes)
-	entries, pageCount := indexesJSON.page(page)
-
-	for _, entry := range entries {
-		index, getErr := local.repoIndex(entry.ID)
-		if getErr != nil {
-			logging.LogWarnf("get repo index [%s] failed: %s", entry.ID, getErr)
-			continue
-		}
-
-		index.Files = nil // Optimize the performance of obtaining cloud snapshots https://github.com/siyuan-note/siyuan/issues/8387
-		indexes = append(indexes, index)
-	}
-	return
+	return readRepositoryPage(local, page)
 }
 
 func (local *Local) GetRefsFiles() (fileIDs []string, refs []*Ref, err error) {
-	refs, err = local.listRepoRefs("")
-	var files []string
-	for _, ref := range refs {
-		index, getErr := local.repoIndex(ref.ID)
-		if getErr != nil {
-			return
-		}
-		if index == nil {
-			continue
-		}
-
-		files = append(files, index.Files...)
-	}
-
-	fileIDs = gulu.Str.RemoveDuplicatedElem(files)
-	if 1 > len(fileIDs) {
-		fileIDs = []string{}
-	}
-	return
+	return readReferencedFiles(local)
 }
 
 func (local *Local) GetChunks(checkChunkIDs []string) (chunkIDs []string, err error) {
@@ -292,16 +258,7 @@ func (local *Local) GetChunks(checkChunkIDs []string) (chunkIDs []string, err er
 // func (local *Local) GetStat() (stat *Stat, err error)
 
 func (local *Local) GetIndex(id string) (index *entity.Index, err error) {
-	index, err = local.repoIndex(id)
-	if err != nil {
-		logging.LogErrorf("get repo index [%s] failed: %s", id, err)
-		return
-	}
-	if index == nil {
-		err = ErrCloudObjectNotFound
-		return
-	}
-	return
+	return readRepositoryIndex(local, id)
 }
 
 func (local *Local) GetConcurrentReqs() (ret int) {
@@ -352,72 +309,6 @@ func (local *Local) listRepos() (repos []*Repo, err error) {
 		})
 	}
 	sort.Slice(repos, func(i, j int) bool { return repos[i].Name < repos[j].Name })
-	return
-}
-
-func (local *Local) listRepoRefs(refPrefix string) (refs []*Ref, err error) {
-	keyPath := path.Join(local.getCurrentRepoDirPath(), "refs", refPrefix)
-	entries, err := os.ReadDir(keyPath)
-	if err != nil {
-		logging.LogErrorf("list repo refs [%s] failed: %s", keyPath, err)
-		return
-	}
-
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-
-		entryInfo, infoErr := entry.Info()
-		if infoErr != nil {
-			err = infoErr
-			logging.LogErrorf("get repo ref [%s] info failed: %s", path.Join(local.Local.Endpoint, entry.Name()), err)
-			return
-		}
-
-		data, readErr := os.ReadFile(path.Join(keyPath, entry.Name()))
-		if readErr != nil {
-			err = readErr
-			logging.LogErrorf("get repo ref [%s] ID failed: %s", path.Join(local.Local.Endpoint, entry.Name()), err)
-			return
-		}
-
-		id := string(data)
-		ref := &Ref{
-			Name:    entry.Name(),
-			ID:      id,
-			Updated: entryInfo.ModTime().Local().Format("2006-01-02 15:04:05"),
-		}
-		refs = append(refs, ref)
-	}
-	return
-}
-
-func (local *Local) repoIndex(id string) (index *entity.Index, err error) {
-	indexFilePath := path.Join(local.getCurrentRepoDirPath(), "indexes", id)
-	indexFileInfo, err := os.Stat(indexFilePath)
-	if err != nil {
-		return
-	}
-	if 1 > indexFileInfo.Size() {
-		return
-	}
-
-	data, err := os.ReadFile(indexFilePath)
-	if err != nil {
-		return
-	}
-
-	data, err = util.DecodeCloudMetadata(data)
-	if err != nil {
-		return
-	}
-
-	index = &entity.Index{}
-	err = gulu.JSON.UnmarshalJSON(data, index)
-	if err != nil {
-		return
-	}
 	return
 }
 

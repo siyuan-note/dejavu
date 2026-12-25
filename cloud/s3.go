@@ -35,6 +35,7 @@ import (
 
 	"github.com/88250/gulu"
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
 	asSigner "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -44,7 +45,6 @@ import (
 	"github.com/aws/smithy-go/middleware"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/siyuan-note/dejavu/entity"
-	"github.com/siyuan-note/dejavu/util"
 	"github.com/siyuan-note/logging"
 	"golang.org/x/sync/errgroup"
 )
@@ -108,14 +108,20 @@ func (s3 *S3) UploadObject(filePath string, overwrite bool) (length int64, err e
 	return
 }
 
-func (s3 *S3) UploadBytes(filePath string, data []byte, overwrite bool) (length int64, err error) {
+func (s3 *S3) UploadBytes(filePath string, data []byte, overwrite bool) (int64, error) {
+	n, _, err := s3.UploadBytesWithVersion(filePath, data, overwrite)
+	return n, err
+}
+
+// UploadBytesWithVersion 同时返回本次 PUT 的版本，用于发布引用前的条件回读。
+func (s3 *S3) UploadBytesWithVersion(filePath string, data []byte, overwrite bool) (length int64, etag string, err error) {
 	length = int64(len(data))
 	svc := s3.getService()
 	ctx, cancelFn := context.WithTimeout(s3.Context(), time.Duration(s3.S3.Timeout)*time.Second)
 	defer cancelFn()
 
 	key := path.Join("repo", filePath)
-	_, err = svc.PutObject(ctx, &as3.PutObjectInput{
+	result, err := svc.PutObject(ctx, &as3.PutObjectInput{
 		Bucket:       aws.String(s3.Conf.S3.Bucket),
 		Key:          aws.String(key),
 		CacheControl: aws.String("no-cache"),
@@ -125,8 +131,7 @@ func (s3 *S3) UploadBytes(filePath string, data []byte, overwrite bool) (length 
 		return
 	}
 
-	//logging.LogInfof("uploaded object [%s]", key)
-	return
+	return length, aws.ToString(result.ETag), nil
 }
 
 func (s3 *S3) DownloadObject(filePath string) (data []byte, err error) {
@@ -158,8 +163,18 @@ func (s3 *S3) DownloadObjectWithVersion(filePath string, listed *entity.ObjectIn
 		return
 	}
 
-	if listed != nil && listed.ETag != "" && listed.ETag == aws.ToString(resp.ETag) && listed.Size == int64(len(data)) {
-		version = validS3Version(resp.VersionId)
+	// 清理时即使没有开启版本控制，也不能采用和目录记录冲突的旧文件分块列表。
+	if listed != nil {
+		etag := aws.ToString(resp.ETag)
+		sizeChanged := listed.Size > 0 && listed.Size != int64(len(data))
+		tagChanged := listed.ETag != "" && etag != "" && !strings.HasPrefix(listed.ETag, "W/") &&
+			strings.Trim(listed.ETag, "\"") != strings.Trim(etag, "\"")
+		if sizeChanged || tagChanged {
+			return nil, "", ErrCloudObjectChanged
+		}
+		if listed.ETag != "" && listed.ETag == etag && listed.Size == int64(len(data)) {
+			version = validS3Version(resp.VersionId)
+		}
 	}
 	return
 }
@@ -182,81 +197,15 @@ func (s3 *S3) RemoveObject(key string) (err error) {
 }
 
 func (s3 *S3) GetTags() (tags []*Ref, err error) {
-	tags, err = s3.listRepoRefs("tags")
-	if nil != err {
-		logging.LogErrorf("list repo tags failed: %s", err)
-		return
-	}
-	if 1 > len(tags) {
-		tags = []*Ref{}
-	}
-	return
+	return readRepositoryRefs(s3, "refs/tags/")
 }
 
 func (s3 *S3) GetIndexes(page int) (ret []*entity.Index, pageCount, totalCount int, err error) {
-	ret = []*entity.Index{}
-	data, err := s3.DownloadObject("indexes-v2.json")
-	if nil != err {
-		if s3.isErrNotFound(err) {
-			err = nil
-		}
-		return
-	}
-
-	data, err = util.DecodeCloudMetadata(data)
-	if nil != err {
-		return
-	}
-
-	indexesJSON := &Indexes{}
-	if err = gulu.JSON.UnmarshalJSON(data, indexesJSON); nil != err {
-		return
-	}
-
-	totalCount = len(indexesJSON.Indexes)
-	entries, pageCount := indexesJSON.page(page)
-
-	for _, entry := range entries {
-		index, getErr := s3.repoIndex(entry.ID)
-		if nil != getErr {
-			logging.LogWarnf("get index [%s] failed: %s", entry.ID, getErr)
-			continue
-		}
-		if nil == index {
-			continue
-		}
-
-		index.Files = nil // Optimize the performance of obtaining cloud snapshots https://github.com/siyuan-note/siyuan/issues/8387
-		ret = append(ret, index)
-	}
-	return
+	return readRepositoryPage(s3, page)
 }
 
 func (s3 *S3) GetRefsFiles() (fileIDs []string, refs []*Ref, err error) {
-	refs, err = s3.listRepoRefs("")
-	if nil != err {
-		logging.LogErrorf("list repo refs failed: %s", err)
-		return
-	}
-
-	var files []string
-	for _, ref := range refs {
-		index, getErr := s3.repoIndex(ref.ID)
-		if nil != getErr {
-			err = getErr
-			return
-		}
-		if nil == index {
-			continue
-		}
-
-		files = append(files, index.Files...)
-	}
-	fileIDs = gulu.Str.RemoveDuplicatedElem(files)
-	if 1 > len(fileIDs) {
-		fileIDs = []string{}
-	}
-	return
+	return readReferencedFiles(s3)
 }
 
 func (s3 *S3) GetChunks(checkChunkIDs []string) ([]string, error) {
@@ -265,45 +214,34 @@ func (s3 *S3) GetChunks(checkChunkIDs []string) ([]string, error) {
 }
 
 func (s3 *S3) GetSyncObjectSizes(ids []string) (map[string]int64, int) {
+	return syncObjectSizes(s3.GetSyncObjects(ids))
+}
+
+func (s3 *S3) GetSyncObjects(ids []string) (map[string]SyncObjectStat, int) {
 	const root = "repo/objects/"
 	keys, idsByKey := objectKeysByID(ids, root)
-	found := make(map[string]int64)
+	list := func(prefix string, count int) (map[string]SyncObjectStat, bool, int) {
+		return s3.listSyncObjects(prefix, idsByKey, count, prefix == root)
+	}
+	found := make(map[string]SyncObjectStat)
 	requests := 0
 	const minimumRootListKeys = 16
 	if len(keys) >= minimumRootListKeys {
-		// 首次上传和分散的小批重试可用一页列表确认，未覆盖的对象再按分片查找。
-		existing, complete := s3.listObjectPage(root, int32(min(1000, max(64, len(keys)*4))))
-		requests++
-		keys = slices.DeleteFunc(keys, func(key string) bool {
-			if size := existing[key]; size > 0 {
-				found[key] = size
-				return true
-			}
-			return false
-		})
+		var complete bool
+		found, complete, requests = list(root, len(keys))
 		if complete {
-			return sizesByObjectID(found, idsByKey), requests
+			return statsByObjectID(found, idsByKey), requests
 		}
+		keys = slices.DeleteFunc(keys, func(key string) bool { return found[key].Size > 0 })
 	}
-	listed, unchecked, lists := sizesByObjectListing(keys, s3.GetConcurrentReqs(), func(prefix string) (map[string]int64, bool) {
-		return s3.listObjectPage(prefix, 1000)
-	})
+	listed, unchecked, lists := statsByObjectListing(keys, s3.GetConcurrentReqs(), minimumListKeys, list)
 	maps.Copy(found, listed)
-	maps.Copy(found, s3.statObjectSizes(unchecked))
-	return sizesByObjectID(found, idsByKey), requests + lists + len(unchecked)
+	maps.Copy(found, s3.statObjects(unchecked))
+	return statsByObjectID(found, idsByKey), requests + lists + len(unchecked)
 }
 
 func (s3 *S3) GetIndex(id string) (index *entity.Index, err error) {
-	index, err = s3.repoIndex(id)
-	if nil != err {
-		logging.LogErrorf("get index [%s] failed: %s", id, err)
-		return
-	}
-	if nil == index {
-		err = ErrCloudObjectNotFound
-		return
-	}
-	return
+	return readRepositoryIndex(s3, id)
 }
 
 func (s3 *S3) GetConcurrentReqs() (ret int) {
@@ -341,7 +279,7 @@ func (s3 *S3) ListObjects(pathPrefix string) (ret map[string]*entity.ObjectInfo,
 	}
 
 	for _, entry := range entries {
-		if entry.Key == nil || !strings.HasPrefix(*entry.Key, pathPrefix) {
+		if entry.Key == nil || entry.Size == nil || *entry.Size < 0 || !strings.HasPrefix(*entry.Key, pathPrefix) {
 			return nil, fmt.Errorf("object not listed under requested prefix %q: %w", pathPrefix, ErrCloudCheckFailed)
 		}
 		filePath := strings.TrimPrefix(*entry.Key, pathPrefix)
@@ -353,10 +291,7 @@ func (s3 *S3) ListObjects(pathPrefix string) (ret map[string]*entity.ObjectInfo,
 			return nil, ErrCloudCheckFailed
 		}
 
-		size := int64(0)
-		if nil != entry.Size {
-			size = *entry.Size
-		}
+		size := *entry.Size
 		ret[filePath] = &entity.ObjectInfo{
 			Path: filePath,
 			Size: size,
@@ -369,88 +304,20 @@ func (s3 *S3) ListObjects(pathPrefix string) (ret map[string]*entity.ObjectInfo,
 	return
 }
 
-func (s3 *S3) repoIndex(id string) (ret *entity.Index, err error) {
-	indexPath := path.Join("repo", "indexes", id)
-	info, err := s3.statFile(indexPath)
-	if nil != err {
-		if s3.isErrNotFound(err) {
-			err = nil
-		}
-		return
-	}
-	if 1 > info.Size {
-		return
-	}
-
-	data, err := s3.DownloadObject(path.Join("indexes", id))
-	if nil != err {
-		logging.LogErrorf("download index [%s] failed: %s", id, err)
-		return
-	}
-	data, err = util.DecodeCloudMetadata(data)
-	if nil != err {
-		logging.LogErrorf("decompress index [%s] failed: %s", id, err)
-		return
-	}
-	ret = &entity.Index{}
-	err = gulu.JSON.UnmarshalJSON(data, ret)
-	return
-}
-
-func (s3 *S3) listRepoRefs(refPrefix string) (ret []*Ref, err error) {
-	svc := s3.getService()
-	ctx, cancelFn := context.WithTimeout(s3.Context(), time.Duration(s3.S3.Timeout)*time.Second)
-	defer cancelFn()
-
-	prefix := path.Join("repo", "refs", refPrefix) + "/"
-	limit := int32(32)
-	entries, err := listS3Objects(ctx, svc, &as3.ListObjectsInput{
-		Bucket:  &s3.Conf.S3.Bucket,
-		Prefix:  &prefix,
-		MaxKeys: &limit,
-	})
-	if nil != err {
-		return
-	}
-
-	for _, entry := range entries {
-		if nil == entry.Key {
-			logging.LogWarnf("skip repo ref with nil key")
-			continue
-		}
-
-		filePath := strings.TrimPrefix(*entry.Key, "repo/")
-		data, getErr := s3.DownloadObject(filePath)
-		if nil != getErr {
-			err = getErr
-			return
-		}
-
-		id := string(data)
-		info, statErr := s3.statFile(path.Join("repo", "indexes", id))
-		if nil != statErr {
-			err = statErr
-			return
-		}
-		if 1 > info.Size {
-			continue
-		}
-
-		updated := ""
-		if nil != entry.LastModified {
-			updated = entry.LastModified.Format("2006-01-02 15:04:05")
-		}
-		ret = append(ret, &Ref{
-			Name:    path.Base(*entry.Key),
-			ID:      id,
-			Updated: updated,
-		})
-	}
-	return
-}
-
 type listObjectsAPIClient interface {
 	ListObjects(context.Context, *as3.ListObjectsInput, ...func(*as3.Options)) (*as3.ListObjectsOutput, error)
+}
+
+// 兼容不回显请求参数的服务；回显了不同范围的页面不能用于判断对象缺失。
+func matchesS3ListPage(input *as3.ListObjectsInput, output *as3.ListObjectsOutput) bool {
+	if output == nil || output.IsTruncated == nil || len(output.CommonPrefixes) != 0 {
+		return false
+	}
+	if prefix := aws.ToString(output.Prefix); prefix != "" && prefix != aws.ToString(input.Prefix) {
+		return false
+	}
+	marker := aws.ToString(output.Marker)
+	return marker == "" || marker == aws.ToString(input.Marker)
 }
 
 func listS3Objects(ctx context.Context, svc listObjectsAPIClient, input *as3.ListObjectsInput) (ret []as3Types.Object, err error) {
@@ -464,9 +331,13 @@ func listS3Objects(ctx context.Context, svc listObjectsAPIClient, input *as3.Lis
 			err = listErr
 			return
 		}
-		if nil == output {
-			err = errors.New("list objects output is nil")
-			return
+		if !matchesS3ListPage(&pageInput, output) {
+			return nil, ErrCloudCheckFailed
+		}
+		for _, item := range output.Contents {
+			if aws.ToString(item.Key) <= aws.ToString(marker) {
+				return nil, ErrCloudCheckFailed
+			}
 		}
 
 		ret = append(ret, output.Contents...)
@@ -474,21 +345,25 @@ func listS3Objects(ctx context.Context, svc listObjectsAPIClient, input *as3.Lis
 			return
 		}
 
-		nextMarker := aws.ToString(output.NextMarker)
-		if "" == nextMarker {
-			for i := len(output.Contents) - 1; 0 <= i; i-- {
-				if nil != output.Contents[i].Key && "" != *output.Contents[i].Key {
-					nextMarker = *output.Contents[i].Key
-					break
-				}
-			}
-		}
-		if "" == nextMarker || nextMarker == aws.ToString(marker) {
+		nextMarker := s3NextMarker(output)
+		if nextMarker <= aws.ToString(marker) {
 			err = errors.New("list objects marker did not advance")
 			return
 		}
 		marker = aws.String(nextMarker)
 	}
+}
+
+// 本仓库不传分隔符，后页从本页最后一个键之后开始。兼容服务若额外返回游标，不能让它跳过一段未列出的键。
+func s3NextMarker(output *as3.ListObjectsOutput) string {
+	if len(output.Contents) == 0 {
+		return ""
+	}
+	last := aws.ToString(output.Contents[len(output.Contents)-1].Key)
+	if next := aws.ToString(output.NextMarker); next != "" && next != last {
+		return ""
+	}
+	return last
 }
 
 func (s3 *S3) listRepos() (ret []*Repo, err error) {
@@ -537,6 +412,7 @@ func (s3 *S3) statFile(key string) (info *objectInfo, err error) {
 		return
 	}
 	info.Size = aws.ToInt64(header.ContentLength)
+	info.ETag = aws.ToString(header.ETag)
 	if 1 > info.Size {
 		logging.LogWarnf("stat file [%s] size is [%d]", key, info.Size)
 	}
@@ -549,41 +425,95 @@ func (s3 *S3) statFile(key string) (info *objectInfo, err error) {
 	return
 }
 
-func (s3 *S3) listObjectPage(prefix string, limit int32) (map[string]int64, bool) {
-	ctx, cancel := context.WithTimeout(s3.Context(), time.Duration(s3.S3.Timeout)*time.Second)
-	defer cancel()
-	out, err := s3.getService().ListObjects(ctx, &as3.ListObjectsInput{
-		Bucket: &s3.Conf.S3.Bucket, Prefix: &prefix, MaxKeys: &limit,
-	})
-	if err != nil || out == nil {
-		return nil, false
+// 目标密集时顺序翻页，避免按分片重复列举。稀疏请求或分页失败时，只对未核实的对象继续查询。
+func (s3 *S3) listSyncObjects(prefix string, idsByKey map[string]string, count int, root bool) (stats map[string]SyncObjectStat, complete bool, requests int) {
+	const pageSize = 1000
+	limit := int32(pageSize)
+	if root {
+		limit = int32(min(pageSize, max(64, count*4)))
 	}
-	sizes := make(map[string]int64, len(out.Contents))
-	for _, item := range out.Contents {
-		if item.Key != nil && aws.ToInt64(item.Size) > 0 {
-			sizes[*item.Key] = aws.ToInt64(item.Size)
+	stats = make(map[string]SyncObjectStat)
+	input := &as3.ListObjectsInput{Bucket: &s3.Conf.S3.Bucket, Prefix: &prefix, MaxKeys: &limit}
+	svc := s3.getService()
+	for {
+		ctx, cancel := context.WithTimeout(s3.Context(), time.Duration(s3.S3.Timeout)*time.Second)
+		start := time.Now()
+		out, err := svc.ListObjects(ctx, input)
+		cancel()
+		requests++
+		if err != nil || !matchesS3ListPage(input, out) {
+			return
 		}
+		before := len(stats)
+		for _, item := range out.Contents {
+			key := aws.ToString(item.Key)
+			if _, duplicate := stats[key]; duplicate {
+				// 重复条目的版本可能不同，保留已确认的其他条目，对该键和未确认的键单独查询。
+				delete(stats, key)
+				return
+			}
+			if key <= aws.ToString(input.Marker) || !strings.HasPrefix(key, prefix) || item.Size == nil || *item.Size < 0 {
+				return
+			}
+			if _, ok := idsByKey[key]; ok {
+				stats[key] = SyncObjectStat{Size: aws.ToInt64(item.Size), ETag: aws.ToString(item.ETag)}
+			}
+		}
+		if !*out.IsTruncated || len(stats) == count {
+			return stats, !*out.IsTruncated, requests
+		}
+		hits := len(stats) - before
+		if root && count > pageSize*256/s3.GetConcurrentReqs() {
+			return
+		}
+		if hits < pageSize/4 {
+			received, _ := awsmiddleware.GetResponseAt(out.ResultMetadata)
+			if !root || !listIncrementalS3Page(hits, requests, s3.GetConcurrentReqs(), received.Sub(start), time.Since(start)) {
+				return
+			}
+		}
+		next := s3NextMarker(out)
+		if next <= aws.ToString(input.Marker) {
+			return
+		}
+		input.Marker = &next
 	}
-	return sizes, !aws.ToBool(out.IsTruncated)
+}
+
+// 增量对象分散在多个分片时，比较一页的总耗时与命中这些对象所需的并发 HEAD 轮次。
+// 限制额外翻页次数和最低命中数。缺少响应时间时只按命中数判断，慢链路优先单键查询。
+func listIncrementalS3Page(hits, pages, concurrent int, latency, elapsed time.Duration) bool {
+	if hits < 16 || pages >= 32 {
+		return false
+	}
+	rounds := (hits + concurrent - 1) / concurrent
+	return latency <= 0 || elapsed <= time.Duration(rounds)*latency
 }
 
 func (s3 *S3) getNotFound(keys []string) ([]string, error) {
-	return missingSizedObjects(keys, s3.statObjectSizes(keys)), nil
+	sizes, _ := syncObjectSizes(s3.statObjects(keys), len(keys))
+	return missingSizedObjects(keys, sizes), nil
 }
 
-func (s3 *S3) statObjectSizes(keys []string) map[string]int64 {
-	found := make(map[string]int64)
+func (s3 *S3) statObjects(keys []string) map[string]SyncObjectStat {
+	found := make(map[string]SyncObjectStat)
 	var heads errgroup.Group
 	heads.SetLimit(s3.GetConcurrentReqs())
 	var mu sync.Mutex
 	for _, key := range keys {
 		heads.Go(func() error {
 			info, err := s3.statFile(key)
-			if err == nil && info != nil && info.Size > 0 {
-				mu.Lock()
-				found[key] = info.Size
-				mu.Unlock()
+			if s3.isErrNotFound(err) {
+				return nil
 			}
+			// HEAD 不可用时保留待核实项，不能据此覆盖已有对象。
+			var stat SyncObjectStat
+			if err == nil && info != nil {
+				stat = SyncObjectStat{Size: info.Size, ETag: info.ETag}
+			}
+			mu.Lock()
+			found[key] = stat
+			mu.Unlock()
 			return nil
 		})
 	}
@@ -632,45 +562,26 @@ func (s3 *S3) getService() *as3.Client {
 	return s3.service
 }
 
-var notFoundMsgs = []string{
-	"not found",
-	"404",
-	"no such file or directory",
-	"does not exist",
-}
-
-func containsStr(str string, strs []string) bool {
-	for _, s := range strs {
-		if strings.Contains(str, s) {
-			return true
-		}
-	}
-	return false
-}
-
+// 错误文本可能包含对象路径、请求 ID 或耗时，只认服务端明确返回的缺失状态。
 func (s3 *S3) isErrNotFound(err error) bool {
-	if nil == err {
+	if errors.Is(err, ErrCloudObjectNotFound) {
+		return true
+	}
+	var response *smithyhttp.ResponseError
+	hasStatus := errors.As(err, &response)
+	if hasStatus && response.HTTPStatusCode() != http.StatusNotFound {
 		return false
 	}
-
-	var nsk *as3Types.NoSuchKey
-	if errors.As(err, &nsk) {
-		return true
-	}
-
-	var nf *as3Types.NotFound
-	if errors.As(err, &nf) {
-		return true
-	}
-
 	var apiErr smithy.APIError
 	if errors.As(err, &apiErr) {
-		msg := strings.ToLower(apiErr.ErrorMessage())
-		return containsStr(msg, notFoundMsgs)
+		switch apiErr.ErrorCode() {
+		case "NoSuchKey", "NotFound", "404":
+			return true
+		case "NoSuchBucket":
+			return false
+		}
 	}
-
-	msg := strings.ToLower(err.Error())
-	return containsStr(msg, notFoundMsgs)
+	return hasStatus
 }
 
 // HeadersToIgnore lists headers that frequently cause SignatureDoesNotMatch errors

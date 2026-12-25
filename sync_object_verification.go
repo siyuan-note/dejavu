@@ -1,0 +1,419 @@
+package dejavu
+
+import (
+	"context"
+	"crypto/md5"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+
+	"github.com/siyuan-note/dejavu/cloud"
+	"github.com/siyuan-note/dejavu/entity"
+	"github.com/siyuan-note/dejavu/util"
+	"golang.org/x/sync/errgroup"
+)
+
+type syncObjectVerification struct {
+	valid     bool
+	chunkSize int64
+}
+
+// 只在 ETag 恰好等于已验证的本地编码字节摘要时省去下载。分段上传、弱标记和不透明版本号走内容核验。
+func (repo *Repo) verifyStoredSyncObject(id string, chunk bool, stat cloud.SyncObjectStat) syncObjectVerification {
+	tag := stat.ETag
+	if stat.Size < minimumEncryptedObjectSize || (len(tag) != md5.Size*2+2 && len(tag) != sha256.Size*2+2) || tag[0] != '"' || tag[len(tag)-1] != '"' {
+		return syncObjectVerification{}
+	}
+	tag = tag[1 : len(tag)-1]
+	_, name, err := repo.store.objectAbsPath(id)
+	if err != nil {
+		return syncObjectVerification{}
+	}
+	data, err := os.ReadFile(name)
+	if err != nil || int64(len(data)) != stat.Size {
+		return syncObjectVerification{}
+	}
+	var digest []byte
+	if len(tag) == md5.Size*2 {
+		hash := md5.New()
+		if _, err := hash.Write(data); err != nil {
+			return syncObjectVerification{}
+		}
+		digest = hash.Sum(nil)
+	} else {
+		sum := sha256.Sum256(data)
+		digest = sum[:]
+	}
+	if !strings.EqualFold(tag, hex.EncodeToString(digest)) {
+		return syncObjectVerification{}
+	}
+	return repo.inspectSyncObject(id, chunk, data)
+}
+
+func (repo *Repo) inspectSyncObject(id string, chunk bool, encoded []byte) syncObjectVerification {
+	data, err := repo.store.decodeData(encoded)
+	if err != nil {
+		return syncObjectVerification{}
+	}
+	if chunk {
+		return syncObjectVerification{valid: util.Hash(data) == id, chunkSize: int64(len(data))}
+	}
+	file, err := decodeCloudFile(id, data)
+	return syncObjectVerification{valid: err == nil && file.ContentID() == id}
+}
+
+func (repo *Repo) verifySyncObject(id string, chunk bool) (syncObjectVerification, int64, error) {
+	key, err := objectKey(id)
+	if err != nil {
+		return syncObjectVerification{}, 0, err
+	}
+	data, err := repo.cloud.DownloadObject(key)
+	n := int64(len(data))
+	if canceled := repo.checkoutCanceled(); canceled != nil {
+		return syncObjectVerification{}, n, canceled
+	}
+	if err != nil {
+		return syncObjectVerification{}, n, err
+	}
+	return repo.inspectSyncObject(id, chunk, data), n, nil
+}
+
+// 先批量筛出缺失对象。已有对象即使大小相同也要验证，异构客户端产生的不同编码只要可恢复就继续复用。
+func (repo *Repo) checkStoredSyncObjects(ids []string, chunkCount int, objects map[string]cloud.SyncObjectStat, verified map[string]int64, traffic *TrafficStat, syncContext map[string]interface{}) (map[string]bool, error) {
+	if err := repo.checkoutCanceled(); err != nil {
+		return nil, err
+	}
+	_, local := repo.cloud.(*cloud.Local)
+	needsUpload := make([]bool, len(ids))
+	sizes := make([]int64, chunkCount)
+	var mu sync.Mutex
+	var repair bool
+	checks, ctx := errgroup.WithContext(context.Background())
+	checks.SetLimit(min(8, max(1, repo.cloud.GetConcurrentReqs())))
+	for i, id := range ids {
+		if ctx.Err() != nil {
+			break
+		}
+		stat, found := objects[id]
+		if !found && !local {
+			needsUpload[i] = true
+			continue
+		}
+		checks.Go(func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := repo.checkoutCanceled(); err != nil {
+				return err
+			}
+			chunk := i < chunkCount
+			if match := repo.verifyStoredSyncObject(id, chunk, stat); match.valid {
+				if chunk {
+					sizes[i] = match.chunkSize
+				}
+				return nil
+			}
+			match, n, err := repo.verifySyncObject(id, chunk)
+			mu.Lock()
+			traffic.APIGet++
+			traffic.DownloadBytes += n
+			repair = repair || (err == nil && !match.valid)
+			mu.Unlock()
+			if errors.Is(err, cloud.ErrCloudObjectNotFound) {
+				// 已列到对象却读不到内容，可能是并发改写或存储端暂时不一致，不能直接覆盖。
+				if stat.Size > 0 || stat.ETag != "" {
+					return ErrCloudSyncChanged
+				}
+				needsUpload[i] = true
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			// 查询与读取的长度不一致时，无法判定是传输中断还是对象已被替换，不能据此发起修复。
+			if stat.Size > 0 && n != stat.Size {
+				return ErrCloudSyncChanged
+			}
+			if (local || repo.isCloudSiYuan()) && !match.valid {
+				// 本地同步和官方云仅创建缺失对象，不会覆盖损坏的同名对象。
+				return fmt.Errorf("%w: invalid existing sync object %s", cloud.ErrCloudCheckFailed, id)
+			}
+			if chunk {
+				sizes[i] = match.chunkSize
+			}
+			needsUpload[i] = !match.valid
+			return nil
+		})
+	}
+	if err := checks.Wait(); err != nil {
+		return nil, err
+	}
+	if repair {
+		if err := repo.checkSyncWriteSource(traffic, syncContext, true); err != nil {
+			return nil, err
+		}
+	}
+	missing := make(map[string]bool)
+	for i, needed := range needsUpload {
+		if needed {
+			missing[ids[i]] = true
+		} else if i < chunkCount && verified != nil {
+			verified[ids[i]] = sizes[i]
+		}
+	}
+	return missing, repo.checkoutCanceled()
+}
+
+// 解码失败也可能是另一套仓库密钥。同一分块在不同仓库中使用相同的 ID，覆盖前必须核对同步和备份引用。
+func (repo *Repo) checkSyncWriteSource(traffic *TrafficStat, syncContext map[string]interface{}, repair bool) error {
+	n, head, err := repo.downloadCloudLatest0(syncContext, cloudIndexFresh, &cloudSyncBase{})
+	traffic.APIGet++
+	traffic.DownloadBytes += n
+	if err != nil {
+		return err
+	}
+	if repair && head.ID != "" && head.AesKeyVerifyVal == "" {
+		return fmt.Errorf("%w: cannot confirm repository key for legacy sync index", cloud.ErrCloudCheckFailed)
+	}
+	if !repair && head.ID != "" && head.AesKeyVerifyVal != "" {
+		return nil
+	}
+	return repo.checkTaggedSyncSources(head.ID, repair, traffic, syncContext)
+}
+
+// 旧快照没有密钥校验值，允许继续添加新对象，但不能据此确认已有对象已损坏并覆盖它。
+func (repo *Repo) checkTaggedSyncSources(headID string, repair bool, traffic *TrafficStat, syncContext map[string]interface{}) error {
+	tags, err := repo.cloud.GetTags()
+	traffic.APIGet++
+	if err != nil {
+		return err
+	}
+	// 同一快照可能有多个标签，只需下载一次。检查失败时等待已启动的读取退出，不能开始写入。
+	seen := map[string]bool{headID: true}
+	var ids []string
+	for _, tag := range tags {
+		if tag == nil || !util.IsValidID(tag.ID) {
+			return cloud.ErrCloudCheckFailed
+		}
+		if !seen[tag.ID] {
+			seen[tag.ID] = true
+			ids = append(ids, tag.ID)
+		}
+	}
+	var mu sync.Mutex
+	err = cloud.ReadMetadataBatch(repo.cloud, len(ids), func(i int) error {
+		if canceled := repo.checkoutCanceled(); canceled != nil {
+			return canceled
+		}
+		length, index, readErr := repo.downloadCloudIndex(ids[i], syncContext)
+		mu.Lock()
+		traffic.APIGet++
+		traffic.DownloadBytes += length
+		mu.Unlock()
+		if readErr != nil {
+			return readErr
+		}
+		if repair && index.AesKeyVerifyVal == "" {
+			return fmt.Errorf("%w: cannot confirm repository key for legacy backup index", cloud.ErrCloudCheckFailed)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if !repair && len(tags) == 0 {
+		return nil
+	}
+	return repo.checkCloudLease("before-object-write")
+}
+
+// 同一批上传的各个工作协程只写自己的回执。已核验的同名对象无需再查。
+type syncUploadReceipt struct {
+	id        string
+	size      int64
+	tag       string
+	file      *entity.File
+	readBytes int64
+}
+
+func (repo *Repo) uploadEncodedObject(id string, encoded []byte, file *entity.File, receipt *syncUploadReceipt) (int64, error) {
+	key, err := objectKey(id)
+	if err != nil {
+		return 0, err
+	}
+	var length int64
+	var tag string
+	if writer, ok := repo.cloud.(conditionalCloudRef); ok && file != nil && file.ID != file.ContentID() {
+		// 查询后仍可能有其他设备抢先写入同一旧 ID，创建冲突时保留已有版本。
+		length, tag, err = uploadConditionalBytes(writer, key, encoded, "", false)
+		if errors.Is(err, cloud.ErrCloudObjectChanged) {
+			return 0, ErrCloudSyncChanged
+		}
+		if errors.Is(err, cloud.ErrCloudConditionalWriteUnsupported) {
+			old, readErr := repo.readLegacySyncFile(id)
+			if readErr != nil {
+				return 0, readErr
+			}
+			if old != nil {
+				return 0, ErrCloudSyncChanged
+			}
+			if readErr = repo.checkCloudLease("before-legacy-create"); readErr != nil {
+				return 0, readErr
+			}
+			length, err = repo.cloud.UploadBytes(key, encoded, false)
+		}
+	} else if s3, ok := repo.cloud.(*cloud.S3); ok {
+		length, tag, err = s3.UploadBytesWithVersion(key, encoded, false)
+	} else {
+		length, err = repo.cloud.UploadBytes(key, encoded, false)
+	}
+	if err != nil {
+		return 0, err
+	}
+	_, local := repo.cloud.(*cloud.Local)
+	if length == 0 && (local || repo.isCloudSiYuan()) {
+		// 只创建不可变对象时，同名对象必须能还原本次要上传的内容。
+		receipt.readBytes, err = repo.verifyExistingSyncObject(id, file)
+		return 0, err
+	}
+	if repo.isCloudS3() || repo.isCloudSiYuan() || repo.isCloudWebDAV() {
+		if length != int64(len(encoded)) {
+			return 0, fmt.Errorf("%w: incomplete upload %s", cloud.ErrCloudCheckFailed, id)
+		}
+		if repo.isCloudSiYuan() {
+			// 官方云查询可能返回编码字节的 MD5。直接利用待传数据计算，无需再次读盘。
+			sum := md5.New()
+			if _, err := sum.Write(encoded); err == nil {
+				tag = hex.EncodeToString(sum.Sum(nil))
+			}
+		}
+		*receipt = syncUploadReceipt{id: id, size: length, tag: tag, file: file}
+	}
+	return length, nil
+}
+
+func (repo *Repo) verifyExistingSyncObject(id string, file *entity.File) (int64, error) {
+	key, err := objectKey(id)
+	if err != nil {
+		return 0, err
+	}
+	data, err := repo.downloadCloudObject(key)
+	if err != nil {
+		return 0, err
+	}
+	n := int64(len(data.encoded))
+	if file == nil {
+		if util.Hash(data.decoded) == id {
+			return n, nil
+		}
+	} else {
+		remote, err := decodeCloudFile(id, data.decoded)
+		if err != nil {
+			return n, err
+		}
+		if remote.Updated == file.Updated && equalSyncFileVersion(file, remote) {
+			return n, nil
+		}
+	}
+	return n, fmt.Errorf("%w: inconsistent existing sync object %s", cloud.ErrCloudCheckFailed, id)
+}
+
+// 上传接口返回成功不代表对象已经可见。发布引用或清除修复报告前只批量检查本轮新增的数据。
+// 目录查询不提供长度时回读正文。无变化或只复用已有对象时不发起额外查询。
+func (repo *Repo) confirmSyncUploads(receipts []syncUploadReceipt, traffic *TrafficStat) error {
+	for i := range receipts {
+		if receipts[i].readBytes > 0 {
+			traffic.APIGet++
+			traffic.DownloadBytes += receipts[i].readBytes
+		}
+	}
+	receipts = slices.DeleteFunc(receipts, func(receipt syncUploadReceipt) bool {
+		return receipt.id == ""
+	})
+	if len(receipts) == 0 {
+		return nil
+	}
+	if err := repo.checkoutCanceled(); err != nil {
+		return err
+	}
+	ids := make([]string, len(receipts))
+	for i := range receipts {
+		ids[i] = receipts[i].id
+	}
+	if backend, ok := repo.cloud.(*cloud.SiYuan); ok {
+		for i := 0; i < len(ids); i += syncObjectBatchSize {
+			if err := repo.checkoutCanceled(); err != nil {
+				return err
+			}
+			end := min(i+syncObjectBatchSize, len(ids))
+			missing, stats, err := backend.GetChunkStats(ids[i:end])
+			traffic.APIGet++
+			if err != nil {
+				return err
+			}
+			if len(missing) > 0 {
+				return fmt.Errorf("%w: uploaded object missing %s", cloud.ErrCloudCheckFailed, missing[0])
+			}
+			// 旧服务只返回缺失清单。
+			if stats != nil {
+				if err = repo.checkUploadReceipts(receipts[i:end], stats, traffic); err != nil {
+					return err
+				}
+			}
+		}
+		return repo.checkoutCanceled()
+	}
+	backend, ok := repo.cloud.(cloud.SyncObjectLookup)
+	if !ok {
+		return cloud.ErrCloudCheckFailed
+	}
+	stats, requests := backend.GetSyncObjects(ids)
+	traffic.APIGet += requests
+	return repo.checkUploadReceipts(receipts, stats, traffic)
+}
+
+func (repo *Repo) checkUploadReceipts(receipts []syncUploadReceipt, stats map[string]cloud.SyncObjectStat, traffic *TrafficStat) error {
+	if err := repo.checkoutCanceled(); err != nil {
+		return err
+	}
+	var unread []syncUploadReceipt
+	for _, receipt := range receipts {
+		stat, ok := stats[receipt.id]
+		if !ok || (stat.Size > 0 && stat.Size != receipt.size) {
+			return fmt.Errorf("%w: missing or truncated uploaded object %s", cloud.ErrCloudCheckFailed, receipt.id)
+		}
+		if stat.ETag != "" && receipt.tag != "" && !strings.HasPrefix(stat.ETag, "W/") && !strings.HasPrefix(receipt.tag, "W/") {
+			matches := strings.Trim(stat.ETag, "\"") == strings.Trim(receipt.tag, "\"")
+			if repo.isCloudSiYuan() {
+				matches = strings.EqualFold(strings.Trim(stat.ETag, "\""), receipt.tag)
+			}
+			if !matches {
+				return fmt.Errorf("%w: uploaded object version changed %s", cloud.ErrCloudCheckFailed, receipt.id)
+			}
+		}
+		if stat.Size <= 0 {
+			unread = append(unread, receipt)
+		}
+	}
+	if len(unread) == 0 {
+		return nil
+	}
+	var mu sync.Mutex
+	return cloud.ReadMetadataBatch(repo.cloud, len(unread), func(i int) error {
+		receipt := unread[i]
+		n, err := repo.verifyExistingSyncObject(receipt.id, receipt.file)
+		mu.Lock()
+		traffic.APIGet++
+		traffic.DownloadBytes += n
+		mu.Unlock()
+		if err != nil {
+			return fmt.Errorf("%w: read uploaded object %s: %w", cloud.ErrCloudCheckFailed, receipt.id, err)
+		}
+		return nil
+	})
+}

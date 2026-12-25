@@ -166,11 +166,11 @@ func TestSyncSourceLegacyAndInterruptedBinding(t *testing.T) {
 
 type sourceUploadFailureCloud struct{ cloud.Cloud }
 
-func (c sourceUploadFailureCloud) UploadObject(path string, overwrite bool) (int64, error) {
+func (c sourceUploadFailureCloud) UploadBytes(path string, data []byte, overwrite bool) (int64, error) {
 	if path == "refs/latest" {
 		return 0, errors.New("injected source upload failure")
 	}
-	return c.Cloud.UploadObject(path, overwrite)
+	return c.Cloud.UploadBytes(path, data, overwrite)
 }
 
 func TestSyncSourceFailedUploadDoesNotConfirm(t *testing.T) {

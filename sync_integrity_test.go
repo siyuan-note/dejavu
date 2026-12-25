@@ -8,9 +8,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/siyuan-note/dejavu/cloud"
@@ -54,11 +56,11 @@ func TestSiYuanSyncChecksOnlySharedChunks(t *testing.T) {
 	repo := &Repo{cloud: cloud.NewSiYuan(&cloud.BaseCloud{Conf: &cloud.Conf{Server: srv.URL}})}
 	options := syncUploadOptions{cloudFiles: []*entity.File{{Chunks: []string{present, present, lost}}}}
 	traffic := &TrafficStat{}
-	missing, err := repo.missingSyncObjects([]string{present, lost, added, file}, []string{present, lost, added}, traffic, options)
+	missing, err := repo.missingSyncObjects([]string{present, lost, added, file}, []string{present, lost, added}, traffic, options, nil)
 	if err != nil || len(missing) != 3 || !missing[lost] || !missing[added] || !missing[file] || traffic.APIGet != 1 {
 		t.Fatalf("missing=%v, requests=%d, err=%v", missing, traffic.APIGet, err)
 	}
-	if _, err := repo.missingSyncObjects([]string{added, file}, []string{added}, traffic, options); err != nil || traffic.APIGet != 1 {
+	if _, err := repo.missingSyncObjects([]string{added, file}, []string{added}, traffic, options, nil); err != nil || traffic.APIGet != 1 {
 		t.Fatalf("ordinary upload queried the server: %v", err)
 	}
 }
@@ -98,7 +100,9 @@ func TestFullLatestRejectsInconsistentFileList(t *testing.T) {
 	other := *original
 	other.Updated += 1000
 	other.ID = other.ContentID()
-	for _, files := range [][]*entity.File{nil, {&other}, {original, original}, {nil}} {
+	mismatched := *original
+	mismatched.Chunks = []string{util.Hash([]byte("other chunk"))}
+	for _, files := range [][]*entity.File{nil, {&other}, {original, original}, {nil}, {&mismatched}} {
 		data, err := msgpack.Marshal(&FullIndex{ID: index.ID, Files: files})
 		if err != nil {
 			t.Fatal(err)
@@ -160,6 +164,38 @@ func TestSyncRechecksSharedChunksBeforePublishing(t *testing.T) {
 			requireSyncText(t, reader, original.Path, data)
 			requireSyncText(t, reader, copyFile.Path, data)
 		})
+	}
+}
+
+func TestSyncRejectsInconsistentReusedChunkSize(t *testing.T) {
+	backend, writer, _ := newSyncUploadS3Repos(t)
+	syncAssetTestRepo(t, writer)
+	base := requireSyncBaseline(t, writer)
+	// 文件记录和快照都声明相同的错误大小，但分块已由另一份文件完整上传。
+	copy := *assetTestFile(t, writer, "/seed.txt")
+	copy.Path = "/copy.txt"
+	copy.Size++
+	copy.ID = copy.ContentID()
+	if err := writer.store.PutFile(&copy); err != nil {
+		t.Fatal(err)
+	}
+	index := *base
+	index.ID = util.RandHash()
+	index.Files = append(slices.Clone(base.Files), copy.ID)
+	index.Count++
+	index.Size += copy.Size
+	if err := writer.UpdateLatest(&index); err != nil {
+		t.Fatal(err)
+	}
+	_, err := writer.SyncUpload(nil)
+	if err == nil {
+		t.Error("published a file whose chunks cannot restore its declared size")
+	}
+	backend.mu.Lock()
+	defer backend.mu.Unlock()
+	key, _ := objectKey(copy.ID)
+	if _, ok := backend.objects["repo/"+key]; ok || string(backend.objects["repo/refs/latest"]) != base.ID {
+		t.Error("wrote a broken file or advanced the cloud reference")
 	}
 }
 
@@ -348,5 +384,113 @@ func TestSyncReusedLocalChunkMustBeReadable(t *testing.T) {
 	}
 	if got, err := r.cloud.DownloadObject(cloudLatestRef); err != nil || string(got) != base.ID || requireSyncBaseline(t, r).ID != base.ID {
 		t.Fatalf("broken snapshot published: %s, %v", got, err)
+	}
+}
+
+func TestRemoveCloudRepoLocksRequestedDirectory(t *testing.T) {
+	root := t.TempDir()
+	remote := filepath.Join(root, "cloud")
+	r := newAssetTestRepo(t, root, remote, "writer", false)
+	for _, name := range []string{"main", "other", "other2"} {
+		if err := r.cloud.CreateRepo(name); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(remote, name, "keep"), []byte(name), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	busy := filepath.Join(remote, "other", lockSyncKey)
+	if err := os.WriteFile(busy, []byte("unreadable"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RemoveCloudRepo("other"); err == nil {
+		t.Fatal("removed a repository without reading its lock")
+	}
+	if b, err := os.ReadFile(busy); err != nil || string(b) != "unreadable" {
+		t.Fatal("overwrote the requested repository lock")
+	}
+	if err := os.Remove(busy); err != nil {
+		t.Fatal(err)
+	}
+	current := filepath.Join(remote, "main", lockSyncKey)
+	if err := os.WriteFile(current, []byte("unchanged"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RemoveCloudRepo("other"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(remote, "other")); !os.IsNotExist(err) {
+		t.Fatalf("target directory: %v", err)
+	}
+	for _, name := range []string{"main", "other2"} {
+		if b, err := os.ReadFile(filepath.Join(remote, name, "keep")); err != nil || string(b) != name {
+			t.Fatalf("removed %s", name)
+		}
+	}
+	if b, err := os.ReadFile(current); err != nil || string(b) != "unchanged" || r.cloud.GetConf().Dir != "main" {
+		t.Fatal("affected current repository")
+	}
+}
+
+func TestSiYuanCheckReportRetriesPerRepository(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/check/indexes-report") {
+			t.Error("unexpected object request")
+		}
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+	r := &Repo{Path: t.TempDir(), cloud: cloud.NewSiYuan(&cloud.BaseCloud{Conf: &cloud.Conf{Server: srv.URL, Endpoint: srv.URL + "/", Dir: "main", UserID: "synthetic"}})}
+	for _, tc := range []struct {
+		dir  string
+		want int32
+	}{{"main", 1}, {"main", 2}, {"main", 2}, {"other", 3}, {"other", 3}} {
+		r.cloud.GetConf().Dir = tc.dir
+		r.uploadCloudMissingObjects(&TrafficStat{m: &sync.Mutex{}}, nil)
+		if calls.Load() != tc.want {
+			t.Fatalf("requests for %s=%d, want %d", tc.dir, calls.Load(), tc.want)
+		}
+	}
+}
+
+func TestSiYuanManualChecksEntireSnapshot(t *testing.T) {
+	root := t.TempDir()
+	r := newAssetTestRepo(t, root, filepath.Join(root, "unused"), "writer", false)
+	file := assetTestFile(t, r, "/seed.txt")
+	index, err := r.Latest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if !strings.HasSuffix(req.URL.Path, "/getRepoUploadChunks") {
+			t.Error("unexpected request")
+			w.WriteHeader(400)
+			return
+		}
+		var body struct{ Chunks []string }
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil || !slices.Equal(body.Chunks, []string{file.Chunks[0], file.ID}) {
+			t.Errorf("incomplete batch: %v", err)
+		}
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"code":0,"data":{"chunks":[]}}`)
+	}))
+	defer srv.Close()
+	r.cloud = cloud.NewSiYuan(&cloud.BaseCloud{Conf: &cloud.Conf{Server: srv.URL, Endpoint: srv.URL + "/", Dir: "main", UserID: "synthetic"}})
+	files, err := r.syncIndexFiles(index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.uploadSyncObjects(files, &TrafficStat{m: &sync.Mutex{}}, nil, syncUploadOptions{checkAll: true}); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("check requests=%d", calls.Load())
 	}
 }

@@ -27,23 +27,34 @@ const (
 
 type indexDownloadCloud struct {
 	cloud.Cloud
-	replies   []indexDownloadReply
-	downloads int
-	uploads   int
-	removes   int
+	replies       []indexDownloadReply
+	downloads     int
+	uploads       int
+	removes       int
+	lease, stored []byte
 }
 
-func (c *indexDownloadCloud) DownloadObject(string) ([]byte, error) {
+func (c *indexDownloadCloud) DownloadObject(key string) ([]byte, error) {
+	if key == lockSyncKey && c.lease != nil {
+		return c.lease, nil
+	}
 	i := c.downloads
 	c.downloads++
+	if key == cloudHistoryKey && c.stored != nil {
+		return c.stored, nil
+	}
 	if i >= len(c.replies) {
 		i = len(c.replies) - 1
 	}
 	return c.replies[i].data, c.replies[i].err
 }
 
-func (c *indexDownloadCloud) UploadObject(string, bool) (int64, error) {
+func (c *indexDownloadCloud) UploadBytes(key string, data []byte, _ bool) (int64, error) {
 	c.uploads++
+	if key == cloudHistoryKey {
+		c.stored = data
+		return int64(len(data)), nil
+	}
 	return 0, nil
 }
 
@@ -96,9 +107,10 @@ func TestCloudObjectDownloadValidatesID(t *testing.T) {
 }
 
 func TestCloudFileMetadataID(t *testing.T) {
-	const fileID = "0123456789abcdef0123456789abcdef01234567"
 	const otherFileID = "fedcba9876543210fedcba9876543210fedcba98"
-	want := &entity.File{ID: fileID, Path: "/example.sy", Size: 27, Chunks: []string{otherFileID, fileID}}
+	want := &entity.File{Path: "/example.sy", Size: 27, Chunks: []string{otherFileID, expectedIndexID}}
+	fileID := want.ContentID()
+	want.ID = fileID
 	data, err := gulu.JSON.MarshalJSON(want)
 	if err != nil {
 		t.Fatal(err)
@@ -116,13 +128,27 @@ func TestCloudFileMetadataID(t *testing.T) {
 	}
 }
 
+func TestCloudLatestRejectsMissingHistoryField(t *testing.T) {
+	_, r, _ := newSyncUploadS3Repos(t)
+	for _, body := range []string{`{}`, `{"indexes":null}`, `{"indexes":[]}`} {
+		encoded := r.store.compressEncoder.EncodeAll([]byte(body), nil)
+		if _, err := r.cloud.UploadBytes("indexes-v2.json", encoded, true); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := r.downloadCloudLatest0(nil, cloudIndexFresh, &cloudSyncBase{})
+		if (err != nil) != (body == "{}") {
+			t.Fatalf("unexpected empty history classification: %s %v", body, err)
+		}
+	}
+}
+
 func TestCloudIndexDownloadRetry(t *testing.T) {
-	for _, bad := range []string{"zstd", "json", "id", "partial"} {
+	for _, bad := range []string{"zstd", "json", "id", "partial", "empty", "size", "invalid-file"} {
 		t.Run(bad, func(t *testing.T) {
 			c := &indexDownloadCloud{}
 			repo := newIndexDownloadRepo(t, c)
 			encode := func(s string) []byte { return repo.store.compressEncoder.EncodeAll([]byte(s), nil) }
-			good := encode(fmt.Sprintf(`{"id":"%s","files":[]}`, expectedIndexID))
+			good := encode(fmt.Sprintf(`{"id":"%s","files":["%s"]}`, expectedIndexID, otherIndexID))
 			invalid := []byte("not zstd")
 			switch bad {
 			case "json":
@@ -131,6 +157,12 @@ func TestCloudIndexDownloadRetry(t *testing.T) {
 				invalid = encode(fmt.Sprintf(`{"id":"%s"}`, otherIndexID))
 			case "partial":
 				invalid = encode(fmt.Sprintf(`{"id":"%s","systemName":"stale",`, expectedIndexID))
+			case "empty":
+				invalid = encode(fmt.Sprintf(`{"id":"%s","files":[]}`, expectedIndexID))
+			case "size":
+				invalid = encode(fmt.Sprintf(`{"id":"%s","files":["%s"],"size":-1}`, expectedIndexID, otherIndexID))
+			case "invalid-file":
+				invalid = encode(fmt.Sprintf(`{"id":"%s","files":["invalid"]}`, expectedIndexID))
 			}
 			c.replies = []indexDownloadReply{{data: invalid}, {data: good}}
 			n, index, err := repo.downloadCloudIndex(expectedIndexID, nil)
@@ -153,7 +185,7 @@ func TestCloudIndexDownloadDoesNotRetryAuthentication(t *testing.T) {
 			c.replies = []indexDownloadReply{{err: want}}
 			if !transport {
 				want = cloud.ErrDecryptFailed
-				index := &entity.Index{ID: expectedIndexID}
+				index := &entity.Index{ID: expectedIndexID, Count: 1, Files: []string{otherIndexID}}
 				index.InitAESKeyVerifyVal([]byte("fedcba9876543210"))
 				data, err := gulu.JSON.MarshalJSON(index)
 				if nil != err {
@@ -195,7 +227,7 @@ func TestCloudTraversalIndexIDIsRejected(t *testing.T) {
 }
 
 func TestCloudIndexesRetryPreservesData(t *testing.T) {
-	for _, mode := range []string{"decode", "json", "empty", "null", "null entry", "disappeared", "recovered", "missing"} {
+	for _, mode := range []string{"decode", "json", "empty", "null", "null entry", "missing field", "invalid entry", "disappeared", "recovered", "missing"} {
 		t.Run(mode, func(t *testing.T) {
 			c := &indexDownloadCloud{}
 			repo := newIndexDownloadRepo(t, c)
@@ -208,6 +240,10 @@ func TestCloudIndexesRetryPreservesData(t *testing.T) {
 				invalid = nil
 			case "null":
 				invalid = encode("null")
+			case "missing field":
+				invalid = encode("{}")
+			case "invalid entry":
+				invalid = encode("{\"indexes\":[{\"id\":\"bad\"}]}")
 			case "null entry":
 				invalid = encode(`{"indexes":[null]}`)
 			}
@@ -218,7 +254,7 @@ func TestCloudIndexesRetryPreservesData(t *testing.T) {
 				c.replies = append(c.replies, indexDownloadReply{err: cloud.ErrCloudObjectNotFound})
 				wantAttempts = 2
 			case "recovered":
-				c.replies = append(c.replies, indexDownloadReply{data: encode(`{"indexes":[{"id":"historical"}]}`)})
+				c.replies = append(c.replies, indexDownloadReply{data: encode(`{"indexes":[{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}`)})
 				wantAttempts, wantUploads = 2, 1
 			case "missing":
 				c.replies = []indexDownloadReply{{err: cloud.ErrCloudObjectNotFound}}
@@ -229,8 +265,11 @@ func TestCloudIndexesRetryPreservesData(t *testing.T) {
 			if err := os.WriteFile(file, original, 0644); nil != err {
 				t.Fatal(err)
 			}
-			_, _, err := repo.updateCloudIndexesV2(&entity.Index{ID: "latest"}, nil)
-			if (nil == err) != (1 == wantUploads) || c.downloads != wantAttempts || c.uploads != wantUploads || 0 != c.removes {
+			record := cloudLockRecord{DeviceID: "test", Time: time.Now().UnixMilli()}
+			repo.cloudLease = &cloudSyncLease{record: record}
+			c.lease, _ = gulu.JSON.MarshalJSON(record)
+			err := repo.updateCloudIndexesV2(&entity.Index{ID: "latest"}, &TrafficStat{}, nil)
+			if (nil == err) != (1 == wantUploads) || c.downloads != wantAttempts+2*wantUploads || c.uploads != wantUploads || 0 != c.removes {
 				t.Fatalf("unexpected update result: cloud=%+v, err=%v", c, err)
 			}
 			if "disappeared" == mode && errors.Is(err, cloud.ErrCloudObjectNotFound) {
@@ -256,7 +295,7 @@ func TestCloudIndexesRetryPreservesData(t *testing.T) {
 				if 0 == len(indexes.Indexes) || "latest" != indexes.Indexes[0].ID {
 					t.Fatalf("missing latest: %s", data)
 				}
-				if "recovered" == mode && (2 != len(indexes.Indexes) || "historical" != indexes.Indexes[1].ID) {
+				if "recovered" == mode && (2 != len(indexes.Indexes) || "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" != indexes.Indexes[1].ID) {
 					t.Fatalf("lost history: %s", data)
 				}
 			}

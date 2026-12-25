@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/siyuan-note/dejavu/cloud"
@@ -37,11 +38,11 @@ type failedSyncListCloud struct {
 	failure error
 }
 
-func (c failedSyncListCloud) UploadObject(key string, overwrite bool) (int64, error) {
+func (c failedSyncListCloud) UploadBytes(key string, data []byte, overwrite bool) (int64, error) {
 	if key == "indexes-v2.json" {
 		return 0, c.failure
 	}
-	return c.Cloud.UploadObject(key, overwrite)
+	return c.Cloud.UploadBytes(key, data, overwrite)
 }
 
 func TestSyncRestoresFileAfterPublishedDeletionAndListFailure(t *testing.T) {
@@ -515,25 +516,89 @@ func TestPurgeRejectsMissingRootsAndIncompleteCloudGraph(t *testing.T) {
 	}
 }
 
+type purgeRefBatch struct {
+	*cloud.BaseCloud
+	limit   int
+	entered atomic.Int32
+	release chan struct{}
+}
+
+func (c *purgeRefBatch) GetConcurrentReqs() int { return c.limit }
+
+func (c *purgeRefBatch) ListObjects(string) (map[string]*entity.ObjectInfo, error) {
+	refs := map[string]*entity.ObjectInfo{"latest": {}}
+	for i := range 8 {
+		refs[fmt.Sprintf("tags/%d", i)] = &entity.ObjectInfo{}
+	}
+	return refs, nil
+}
+
+func (c *purgeRefBatch) DownloadObject(key string) ([]byte, error) {
+	c.entered.Add(1)
+	<-c.release
+	return []byte(util.Hash([]byte(key))), nil
+}
+
+func TestPurgeRefReadLimit(t *testing.T) {
+	for _, limit := range []int{1, 2, 16} {
+		synctest.Test(t, func(t *testing.T) {
+			backend := &purgeRefBatch{limit: limit, release: make(chan struct{})}
+			r := &Repo{cloud: backend}
+			var refs map[string]string
+			var err error
+			go func() { refs, err = r.cloudPurgeRefs(false) }()
+			synctest.Wait()
+			active := backend.entered.Load()
+			close(backend.release)
+			synctest.Wait()
+			if int(active) != min(limit, 4) || err != nil || len(refs) != 9 {
+				t.Fatalf("limit=%d active=%d refs=%d err=%v", limit, active, len(refs), err)
+			}
+			for name, id := range refs {
+				if id != util.Hash([]byte("refs/"+name)) {
+					t.Fatal("mismatched reference")
+				}
+			}
+		})
+	}
+}
+
 type purgeListHook struct {
 	cloud.Cloud
-	onList func(string)
+	onList        func(string)
+	ignoreHistory bool
+	omit          string
+	omitFromTags  bool
+}
+
+func (c *purgeListHook) UploadBytes(key string, data []byte, overwrite bool) (int64, error) {
+	if c.ignoreHistory && key == "indexes-v2.json" {
+		return 1, nil
+	}
+	return c.Cloud.UploadBytes(key, data, overwrite)
 }
 
 func (c *purgeListHook) ListObjects(prefix string) (map[string]*entity.ObjectInfo, error) {
 	c.onList(prefix)
-	return c.Cloud.ListObjects(prefix)
+	entries, err := c.Cloud.ListObjects(prefix)
+	// 目录漏项，直接读取仍返回当前结果。
+	if name, under := strings.CutPrefix(c.omit, prefix); under && (c.omitFromTags || prefix != "refs/tags/") {
+		delete(entries, name)
+	}
+	return entries, err
 }
 
 func TestPurgeRechecksReferencesAndCancellationBeforeDeleting(t *testing.T) {
-	for _, fault := range []string{"cancel", "tag published"} {
+	for _, fault := range []string{"cancel", "tag published", "tag omitted", "cached tag omitted", "index omitted", "same index ID", "object replaced", "index replaced", "history changed", "history not stored"} {
 		t.Run(fault, func(t *testing.T) {
 			root := t.TempDir()
 			r := newAssetTestRepo(t, root, filepath.Join(root, "cloud"), "a", false)
 			syncAssetTestRepo(t, r)
 			first := requireSyncBaseline(t, r)
+			oldFile := assetTestFile(t, r, "/seed.txt")
 			writeAssetTestFile(t, r, "/seed.txt", "next", 6)
 			syncAssetTestRepo(t, r)
+			last := requireSyncBaseline(t, r)
 			backend := r.cloud
 			before, err := backend.ListObjects("objects/")
 			if err != nil {
@@ -542,23 +607,79 @@ func TestPurgeRechecksReferencesAndCancellationBeforeDeleting(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			r.SetCheckoutHooks(CheckoutHooks{Context: ctx})
-			r.cloud = &purgeListHook{Cloud: backend, onList: func(prefix string) {
-				if fault == "cancel" && prefix == "refs/" {
-					cancel()
+			var omit string
+			switch fault {
+			case "tag omitted", "cached tag omitted":
+				omit = "refs/tags/reserved"
+				if _, err := backend.UploadBytes(omit, []byte(first.ID), true); err != nil {
+					t.Fatal(err)
 				}
-				if fault == "tag published" && prefix == "check/indexes/" {
-					if _, err := backend.UploadBytes("refs/tags/reserved", []byte(first.ID), true); err != nil {
+				if fault == "cached tag omitted" {
+					if err := r.ConfigureSyncSource("source"); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := r.PurgeCloud(); err != nil {
 						t.Fatal(err)
 					}
 				}
-			}}
-			_, err = r.PurgeCloud()
+			case "index omitted":
+				omit = "indexes/" + first.ID
+			}
+			changed := omit != ""
+			lists := map[string]int{}
+			r.cloud = &purgeListHook{
+				Cloud: backend, omit: omit, omitFromTags: fault == "cached tag omitted", ignoreHistory: fault == "history not stored",
+				onList: func(prefix string) {
+					if changed {
+						return
+					}
+					lists[prefix]++
+					var key string
+					body := []byte("replacement")
+					switch {
+					case fault == "cancel" && prefix == "refs/":
+						changed = true
+						cancel()
+						return
+					case fault == "tag published" && prefix == "check/indexes/":
+						key, body = "refs/tags/reserved", []byte(first.ID)
+					case fault == "same index ID" && lists["refs/"] == 2:
+						// 在保留集合计算完成后，模拟旧客户端让同一快照重新指向仍在云端的旧文件。
+						key = "indexes/" + last.ID
+						next := *first
+						next.ID = last.ID
+						data, err := json.Marshal(next)
+						if err != nil {
+							t.Fatal(err)
+						}
+						body = r.store.compressEncoder.EncodeAll(data, nil)
+					case fault == "object replaced" && prefix == "check/indexes/":
+						key, _ = objectKey(oldFile.Chunks[0])
+					case fault == "index replaced" && prefix == "check/indexes/":
+						key = "indexes/" + first.ID
+					case fault == "history changed" && lists["refs/"] == 2:
+						key = "indexes-v2.json"
+					default:
+						return
+					}
+					if _, err := backend.UploadBytes(key, body, true); err != nil {
+						t.Fatal(err)
+					}
+					changed = true
+				}}
+			stat, err := r.PurgeCloud()
 			want := ErrCloudSyncChanged
 			if fault == "cancel" {
 				want = context.Canceled
 			}
 			if !errors.Is(err, want) {
-				t.Fatalf("expected %v: %v", want, err)
+				t.Fatalf("expected %v: %v, purge=%+v", want, err, stat)
+			}
+			if fault != "history not stored" && !changed {
+				t.Fatal("did not exercise concurrent change")
+			}
+			if _, err := backend.DownloadObject("indexes/" + first.ID); err != nil {
+				t.Fatalf("removed index after aborted purge: %v", err)
 			}
 			after, err := backend.ListObjects("objects/")
 			if err != nil || len(after) != len(before) {
@@ -569,7 +690,85 @@ func TestPurgeRechecksReferencesAndCancellationBeforeDeleting(t *testing.T) {
 					t.Fatalf("lost %s", k)
 				}
 			}
+			if fault == "index omitted" || fault == "cached tag omitted" {
+				// 确认旧索引或标签已被删除后可以正常清理。
+				if err := backend.RemoveObject(omit); err != nil {
+					t.Fatal(err)
+				}
+				if stat, err := r.PurgeCloud(); err != nil || stat == nil || stat.Objects == 0 {
+					t.Fatalf("purge stale history entry: %v, stat=%+v", err, stat)
+				}
+			}
 		})
+	}
+}
+
+type stalePurgeListing struct {
+	cloud.Cloud
+	objects     map[string]*entity.ObjectInfo
+	key         string
+	replacement []byte
+	changed     atomic.Bool
+}
+
+func (c *stalePurgeListing) ListObjects(prefix string) (map[string]*entity.ObjectInfo, error) {
+	if prefix == "objects/" {
+		return c.objects, nil
+	}
+	return c.Cloud.ListObjects(prefix)
+}
+
+func (c *stalePurgeListing) DownloadObject(key string) ([]byte, error) {
+	data, err := c.Cloud.DownloadObject(key)
+	if err == nil && key == c.key && c.changed.CompareAndSwap(false, true) {
+		_, err = c.Cloud.UploadBytes(key, c.replacement, true)
+	}
+	return data, err
+}
+
+func TestPurgeRechecksLegacyRecordWithoutETag(t *testing.T) {
+	root := t.TempDir()
+	r := newAssetTestRepo(t, root, filepath.Join(root, "cloud"), "a", false)
+	legacy := useLegacySyncUploadFile(t, r, indexSyncUploadFile(t, r, "/doc.txt", "before", 2))
+	if _, err := r.SyncUpload(nil); err != nil {
+		t.Fatal(err)
+	}
+	// 模拟只返回秒级修改时间、不提供 ETag 的旧存储。文件被同大小版本替换，目录仍返回旧状态。
+	body := []byte("second")
+	next := *legacy
+	next.Chunks = []string{util.Hash(body)}
+	key, _ := objectKey(next.Chunks[0])
+	encoded, err := r.store.encodeData(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.cloud.UploadBytes(key, encoded, true); err != nil {
+		t.Fatal(err)
+	}
+	stale := &stalePurgeListing{Cloud: r.cloud}
+	stale.objects, err = r.cloud.ListObjects("objects/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, info := range stale.objects {
+		info.ETag = ""
+		info.LastModified = info.LastModified.Truncate(time.Second)
+	}
+	stale.key, _ = objectKey(next.ID)
+	record, _ := json.Marshal(next)
+	stale.replacement, err = r.store.encodeData(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.cloud = stale
+	if _, err = r.PurgeCloud(); !errors.Is(err, ErrCloudSyncChanged) || !stale.changed.Load() {
+		t.Errorf("did not detect changed legacy record: %v", err)
+	}
+	r.cloud = stale.Cloud
+	for _, id := range []string{legacy.Chunks[0], next.Chunks[0]} {
+		if _, _, err = r.downloadCloudChunk(id, 0, 1, nil); err != nil {
+			t.Errorf("lost referenced data: %v", err)
+		}
 	}
 }
 
@@ -746,6 +945,76 @@ func TestPublishedSameSecondEditsReachLegacyDownloaders(t *testing.T) {
 			index, err := r.Index("unchanged", true, nil)
 			if err != nil || index.ID != head.ID {
 				t.Fatalf("unchanged snapshot did not converge: %v, %v", index, err)
+			}
+		})
+	}
+}
+
+type stalePurgeMetadata struct {
+	cloud.Cloud
+	key   string
+	stale []byte
+}
+
+func (c *stalePurgeMetadata) ListObjects(prefix string) (map[string]*entity.ObjectInfo, error) {
+	items, err := c.Cloud.ListObjects(prefix)
+	if item := items[strings.TrimPrefix(c.key, prefix)]; item != nil {
+		item.ETag = "\"current\""
+	}
+	return items, err
+}
+
+func (c *stalePurgeMetadata) DownloadObject(key string) ([]byte, error) {
+	if key == c.key {
+		return c.stale, nil
+	}
+	return c.Cloud.DownloadObject(key)
+}
+
+func (c *stalePurgeMetadata) DownloadObjectIfChanged(key, _ string) ([]byte, string, bool, error) {
+	data, err := c.DownloadObject(key)
+	return data, "\"previous\"", false, err
+}
+
+func TestPurgeRejectsStaleMetadataBehindNewerListing(t *testing.T) {
+	for _, key := range []string{"tag", "index"} {
+		t.Run(key, func(t *testing.T) {
+			root := t.TempDir()
+			repo := newAssetTestRepo(t, root, filepath.Join(root, "remote"), "writer", false)
+			syncAssetTestRepo(t, repo)
+			first := requireSyncBaseline(t, repo)
+			file := assetTestFile(t, repo, "/seed.txt")
+			writeAssetTestFile(t, repo, "/seed.txt", "current version", 21)
+			syncAssetTestRepo(t, repo)
+			current := requireSyncBaseline(t, repo)
+			const tag = "refs/tags/reserved"
+			if _, err := repo.cloud.UploadBytes(tag, []byte(first.ID), true); err != nil {
+				t.Fatal(err)
+			}
+			backend := &stalePurgeMetadata{Cloud: repo.cloud, key: tag, stale: []byte(current.ID)}
+			if key == "index" {
+				previous := *current
+				previous.ID = first.ID
+				raw, err := json.Marshal(&previous)
+				if err != nil {
+					t.Fatal(err)
+				}
+				backend.key = "indexes/" + first.ID
+				backend.stale = repo.store.compressEncoder.EncodeAll(raw, nil)
+			}
+			repo.cloud = backend
+			if stat, err := repo.PurgeCloud(); !errors.Is(err, ErrCloudSyncChanged) {
+				t.Fatalf("cleanup accepted stale %s: %+v, %v", key, stat, err)
+			}
+			if _, err := backend.Cloud.DownloadObject("indexes/" + first.ID); err != nil {
+				t.Fatal(err)
+			}
+			k, err := objectKey(file.Chunks[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = backend.Cloud.DownloadObject(k); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}

@@ -396,6 +396,7 @@ func init() {
 // objectInfo 描述了对象信息，用于内部处理。
 type objectInfo struct {
 	Key     string `json:"key"`
+	ETag    string `json:"etag,omitempty"`
 	Size    int64  `json:"size"`
 	Updated string `json:"updated"`
 }

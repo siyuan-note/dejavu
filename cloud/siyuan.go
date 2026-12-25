@@ -19,6 +19,8 @@ package cloud
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -28,10 +30,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/88250/gulu"
 	"github.com/qiniu/go-sdk/v7/client"
 	"github.com/qiniu/go-sdk/v7/storage"
 	"github.com/siyuan-note/dejavu/entity"
+	"github.com/siyuan-note/dejavu/util"
 	"github.com/siyuan-note/httpclient"
 	"github.com/siyuan-note/logging"
 )
@@ -51,129 +53,77 @@ func NewSiYuan(baseCloud *BaseCloud) *SiYuan {
 	return &SiYuan{BaseCloud: baseCloud}
 }
 
-func (siyuan *SiYuan) UploadObject(filePath string, overwrite bool) (length int64, err error) {
-	absFilePath := filepath.Join(siyuan.Conf.RepoPath, filePath)
-	info, err := os.Stat(absFilePath)
-	if nil != err {
-		logging.LogErrorf("stat failed: %s", err)
-		return
+func (siyuan *SiYuan) UploadObject(filePath string, overwrite bool) (int64, error) {
+	name := filepath.Join(siyuan.Conf.RepoPath, filePath)
+	info, err := os.Stat(name)
+	if err != nil {
+		return 0, err
 	}
-	length = info.Size()
-
-	key := path.Join("siyuan", siyuan.Conf.UserID, "repo", siyuan.Conf.Dir, filePath)
-	keyUploadToken, scopeUploadToken, err := siyuan.requestScopeKeyUploadToken(key, overwrite)
-	if nil != err {
-		return
-	}
-
-	uploadToken := keyUploadToken
-	if !overwrite {
-		uploadToken = scopeUploadToken
-	}
-
-	formUploader, trace := newSiYuanFormUploader(filePath)
-	ret := storage.PutRet{}
-	err = formUploader.PutFile(siyuan.Context(), &ret, uploadToken, key, absFilePath, nil)
-	trace.logResult(ret, overwrite, err)
-	if nil != err {
-		if isSiYuanFileExists(err) {
-			if filePath != siyuanSyncLatestRef || !overwrite {
-				err = nil
-			}
-			return
-		}
-
-		logging.LogErrorf("upload object [%s] failed: %s", key, err)
-		if e, ok := err.(*client.ErrorInfo); ok {
-			logging.LogErrorf("error detail: %s", e.ErrorDetail())
-		}
-
-		time.Sleep(1 * time.Second)
-		ret = storage.PutRet{}
-		err = formUploader.PutFile(siyuan.Context(), &ret, uploadToken, key, absFilePath, nil)
-		trace.logResult(ret, overwrite, err)
-		if nil != err {
-			if isSiYuanFileExists(err) {
-				if filePath != siyuanSyncLatestRef || !overwrite {
-					err = nil
-				}
-				return
-			}
-
-			logging.LogErrorf("upload object [%s] failed: %s", key, err)
-			if e, ok := err.(*client.ErrorInfo); ok {
-
-				logging.LogErrorf("error detail: %s", e.ErrorDetail())
-			}
-		}
-		return
-	}
-
-	//logging.LogInfof("uploaded object [%s]", key)
-	return
+	n, _, err := siyuan.upload(filePath, info.Size(), overwrite, func(ctx context.Context, u *storage.FormUploader, ret *storage.PutRet, credential, key string) error {
+		return u.PutFile(ctx, ret, credential, key, name, nil)
+	})
+	return n, err
 }
 
-func (siyuan *SiYuan) UploadBytes(filePath string, data []byte, overwrite bool) (length int64, err error) {
-	length = int64(len(data))
+func (siyuan *SiYuan) UploadBytes(filePath string, data []byte, overwrite bool) (int64, error) {
+	n, _, err := siyuan.UploadBytesWithVersion(filePath, data, overwrite)
+	return n, err
+}
 
+// UploadBytesWithVersion 将上传回执的版本作为条件回读的 ETag。未新建对象时没有可复用的版本。
+func (siyuan *SiYuan) UploadBytesWithVersion(filePath string, data []byte, overwrite bool) (int64, string, error) {
+	return siyuan.upload(filePath, int64(len(data)), overwrite, func(ctx context.Context, u *storage.FormUploader, ret *storage.PutRet, credential, key string) error {
+		return u.Put(ctx, ret, credential, key, bytes.NewReader(data), int64(len(data)), &storage.PutExtra{})
+	})
+}
+
+func (siyuan *SiYuan) upload(filePath string, size int64, overwrite bool, put func(context.Context, *storage.FormUploader, *storage.PutRet, string, string) error) (int64, string, error) {
 	key := path.Join("siyuan", siyuan.Conf.UserID, "repo", siyuan.Conf.Dir, filePath)
-	keyUploadToken, scopeUploadToken, err := siyuan.requestScopeKeyUploadToken(key, overwrite)
-	if nil != err {
-		return
+	keyToken, scopeToken, err := siyuan.requestScopeKeyUploadToken(key, overwrite)
+	if err != nil {
+		return 0, "", err
 	}
-
-	uploadToken := keyUploadToken
-	if !overwrite {
-		uploadToken = scopeUploadToken
+	credential := scopeToken
+	if overwrite {
+		credential = keyToken
 	}
-
-	formUploader, trace := newSiYuanFormUploader(filePath)
-	ret := storage.PutRet{}
-	err = formUploader.Put(siyuan.Context(), &ret, uploadToken, key, bytes.NewReader(data), length, &storage.PutExtra{})
-	trace.logResult(ret, overwrite, err)
-	if nil != err {
-		if isSiYuanFileExists(err) {
-			if filePath != siyuanSyncLatestRef || !overwrite {
-				err = nil
-			}
-			return
+	uploader, trace := newSiYuanFormUploader(filePath)
+	ctx := siyuan.Context()
+	for attempt := 0; ; attempt++ {
+		if ctx.Err() != nil {
+			return 0, "", ctx.Err()
 		}
-
-		logging.LogErrorf("upload object [%s] failed: %s", key, err)
-		if e, ok := err.(*client.ErrorInfo); ok {
-			logging.LogErrorf("error detail: %s", e.ErrorDetail())
-		}
-
-		time.Sleep(1 * time.Second)
-		ret = storage.PutRet{}
-		err = formUploader.Put(siyuan.Context(), &ret, uploadToken, key, bytes.NewReader(data), length, &storage.PutExtra{})
+		var ret storage.PutRet
+		err = put(ctx, uploader, &ret, credential, key)
 		trace.logResult(ret, overwrite, err)
-		if nil != err {
-			if isSiYuanFileExists(err) {
-				if filePath != siyuanSyncLatestRef || !overwrite {
-					err = nil
-				}
-				return
+		if err == nil {
+			// 官方云使用七牛默认的上传回执。SDK 解码空 JSON 也可能成功，不能据此发布缺少对象的快照。
+			if ret.Key != key || strings.TrimSpace(ret.Hash) == "" {
+				return 0, "", fmt.Errorf("%w: invalid upload receipt", ErrCloudCheckFailed)
 			}
-
-			logging.LogErrorf("upload object [%s] failed: %s", key, err)
-			if e, ok := err.(*client.ErrorInfo); ok {
-
-				logging.LogErrorf("error detail: %s", e.ErrorDetail())
-			}
+			return size, "\"" + ret.Hash + "\"", nil
 		}
-		return
+		if isSiYuanFileExists(err) {
+			if overwrite {
+				return 0, "", err
+			}
+			// 只创建对象时遇到同名对象，返回零字节，由调用方核对远端内容。
+			return 0, "", nil
+		}
+		if attempt > 0 {
+			return 0, "", err
+		}
+		select {
+		case <-ctx.Done():
+			return 0, "", ctx.Err()
+		case <-time.After(time.Second):
+		}
 	}
-
-	//logging.LogInfof("uploaded object [%s]", key)
-	return
 }
 
 func isSiYuanFileExists(err error) bool {
-	if sdkErr, ok := err.(*client.ErrorInfo); ok && (sdkErr.Code == 614 || strings.Contains(sdkErr.Err, "file exists")) {
-		return true
-	}
-	return strings.Contains(err.Error(), "file exists")
+	var sdkErr *client.ErrorInfo
+	return errors.As(err, &sdkErr) && sdkErr.Code == 614
 }
 
 func (siyuan *SiYuan) DownloadObject(filePath string) (ret []byte, err error) {
@@ -213,7 +163,8 @@ func (siyuan *SiYuan) downloadObjectIfChanged(ctx context.Context, filePath, eta
 	if etag != "" {
 		request.SetHeader("If-None-Match", etag)
 	}
-	if filePath == siyuanSyncLatestRef {
+	if filePath == siyuanSyncLatestRef || strings.HasPrefix(filePath, "refs/tags/") || etag != "" ||
+		filePath == "lock-sync" || filePath == "indexes-v2.json" || filePath == "check/indexes-report" {
 		request.SetHeader("Cache-Control", "no-cache")
 	}
 	started := time.Now()
@@ -229,6 +180,9 @@ func (siyuan *SiYuan) downloadObjectIfChanged(ctx context.Context, filePath, eta
 	case 304:
 		if etag == "" {
 			return nil, "", false, ErrCloudCheckFailed
+		}
+		if !matchesNotModified(etag, resp.Header.Get("ETag"), true) {
+			return nil, "", false, ErrCloudObjectChanged
 		}
 		return nil, etag, true, nil
 	case 404:
@@ -248,7 +202,7 @@ func (siyuan *SiYuan) RemoveObject(filePath string) (err error) {
 	server := siyuan.Conf.Server
 
 	key := path.Join("siyuan", userId, "repo", dir, filePath)
-	result := gulu.Ret.NewResult()
+	var result siYuanResult[struct{}]
 	request := httpclient.NewCloudRequest30s().SetContext(siyuan.Context())
 	resp, err := request.
 		SetSuccessResult(&result).
@@ -267,7 +221,10 @@ func (siyuan *SiYuan) RemoveObject(filePath string) (err error) {
 		return
 	}
 
-	if 0 != result.Code {
+	if result.Code == nil {
+		return ErrCloudCheckFailed
+	}
+	if 0 != *result.Code {
 		err = fmt.Errorf("remove cloud repo object failed: %s", result.Msg)
 		return
 	}
@@ -276,309 +233,216 @@ func (siyuan *SiYuan) RemoveObject(filePath string) (err error) {
 	return
 }
 
-func (siyuan *SiYuan) ListObjects(pathPrefix string) (objInfos map[string]*entity.ObjectInfo, err error) {
-	objInfos = map[string]*entity.ObjectInfo{}
+// 云端清单参与去重和版本选择。缺字段、失败或空响应都不能退化为空清单。
+type siYuanResult[T any] struct {
+	Code *int   `json:"code"`
+	Msg  string `json:"msg"`
+	Data *T     `json:"data"`
+}
 
-	token := siyuan.Conf.Token
-	dir := siyuan.Conf.Dir
-	userId := siyuan.Conf.UserID
-	server := siyuan.Conf.Server
-
-	result := gulu.Ret.NewResult()
-	request := httpclient.NewCloudRequest30s().SetContext(siyuan.Context())
-	resp, err := request.
-		SetSuccessResult(&result).
-		SetBody(map[string]string{"repo": dir, "token": token, "pathPrefix": pathPrefix}).
-		Post(server + "/apis/siyuan/dejavu/listRepoObjects?uid=" + userId)
-	if nil != err {
-		err = fmt.Errorf("list cloud repo objects failed: %s", err)
-		return
+func readSiYuanRepo[T any](s *SiYuan, action string, params map[string]any) (*T, error) {
+	params["token"] = s.Conf.Token
+	if action != "getRepos" {
+		params["repo"] = s.Conf.Dir
 	}
-
-	if 200 != resp.StatusCode {
-		if 401 == resp.StatusCode {
-			err = ErrCloudAuthFailed
-			return
-		}
-		err = fmt.Errorf("list cloud repo objects failed [%d]", resp.StatusCode)
-		return
+	newRequest := httpclient.NewCloudRequest30s
+	if action == "getRepoRefsFiles" || action == "getRepoUploadChunks" {
+		newRequest = httpclient.NewCloudFileRequest2m
 	}
-
-	if 0 != result.Code {
-		err = fmt.Errorf("list cloud repo objects failed: %s", result.Msg)
-		return
+	request := newRequest()
+	var result siYuanResult[T]
+	resp, err := request.SetContext(s.Context()).SetSuccessResult(&result).SetBody(params).Post(s.Conf.Server + "/apis/siyuan/dejavu/" + action + "?uid=" + s.Conf.UserID)
+	if err != nil {
+		return nil, fmt.Errorf("%s failed: %w", action, err)
 	}
-
-	retData, ok := result.Data.(map[string]interface{})
-	if !ok {
+	if resp.StatusCode == 401 {
+		return nil, ErrCloudAuthFailed
+	}
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("%s failed [%d]", action, resp.StatusCode)
+	}
+	if result.Code == nil {
 		return nil, ErrCloudCheckFailed
 	}
-	items, ok := retData["objects"].([]interface{})
-	if !ok {
+	if *result.Code != 0 {
+		return nil, fmt.Errorf("%s failed: %s", action, result.Msg)
+	}
+	if result.Data == nil {
 		return nil, ErrCloudCheckFailed
 	}
-	for _, item := range items {
-		data, err := gulu.JSON.MarshalJSON(item)
-		if err != nil {
-			return nil, err
-		}
-		var obj entity.ObjectInfo
-		if err := gulu.JSON.UnmarshalJSON(data, &obj); err != nil || obj.Path == "" || obj.Size < 0 || objInfos[obj.Path] != nil {
+	return result.Data, nil
+}
+
+func (siyuan *SiYuan) ListObjects(pathPrefix string) (map[string]*entity.ObjectInfo, error) {
+	type listing struct {
+		Objects []struct {
+			Path         string
+			Size         *int64
+			ETag         string
+			LastModified time.Time
+		} `json:"objects"`
+	}
+	data, err := readSiYuanRepo[listing](siyuan, "listRepoObjects", map[string]any{"pathPrefix": pathPrefix})
+	if err != nil {
+		return nil, err
+	}
+	if data.Objects == nil {
+		return nil, ErrCloudCheckFailed
+	}
+	result := make(map[string]*entity.ObjectInfo, len(data.Objects))
+	for _, obj := range data.Objects {
+		if obj.Path == "" || obj.Size == nil || *obj.Size < 0 || result[obj.Path] != nil {
 			return nil, ErrCloudCheckFailed
 		}
-		objInfos[obj.Path] = &obj
+		result[obj.Path] = &entity.ObjectInfo{Path: obj.Path, Size: *obj.Size, ETag: obj.ETag, LastModified: obj.LastModified}
 	}
-	return
+	return result, nil
 }
 
-func (siyuan *SiYuan) GetTags() (tags []*Ref, err error) {
-	token := siyuan.Conf.Token
-	dir := siyuan.Conf.Dir
-	userId := siyuan.Conf.UserID
-	server := siyuan.Conf.Server
-
-	result := gulu.Ret.NewResult()
-	request := httpclient.NewCloudRequest30s().SetContext(siyuan.Context())
-	resp, err := request.
-		SetSuccessResult(&result).
-		SetBody(map[string]string{"repo": dir, "token": token}).
-		Post(server + "/apis/siyuan/dejavu/getRepoTags?uid=" + userId)
-	if nil != err {
-		err = fmt.Errorf("get cloud repo tags failed: %s", err)
-		return
-	}
-
-	if 200 != resp.StatusCode {
-		if 401 == resp.StatusCode {
-			err = ErrCloudAuthFailed
-			return
+func validSiYuanRefs(refs []*Ref) bool {
+	for _, ref := range refs {
+		if ref == nil || ref.Name == "" || !util.IsValidID(ref.ID) {
+			return false
 		}
-		err = fmt.Errorf("get cloud repo tags failed [%d]", resp.StatusCode)
-		return
 	}
-
-	if 0 != result.Code {
-		err = fmt.Errorf("get cloud repo tags failed: %s", result.Msg)
-		return
-	}
-
-	retData := result.Data.(map[string]interface{})
-	retTags := retData["tags"].([]interface{})
-	for _, retTag := range retTags {
-		data, marshalErr := gulu.JSON.MarshalJSON(retTag)
-		if nil != marshalErr {
-			logging.LogErrorf("marshal tag failed: %s", marshalErr)
-			continue
-		}
-		tag := &Ref{}
-		if unmarshalErr := gulu.JSON.UnmarshalJSON(data, tag); nil != unmarshalErr {
-			logging.LogErrorf("unmarshal tag failed: %s", unmarshalErr)
-			continue
-		}
-		tags = append(tags, tag)
-	}
-	return
+	return true
 }
 
-func (siyuan *SiYuan) GetIndexes(page int) (indexes []*entity.Index, pageCount, totalCount int, err error) {
-	token := siyuan.Conf.Token
-	dir := siyuan.Conf.Dir
-	userId := siyuan.Conf.UserID
-	server := siyuan.Conf.Server
-
-	result := gulu.Ret.NewResult()
-	request := httpclient.NewCloudRequest30s().SetContext(siyuan.Context())
-	resp, err := request.
-		SetSuccessResult(&result).
-		SetBody(map[string]interface{}{"repo": dir, "token": token, "page": page}).
-		Post(server + "/apis/siyuan/dejavu/getRepoIndexes?uid=" + userId)
-	if nil != err {
-		err = fmt.Errorf("get cloud repo indexes failed: %s", err)
-		return
+func (siyuan *SiYuan) GetTags() ([]*Ref, error) {
+	type listing struct {
+		Tags []*Ref `json:"tags"`
 	}
-
-	if 200 != resp.StatusCode {
-		if 401 == resp.StatusCode {
-			err = ErrCloudAuthFailed
-			return
-		}
-		err = fmt.Errorf("get cloud repo indexes failed [%d]", resp.StatusCode)
-		return
+	data, err := readSiYuanRepo[listing](siyuan, "getRepoTags", map[string]any{})
+	if err != nil {
+		return nil, err
 	}
-
-	if 0 != result.Code {
-		err = fmt.Errorf("get cloud repo indexes failed: %s", result.Msg)
-		return
-	}
-
-	retData := result.Data.(map[string]interface{})
-	retIndexes := retData["indexes"].([]interface{})
-	for _, retIndex := range retIndexes {
-		data, marshalErr := gulu.JSON.MarshalJSON(retIndex)
-		if nil != marshalErr {
-			logging.LogErrorf("marshal index failed: %s", marshalErr)
-			continue
-		}
-		index := &entity.Index{}
-		if unmarshalErr := gulu.JSON.UnmarshalJSON(data, index); nil != unmarshalErr {
-			logging.LogErrorf("unmarshal index failed: %s", unmarshalErr)
-			continue
-		}
-		indexes = append(indexes, index)
-	}
-
-	pageCount = int(retData["pageCount"].(float64))
-	totalCount = int(retData["totalCount"].(float64))
-	return
-}
-
-func (siyuan *SiYuan) GetRefsFiles() (fileIDs []string, refs []*Ref, err error) {
-	token := siyuan.Conf.Token
-	dir := siyuan.Conf.Dir
-	userId := siyuan.Conf.UserID
-	server := siyuan.Conf.Server
-
-	result := gulu.Ret.NewResult()
-	request := httpclient.NewCloudFileRequest2m().SetContext(siyuan.Context())
-	resp, err := request.
-		SetSuccessResult(&result).
-		SetBody(map[string]string{"repo": dir, "token": token}).
-		Post(server + "/apis/siyuan/dejavu/getRepoRefsFiles?uid=" + userId)
-	if nil != err {
-		err = fmt.Errorf("get cloud repo refs files failed: %s", err)
-		return
-	}
-
-	if 200 != resp.StatusCode {
-		if 401 == resp.StatusCode {
-			err = ErrCloudAuthFailed
-			return
-		}
-		err = fmt.Errorf("get cloud repo refs files failed [%d]", resp.StatusCode)
-		return
-	}
-
-	if 0 != result.Code {
-		err = fmt.Errorf("get cloud repo refs files failed: %s", result.Msg)
-		return
-	}
-
-	retData := result.Data.(map[string]interface{})
-	retFiles := retData["files"].([]interface{})
-	for _, retFile := range retFiles {
-		fileIDs = append(fileIDs, retFile.(string))
-	}
-	retRefs := retData["refs"].([]interface{})
-	for _, retRef := range retRefs {
-		data, marshalErr := gulu.JSON.MarshalJSON(retRef)
-		if nil != marshalErr {
-			logging.LogErrorf("marshal ref failed: %s", marshalErr)
-			continue
-		}
-		ref := &Ref{}
-		if unmarshalErr := gulu.JSON.UnmarshalJSON(data, ref); nil != unmarshalErr {
-			logging.LogErrorf("unmarshal ref failed: %s", unmarshalErr)
-			continue
-		}
-		refs = append(refs, ref)
-	}
-	return
-}
-
-func (siyuan *SiYuan) GetChunks(excludeChunkIDs []string) (chunkIDs []string, err error) {
-	if 1 > len(excludeChunkIDs) {
-		return
-	}
-
-	token := siyuan.Conf.Token
-	dir := siyuan.Conf.Dir
-	userId := siyuan.Conf.UserID
-	server := siyuan.Conf.Server
-
-	result := gulu.Ret.NewResult()
-	request := httpclient.NewCloudFileRequest2m().SetContext(siyuan.Context())
-	resp, err := request.
-		SetSuccessResult(&result).
-		SetBody(map[string]interface{}{"repo": dir, "token": token, "chunks": excludeChunkIDs}).
-		Post(server + "/apis/siyuan/dejavu/getRepoUploadChunks?uid=" + userId)
-	if nil != err {
-		return
-	}
-
-	if 200 != resp.StatusCode {
-		if 401 == resp.StatusCode {
-			err = ErrCloudAuthFailed
-			return
-		}
-		err = fmt.Errorf("get cloud repo refs chunks failed [%d]", resp.StatusCode)
-		return
-	}
-
-	if 0 != result.Code {
-		err = fmt.Errorf("get cloud repo refs chunks failed: %s", result.Msg)
-		return
-	}
-
-	retData, ok := result.Data.(map[string]interface{})
-	if !ok {
+	if data.Tags == nil || !validSiYuanRefs(data.Tags) {
 		return nil, ErrCloudCheckFailed
 	}
-	retChunks, ok := retData["chunks"].([]interface{})
-	if !ok {
-		return nil, ErrCloudCheckFailed
-	}
-	for _, retChunk := range retChunks {
-		id, ok := retChunk.(string)
-		if !ok || id == "" {
-			return nil, ErrCloudCheckFailed
-		}
-		chunkIDs = append(chunkIDs, id)
-	}
-	return
+	return data.Tags, nil
 }
 
-func (siyuan *SiYuan) GetStat() (stat *Stat, err error) {
-	token := siyuan.Conf.Token
-	dir := siyuan.Conf.Dir
-	userId := siyuan.Conf.UserID
-	server := siyuan.Conf.Server
-
-	result := gulu.Ret.NewResult()
-	request := httpclient.NewCloudRequest30s().SetContext(siyuan.Context())
-	resp, err := request.
-		SetSuccessResult(&result).
-		SetBody(map[string]string{"repo": dir, "token": token}).
-		Post(server + "/apis/siyuan/dejavu/getRepoStat?uid=" + userId)
-	if nil != err {
-		err = fmt.Errorf("get cloud repo stat failed: %s", err)
-		return
+func (siyuan *SiYuan) GetIndexes(page int) ([]*entity.Index, int, int, error) {
+	type listing struct {
+		Indexes    []*entity.Index `json:"indexes"`
+		PageCount  *int            `json:"pageCount"`
+		TotalCount *int            `json:"totalCount"`
 	}
-
-	if 200 != resp.StatusCode {
-		if 401 == resp.StatusCode {
-			err = ErrCloudAuthFailed
-			return
+	data, err := readSiYuanRepo[listing](siyuan, "getRepoIndexes", map[string]any{"page": page})
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	if data.Indexes == nil || data.PageCount == nil || data.TotalCount == nil {
+		return nil, 0, 0, ErrCloudCheckFailed
+	}
+	pages, total, n := *data.PageCount, *data.TotalCount, len(data.Indexes)
+	if pages < 0 || total < pages || n > total || (total == 0) != (pages == 0) || (max(1, page) <= pages) != (n > 0) || (pages == 1 && page <= 1 && n != total) {
+		return nil, 0, 0, ErrCloudCheckFailed
+	}
+	for _, index := range data.Indexes {
+		if index == nil || !util.IsValidID(index.ID) || index.Size < 0 || index.Count < 0 {
+			return nil, 0, 0, ErrCloudCheckFailed
 		}
-		err = fmt.Errorf("get cloud repo stat failed [%d]", resp.StatusCode)
-		return
 	}
+	return data.Indexes, pages, total, nil
+}
 
-	if 0 != result.Code {
-		err = fmt.Errorf("get cloud repo stat failed: %s", result.Msg)
-		return
+func (siyuan *SiYuan) GetRefsFiles() ([]string, []*Ref, error) {
+	type listing struct {
+		Files []string        `json:"files"`
+		Refs  json.RawMessage `json:"refs"`
 	}
+	data, err := readSiYuanRepo[listing](siyuan, "getRepoRefsFiles", map[string]any{})
+	if err != nil {
+		return nil, nil, err
+	}
+	// 旧版服务端的空仓库会返回 refs:null 和 files:[]，缺失 refs 字段仍视为响应不完整。
+	var refs []*Ref
+	if data.Files == nil || json.Unmarshal(data.Refs, &refs) != nil || !validSiYuanRefs(refs) || (len(refs) == 0) != (len(data.Files) == 0) {
+		return nil, nil, ErrCloudCheckFailed
+	}
+	for _, id := range data.Files {
+		if !util.IsValidID(id) {
+			return nil, nil, ErrCloudCheckFailed
+		}
+	}
+	return data.Files, refs, nil
+}
 
-	data, marshalErr := gulu.JSON.MarshalJSON(result.Data)
-	if nil != marshalErr {
-		err = fmt.Errorf("marshal stat failed: %s", marshalErr)
-		return
+func (siyuan *SiYuan) GetChunks(ids []string) ([]string, error) {
+	missing, _, err := siyuan.getChunkStats(ids, false)
+	return missing, err
+}
+
+// GetChunkStats 同时获取已存在对象的元数据。旧版服务端仅返回缺失 ID，这时 stats 为 nil。
+func (siyuan *SiYuan) GetChunkStats(ids []string) (missing []string, stats map[string]SyncObjectStat, err error) {
+	return siyuan.getChunkStats(ids, true)
+}
+
+func (siyuan *SiYuan) getChunkStats(ids []string, includeStats bool) ([]string, map[string]SyncObjectStat, error) {
+	if len(ids) == 0 {
+		return nil, nil, nil
 	}
-	stat = &Stat{}
-	if unmarshalErr := gulu.JSON.UnmarshalJSON(data, stat); nil != unmarshalErr {
-		err = fmt.Errorf("unmarshal stat failed: %s", unmarshalErr)
-		return
+	type listing struct {
+		Chunks []string `json:"chunks"`
+		Stats  map[string]struct {
+			Size int64  `json:"size"`
+			MD5  string `json:"md5"`
+		} `json:"stats"`
 	}
-	return
+	params := map[string]any{"chunks": ids}
+	if includeStats {
+		params["includeStats"] = true
+	}
+	data, err := readSiYuanRepo[listing](siyuan, "getRepoUploadChunks", params)
+	if err != nil {
+		return nil, nil, err
+	}
+	if data.Chunks == nil || len(data.Chunks)+len(data.Stats) > len(ids) {
+		return nil, nil, ErrCloudCheckFailed
+	}
+	if len(data.Chunks) == 0 && data.Stats == nil {
+		return data.Chunks, nil, nil
+	}
+	requested := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		requested[id] = true
+	}
+	for _, id := range data.Chunks {
+		if !requested[id] || !util.IsValidID(id) {
+			return nil, nil, ErrCloudCheckFailed
+		}
+		delete(requested, id)
+	}
+	if data.Stats == nil {
+		return data.Chunks, nil, nil
+	}
+	if len(requested) != len(data.Stats) {
+		return nil, nil, ErrCloudCheckFailed
+	}
+	stats := make(map[string]SyncObjectStat, len(data.Stats))
+	for id, info := range data.Stats {
+		if !requested[id] || !util.IsValidID(id) || info.Size <= 0 {
+			return nil, nil, ErrCloudCheckFailed
+		}
+		stat := SyncObjectStat{Size: info.Size}
+		if len(info.MD5) == 32 {
+			stat.ETag = "\"" + info.MD5 + "\""
+		}
+		stats[id] = stat
+	}
+	return data.Chunks, stats, nil
+}
+
+func (siyuan *SiYuan) GetStat() (*Stat, error) {
+	stat, err := readSiYuanRepo[Stat](siyuan, "getRepoStat", map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	if stat.Sync == nil || stat.Backup == nil || stat.Sync.Size < 0 || stat.Sync.FileCount < 0 || stat.Backup.Size < 0 || stat.Backup.Count < 0 || stat.Backup.FileCount < 0 || stat.AssetSize < 0 || stat.RepoCount < 0 {
+		return nil, ErrCloudCheckFailed
+	}
+	return stat, nil
 }
 
 func (siyuan *SiYuan) AddTraffic(traffic *Traffic) {
@@ -616,12 +480,21 @@ func (siyuan *SiYuan) AddTraffic(traffic *Traffic) {
 }
 
 func (siyuan *SiYuan) RemoveRepo(name string) (err error) {
+	return siyuan.RemoveRepoWithLease(name, "")
+}
+
+// RemoveRepoWithLease 允许服务端在长时间删除期间确认目标仓库仍由本次操作持锁。旧版服务端忽略新增字段。
+func (siyuan *SiYuan) RemoveRepoWithLease(name, leaseID string) (err error) {
 	token := siyuan.Conf.Token
 	server := siyuan.Conf.Server
 
 	request := httpclient.NewCloudFileRequest2m().SetContext(siyuan.Context())
+	body := map[string]string{"name": name, "token": token}
+	if leaseID != "" {
+		body["leaseID"] = leaseID
+	}
 	resp, err := request.
-		SetBody(map[string]string{"name": name, "token": token}).
+		SetBody(body).
 		Post(server + "/apis/siyuan/dejavu/removeRepo")
 	if nil != err {
 		err = fmt.Errorf("remove cloud repo failed: %s", err)
@@ -643,7 +516,7 @@ func (siyuan *SiYuan) CreateRepo(name string) (err error) {
 	token := siyuan.Conf.Token
 	server := siyuan.Conf.Server
 
-	result := map[string]interface{}{}
+	var result siYuanResult[struct{}]
 	request := httpclient.NewCloudRequest30s().SetContext(siyuan.Context())
 	resp, err := request.
 		SetSuccessResult(&result).
@@ -663,67 +536,40 @@ func (siyuan *SiYuan) CreateRepo(name string) (err error) {
 		return
 	}
 
-	code := result["code"].(float64)
-	if 0 != code {
-		err = fmt.Errorf("create cloud repo failed: %s", result["msg"])
+	if result.Code == nil {
+		return ErrCloudCheckFailed
+	}
+	if 0 != *result.Code {
+		err = fmt.Errorf("create cloud repo failed: %s", result.Msg)
 		return
 	}
 	return
 }
 
-func (siyuan *SiYuan) GetRepos() (repos []*Repo, size int64, err error) {
-	token := siyuan.Conf.Token
-	server := siyuan.Conf.Server
-	userId := siyuan.Conf.UserID
-
-	result := map[string]interface{}{}
-	request := httpclient.NewCloudRequest30s().SetContext(siyuan.Context())
-	resp, err := request.
-		SetBody(map[string]interface{}{"token": token}).
-		SetSuccessResult(&result).
-		Post(server + "/apis/siyuan/dejavu/getRepos?uid=" + userId)
-	if nil != err {
-		err = fmt.Errorf("get cloud repos failed: %s", err)
-		return
+func (siyuan *SiYuan) GetRepos() ([]*Repo, int64, error) {
+	type listing struct {
+		Repos []*Repo `json:"repos"`
+		Size  *int64  `json:"size"`
 	}
-
-	if 200 != resp.StatusCode {
-		if 401 == resp.StatusCode {
-			err = ErrCloudAuthFailed
-			return
+	data, err := readSiYuanRepo[listing](siyuan, "getRepos", map[string]any{})
+	if err != nil {
+		return nil, 0, err
+	}
+	if data.Repos == nil || data.Size == nil || *data.Size < 0 {
+		return nil, 0, ErrCloudCheckFailed
+	}
+	remaining := *data.Size
+	for _, repo := range data.Repos {
+		if repo == nil || repo.Name == "" || repo.Size < 0 || repo.Size > remaining {
+			return nil, 0, ErrCloudCheckFailed
 		}
-		err = fmt.Errorf("request cloud repo list failed [%d]", resp.StatusCode)
-		return
+		remaining -= repo.Size
 	}
-
-	code := result["code"].(float64)
-	if 0 != code {
-		err = fmt.Errorf("request cloud repo list failed: %s", result["msg"].(string))
-		return
+	if remaining != 0 {
+		return nil, 0, ErrCloudCheckFailed
 	}
-
-	retData := result["data"].(map[string]interface{})
-	retRepos := retData["repos"].([]interface{})
-	for _, d := range retRepos {
-		data, marshalErr := gulu.JSON.MarshalJSON(d)
-		if nil != marshalErr {
-			logging.LogErrorf("marshal repo failed: %s", marshalErr)
-			continue
-		}
-		repo := &Repo{}
-		if unmarshalErr := gulu.JSON.UnmarshalJSON(data, repo); nil != unmarshalErr {
-			logging.LogErrorf("unmarshal repo failed: %s", unmarshalErr)
-			continue
-		}
-
-		repos = append(repos, repo)
-	}
-	if 1 > len(repos) {
-		repos = []*Repo{}
-	}
-	sort.Slice(repos, func(i, j int) bool { return repos[i].Name < repos[j].Name })
-	size = int64(retData["size"].(float64))
-	return
+	sort.Slice(data.Repos, func(i, j int) bool { return data.Repos[i].Name < data.Repos[j].Name })
+	return data.Repos, *data.Size, nil
 }
 
 type UploadToken struct {
@@ -772,7 +618,10 @@ func (siyuan *SiYuan) requestScopeKeyUploadToken(key string, overwrite bool) (ke
 
 	token := siyuan.Conf.Token
 	server := siyuan.Conf.Server
-	var result map[string]interface{}
+	var result siYuanResult[struct {
+		KeyToken   string `json:"keyToken"`
+		ScopeToken string `json:"scopeToken"`
+	}]
 	req := httpclient.NewCloudRequest30s().SetContext(siyuan.Context()).SetSuccessResult(&result)
 	req.SetBody(map[string]interface{}{
 		"token":     token,
@@ -795,9 +644,12 @@ func (siyuan *SiYuan) requestScopeKeyUploadToken(key string, overwrite bool) (ke
 		return
 	}
 
-	code := result["code"].(float64)
+	if result.Code == nil {
+		return "", "", ErrCloudCheckFailed
+	}
+	code := *result.Code
 	if 0 != code {
-		msg := result["msg"].(string)
+		msg := result.Msg
 		err = fmt.Errorf("request repo upload token failed: %s", msg)
 		switch code {
 		case 1:
@@ -810,9 +662,10 @@ func (siyuan *SiYuan) requestScopeKeyUploadToken(key string, overwrite bool) (ke
 		return
 	}
 
-	resultData := result["data"].(map[string]interface{})
-	keyToken = resultData["keyToken"].(string)
-	scopeToken = resultData["scopeToken"].(string)
+	if result.Data == nil || result.Data.KeyToken == "" || result.Data.ScopeToken == "" {
+		return "", "", ErrCloudCheckFailed
+	}
+	keyToken, scopeToken = result.Data.KeyToken, result.Data.ScopeToken
 	expired := now + 1000*60*60*24 - 60*1000
 	uploadTokenMapLock.Lock()
 	keyUploadTokenMap[key] = &UploadToken{

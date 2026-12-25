@@ -228,3 +228,46 @@ func TestWebDAVSyncRepairsIncompleteStoredObject(t *testing.T) {
 	}
 	requireSyncText(t, reader, name, content)
 }
+
+func TestWebDAVMissingPublishedData(t *testing.T) {
+	for _, dir := range []string{"indexes", "objects"} {
+		t.Run(dir, func(t *testing.T) {
+			handler := &webdavserver.Handler{FileSystem: webdavserver.NewMemFS(), LockSystem: webdavserver.NewMemLS()}
+			var drop atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/"+dir+"/") && drop.CompareAndSwap(true, false) {
+					w.WriteHeader(http.StatusCreated)
+					return
+				}
+				handler.ServeHTTP(w, r)
+			}))
+			defer server.Close()
+			root := t.TempDir()
+			repo := newAssetTestRepo(t, root, filepath.Join(root, "unused"), "writer", false)
+			repo.cloud = cloud.NewWebDAV(&cloud.BaseCloud{Conf: &cloud.Conf{
+				Dir: "main", RepoPath: repo.Path, AvailableSize: 1 << 30, WebDAV: &cloud.ConfWebDAV{ConcurrentReqs: 2},
+			}}, gowebdav.NewClient(server.URL, "", ""))
+			syncAssetTestRepo(t, repo)
+			first := requireSyncBaseline(t, repo)
+			writeAssetTestFile(t, repo, "/added.txt", "another version", 91)
+			next, err := repo.Index("next", true, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			drop.Store(true)
+			if _, err = repo.SyncUpload(nil); !errors.Is(err, cloud.ErrCloudCheckFailed) || drop.Load() {
+				t.Fatalf("unconfirmed snapshot accepted: %v", err)
+			}
+			head, err := repo.cloud.DownloadObject(cloudLatestRef)
+			if err != nil || string(head) != first.ID || requireSyncBaseline(t, repo).ID != first.ID {
+				t.Fatalf("incomplete snapshot became visible: %q %v", head, err)
+			}
+			if _, err = repo.SyncUpload(nil); err != nil {
+				t.Fatal(err)
+			}
+			if head, err = repo.cloud.DownloadObject(cloudLatestRef); err != nil || string(head) != next.ID {
+				t.Fatalf("retry did not publish snapshot: %q %v", head, err)
+			}
+		})
+	}
+}

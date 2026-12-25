@@ -22,13 +22,13 @@ type syncPublishCloud struct {
 	beforeIndex func() error
 }
 
-func (backend *syncPublishCloud) UploadObject(key string, overwrite bool) (int64, error) {
+func (backend *syncPublishCloud) UploadBytes(key string, data []byte, overwrite bool) (int64, error) {
 	if strings.HasPrefix(key, "indexes/") {
 		if err := backend.beforeIndex(); err != nil {
 			return 0, err
 		}
 	}
-	return backend.Cloud.UploadObject(key, overwrite)
+	return backend.Cloud.UploadBytes(key, data, overwrite)
 }
 
 func TestSyncRejectsStaleSnapshotAndKeepsBothEdits(t *testing.T) {
@@ -188,8 +188,9 @@ func TestSyncPublishS3ChecksVersionBeforeUpdatingAuxiliaryRefs(t *testing.T) {
 			oldHead, newHead := strings.Repeat("a", 40), strings.Repeat("b", 40)
 			head, etag := oldHead, oldETag
 			var mu sync.Mutex
-			var lockData []byte
+			backend := &syncUploadS3{objects: map[string][]byte{}, puts: map[string]int{}}
 			var guardedWrites, directWrites, auxiliaries int
+
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				mu.Lock()
 				defer mu.Unlock()
@@ -199,20 +200,6 @@ func TestSyncPublishS3ChecksVersionBeforeUpdatingAuxiliaryRefs(t *testing.T) {
 				}
 				key := strings.TrimPrefix(r.URL.Path, "/bucket/repo/")
 				switch key {
-				case lockSyncKey:
-					switch r.Method {
-					case http.MethodGet:
-						if lockData == nil {
-							writeSyncS3Error(w, http.StatusNotFound, "NoSuchKey")
-						} else {
-							_, _ = w.Write(lockData)
-						}
-					case http.MethodPut:
-						lockData, _ = io.ReadAll(r.Body)
-					case http.MethodDelete:
-						lockData = nil
-						w.WriteHeader(http.StatusNoContent)
-					}
 				case cloudLatestRef:
 					if r.Method == http.MethodGet {
 						w.Header().Set("ETag", etag)
@@ -235,11 +222,10 @@ func TestSyncPublishS3ChecksVersionBeforeUpdatingAuxiliaryRefs(t *testing.T) {
 					}
 					writeSyncS3Error(w, status, tc.code)
 				default:
-					if r.Method == http.MethodGet {
-						writeSyncS3Error(w, http.StatusNotFound, "NoSuchKey")
-					} else if r.Method == http.MethodPut && (strings.HasPrefix(key, cloudLatestRef+"-") || key == "indexes-v2.json") {
+					if r.Method == http.MethodPut && (strings.HasPrefix(key, cloudLatestRef+"-") || key == cloudHistoryKey) {
 						auxiliaries++
 					}
+					backend.ServeHTTP(w, r)
 				}
 			}))
 			defer server.Close()
@@ -404,4 +390,449 @@ func writeSyncS3Error(w http.ResponseWriter, status int, code string) {
 	w.Header().Set("Content-Type", "application/xml")
 	w.WriteHeader(status)
 	_, _ = fmt.Fprintf(w, "<Error><Code>%s</Code><Message>test</Message></Error>", code)
+}
+
+func TestS3SyncPublicationConfirmsStoredMetadata(t *testing.T) {
+	for _, drop := range []string{"index", "latest", "latest retry"} {
+		t.Run(drop, func(t *testing.T) {
+			backend := &syncUploadS3{objects: map[string][]byte{}, puts: map[string]int{}}
+			var mu sync.Mutex
+			var writes int
+			var inject bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				key := strings.TrimPrefix(req.URL.Path, "/bucket/repo/")
+				if inject && req.Method == http.MethodPut &&
+					((drop == "index" && strings.HasPrefix(key, "indexes/")) || (drop != "index" && key == cloudLatestRef)) {
+					writes++
+					_, _ = io.Copy(io.Discard, req.Body)
+					if drop == "latest retry" && writes == 1 {
+						writeSyncS3Error(w, http.StatusConflict, "OperationAborted")
+						return
+					}
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				backend.ServeHTTP(w, req)
+			}))
+			defer server.Close()
+			repo := newSyncUploadS3Repo(t, t.TempDir(), "writer", server, false)
+			syncPublishClient(t, repo)
+			previous := requireSyncBaseline(t, repo)
+			writeAssetTestFile(t, repo, "/changed.txt", "not published", 91)
+			if _, err := repo.Index("changed", true, nil); err != nil {
+				t.Fatal(err)
+			}
+			mu.Lock()
+			inject = true
+			history := string(backend.objects["repo/indexes-v2.json"])
+			mu.Unlock()
+			_, _, err := repo.Sync(nil)
+			mu.Lock()
+			inject = false
+			head := string(backend.objects["repo/"+cloudLatestRef])
+			changed := history != string(backend.objects["repo/indexes-v2.json"])
+			mu.Unlock()
+			base := requireSyncBaseline(t, repo)
+			if writes == 0 || err == nil || head != previous.ID || base.ID != previous.ID || changed {
+				t.Fatalf("dropped %s: writes=%d err=%v headChanged=%t baseChanged=%t historyChanged=%t", drop, writes, err,
+					head != previous.ID, base.ID != previous.ID, changed)
+			}
+			if _, _, err = repo.Sync(nil); err != nil {
+				t.Fatal(err)
+			}
+			latest := requireSyncBaseline(t, repo)
+			mu.Lock()
+			defer mu.Unlock()
+			if latest.ID == previous.ID || string(backend.objects["repo/"+cloudLatestRef]) != latest.ID || len(backend.objects["repo/indexes/"+latest.ID]) == 0 {
+				t.Fatal("retry did not publish a readable index")
+			}
+		})
+	}
+}
+
+type publishedMetadataCloud struct {
+	cloud.Cloud
+	version, current, body string
+	length                 int64
+	unchanged              bool
+	conditional, downloads int
+}
+
+func (c *publishedMetadataCloud) UploadBytesWithVersion(string, []byte, bool) (int64, string, error) {
+	return c.length, c.version, nil
+}
+
+func (c *publishedMetadataCloud) DownloadObjectIfChanged(_ string, tag string) ([]byte, string, bool, error) {
+	c.conditional++
+	if tag != c.version {
+		return nil, "", false, cloud.ErrCloudCheckFailed
+	}
+	if c.unchanged {
+		return nil, c.current, true, nil
+	}
+	return []byte(c.body), c.current, false, nil
+}
+
+func (c *publishedMetadataCloud) DownloadObject(string) ([]byte, error) {
+	c.downloads++
+	return []byte(c.body), nil
+}
+
+func TestUploadMetadataConfirmation(t *testing.T) {
+	const v = "\"version\""
+	for _, tc := range []struct {
+		name                            string
+		version, current, body          string
+		length                          int64
+		unchanged, conditional, success bool
+	}{
+		{"same version", v, v, "", 4, true, true, true},
+		{"unconfirmed version", v, "", "", 4, true, true, false},
+		{"changed response", v, "", "old!", 4, false, true, false},
+		{"unchanged contents", v, "", "data", 4, false, true, true},
+		{"no version", "", "", "data", 4, false, false, true},
+		{"weak version", "W/" + v, "", "old!", 4, false, false, false},
+		{"not created", v, v, "old!", 0, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			storage := &publishedMetadataCloud{
+				version: tc.version, current: tc.current, body: tc.body, length: tc.length, unchanged: tc.unchanged,
+			}
+			repo := &Repo{cloud: storage}
+			stat := &TrafficStat{}
+			err := repo.uploadMetadata("check/indexes/example", []byte("data"), stat, nil)
+			if (err == nil) != tc.success || (err != nil && !errors.Is(err, cloud.ErrCloudCheckFailed)) {
+				t.Fatalf("metadata confirmation failed: %v", err)
+			}
+			if storage.conditional+storage.downloads != 1 || (storage.conditional == 1) != tc.conditional {
+				t.Fatalf("unexpected confirmation requests: %+v", storage)
+			}
+			if stat.APIGet != 1 || stat.APIPut != 1 || stat.DownloadBytes != int64(len(tc.body)) {
+				t.Fatalf("unexpected traffic: %+v", stat)
+			}
+		})
+	}
+}
+
+func TestSyncRejectsStaleReadWithMatchingSequence(t *testing.T) {
+	backend := &syncUploadS3{objects: map[string][]byte{}, puts: map[string]int{}}
+	var mu sync.Mutex
+	var previous cloudSyncRef
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if previous.exists && req.Method == http.MethodGet && req.URL.Path == "/bucket/repo/refs/latest" {
+			w.Header().Set("ETag", previous.etag)
+			_, _ = io.WriteString(w, previous.id)
+			return
+		}
+		backend.ServeHTTP(w, req)
+	}))
+	defer server.Close()
+	repo := newSyncUploadS3Repo(t, t.TempDir(), "writer", server, false)
+	syncPublishClient(t, repo)
+	if err := repo.tryLockCloud(repo.DeviceID, nil); err != nil {
+		t.Fatal(err)
+	}
+	defer repo.unlockCloud(nil)
+	base := cloudSyncBase{}
+	if _, _, err := repo.downloadCloudLatest0(nil, cloudIndexVerified, &base); err != nil {
+		t.Fatal(err)
+	}
+	if !base.ref.exists || base.ref.id != base.sequence.id || base.sequence.latestETag == "" {
+		t.Fatal("missing initial sequence")
+	}
+
+	// 另一端已发布主引用，尚未来得及更新序号。缓存的 GET 仍与旧序号相符，只有列表里的版本更新了。
+	mu.Lock()
+	previous = base.ref
+	backend.objects["repo/refs/latest"] = []byte(strings.Repeat("f", 40))
+	mu.Unlock()
+	if latest, err := repo.GetCloudLatest(nil); !errors.Is(err, ErrCloudSyncChanged) || latest != nil {
+		t.Errorf("accepted stale reference during download: %v", err)
+	}
+	if err := repo.checkCloudSyncBase(base, nil, "before-publish"); !errors.Is(err, ErrCloudSyncChanged) {
+		t.Errorf("accepted stale reference before publication: %v", err)
+	}
+}
+
+func TestListedCloudVersions(t *testing.T) {
+	s3 := &Repo{cloud: &cloud.S3{}}
+	siyuan := &Repo{cloud: &cloud.SiYuan{}}
+	for _, tt := range []struct {
+		listed         string
+		got            string
+		s3Mismatch     bool
+		siyuanMismatch bool
+	}{
+		{"hash", "\"hash\"", false, false},
+		{"\"hash\"", "hash", false, false},
+		{"hash", "\"hash.gz\"", true, false},
+		{"new", "\"old\"", true, true},
+		{"new", "\"old.gz\"", true, true},
+		{"W/\"old\"", "\"new\"", false, false},
+		{"", "\"new\"", false, false},
+		{"hash", "", false, false},
+	} {
+		if s3.cloudVersionMismatch(tt.listed, tt.got) != tt.s3Mismatch || siyuan.cloudVersionMismatch(tt.listed, tt.got) != tt.siyuanMismatch {
+			t.Errorf("unexpected version comparison: listed=%q got=%q", tt.listed, tt.got)
+		}
+	}
+}
+
+type movingMetadataSource struct {
+	cloud.Cloud
+	key     string
+	changed bool
+}
+
+// 模拟上传前本机同一路径被另一写入者等长改写。改变磁盘文件，不改变调用方已验证的内存数据。
+func (c *movingMetadataSource) changeSource(key string) error {
+	if key != c.key {
+		return nil
+	}
+	file := filepath.Join(c.GetConf().RepoPath, key)
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return err
+	}
+	c.changed = true
+	return os.WriteFile(file, bytes.Repeat([]byte("0"), len(data)), 0644)
+}
+
+func (c *movingMetadataSource) UploadObject(key string, overwrite bool) (int64, error) {
+	if err := c.changeSource(key); err != nil {
+		return 0, err
+	}
+	return c.Cloud.UploadObject(key, overwrite)
+}
+
+func (c *movingMetadataSource) UploadBytes(key string, data []byte, overwrite bool) (int64, error) {
+	if err := c.changeSource(key); err != nil {
+		return 0, err
+	}
+	return c.Cloud.UploadBytes(key, data, overwrite)
+}
+
+func TestSyncPublishesOnlyValidatedMetadata(t *testing.T) {
+	for _, mode := range []string{"backup", "index", "latest", "history"} {
+		t.Run(mode, func(t *testing.T) {
+			repo, prior, backend := newUploadTagIndexTestRepo(t)
+			writeAssetTestFile(t, repo, "/added.txt", "next snapshot", 32)
+			next, err := repo.Index("next", true, nil)
+			if err != nil || next.ID == prior.ID {
+				t.Fatalf("missing local change: %v", err)
+			}
+			key := "indexes/" + next.ID
+			switch mode {
+			case "latest":
+				key = cloudLatestRef
+			case "history":
+				key = "indexes-v2.json"
+			case "backup":
+				if err = repo.AddTag(next.ID, "reserved"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c := &movingMetadataSource{Cloud: backend, key: key}
+			repo.cloud = c
+			ref := cloudLatestRef
+			if mode == "backup" {
+				ref = "refs/tags/reserved"
+				_, _, _, err = repo.UploadTagIndex("reserved", next.ID, nil)
+			} else {
+				_, err = repo.SyncUpload(nil)
+			}
+			if err != nil {
+				t.Errorf("upload: %v", err)
+			}
+			if !c.changed {
+				t.Fatal("source did not change during publication")
+			}
+			got, readErr := backend.DownloadObject(ref)
+			if readErr != nil || string(got) != next.ID {
+				t.Errorf("wrong cloud reference: %q %v", got, readErr)
+			}
+			_, stored, readErr := repo.downloadCloudIndex(next.ID, nil)
+			if readErr != nil || !sameSyncManifest(stored, next) {
+				t.Errorf("invalid published snapshot: %v", readErr)
+			}
+			if mode == "history" {
+				logs, _, _, readErr := repo.GetCloudRepoLogs(1)
+				if readErr != nil || len(logs) != 2 {
+					t.Errorf("invalid history: logs=%d err=%v", len(logs), readErr)
+				}
+			}
+		})
+	}
+}
+
+func TestSyncConfirmsUploadedObjects(t *testing.T) {
+	for _, fault := range []string{"missing chunk", "missing file", "truncated", "changed version"} {
+		t.Run(fault, func(t *testing.T) {
+			backend := &syncUploadS3{objects: map[string][]byte{}, puts: map[string]int{}}
+			var mu sync.Mutex
+			var target string
+			var hit bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				backend.ServeHTTP(w, r)
+				if target != "" && r.URL.Path == "/bucket/"+target && r.Method == http.MethodPut {
+					hit = true
+					backend.mu.Lock()
+					defer backend.mu.Unlock()
+					switch fault {
+					case "truncated":
+						data := backend.objects[target]
+						backend.objects[target] = data[:len(data)-1]
+					case "changed version":
+						backend.objects[target][0] ^= 1
+					default:
+						delete(backend.objects, target)
+					}
+				}
+			}))
+			defer server.Close()
+			repo := newSyncUploadS3Repo(t, t.TempDir(), "writer", server, false)
+			syncPublishClient(t, repo)
+			previous := requireSyncBaseline(t, repo)
+			file := indexSyncUploadFile(t, repo, "/new.txt", "newly uploaded", 33)
+			id := file.Chunks[0]
+			if fault == "missing file" {
+				id = file.ID
+			}
+			key, err := objectKey(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mu.Lock()
+			target = "repo/" + key
+			oldHistory := string(backend.objects["repo/indexes-v2.json"])
+			mu.Unlock()
+			_, _, err = repo.Sync(nil)
+			mu.Lock()
+			target = ""
+			historyChanged := oldHistory != string(backend.objects["repo/indexes-v2.json"])
+			headChanged := string(backend.objects["repo/"+cloudLatestRef]) != previous.ID
+			mu.Unlock()
+			if !hit || !errors.Is(err, cloud.ErrCloudCheckFailed) || historyChanged || headChanged || requireSyncBaseline(t, repo).ID != previous.ID {
+				t.Fatalf("incomplete or changed data: injected=%t err=%v historyChanged=%t headChanged=%t", hit, err, historyChanged, headChanged)
+			}
+			if _, _, err = repo.Sync(nil); err != nil {
+				t.Fatal(err)
+			}
+			if requireSyncBaseline(t, repo).ID == previous.ID {
+				t.Fatal("retry did not publish")
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(backend.objects["repo/"+key]) == 0 {
+				t.Fatal("retry did not restore the object")
+			}
+		})
+	}
+}
+
+func TestSyncPreservesCloudHistoryDuringPublication(t *testing.T) {
+	for _, fault := range []string{"lease changed", "another version", "unsupported conflict", "false missing", "lost write", "unsupported", "success"} {
+		t.Run(fault, func(t *testing.T) {
+			const history = "repo/indexes-v2.json"
+			backend := &syncUploadS3{objects: map[string][]byte{}, puts: map[string]int{}}
+			var mu sync.Mutex
+			var inject, hit bool
+			var competing []byte
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				if !inject || hit || r.URL.Path != "/bucket/"+history {
+					backend.ServeHTTP(w, r)
+					return
+				}
+				if r.Method == http.MethodGet && fault == "false missing" {
+					hit = true
+					writeSyncS3Error(w, http.StatusNotFound, "NoSuchKey")
+					return
+				}
+				if r.Method == http.MethodPut {
+					hit = true
+					switch fault {
+					case "another version":
+						backend.objects[history] = competing
+					case "unsupported", "unsupported conflict":
+						if fault == "unsupported conflict" {
+							backend.objects[history] = competing
+						}
+						writeSyncS3Error(w, http.StatusNotImplemented, "NotImplemented")
+						return
+					case "lost write":
+						_, _ = io.Copy(io.Discard, r.Body)
+						w.WriteHeader(http.StatusOK)
+						return
+					}
+				}
+				backend.ServeHTTP(w, r)
+				if r.Method == http.MethodGet && fault == "lease changed" {
+					hit = true
+					backend.objects["repo/"+lockSyncKey] = []byte(fmt.Sprintf("{\"deviceID\":\"other\",\"time\":%d}", time.Now().UnixMilli()))
+				}
+			}))
+			defer server.Close()
+			repo := newSyncUploadS3Repo(t, t.TempDir(), "writer", server, false)
+			syncPublishClient(t, repo)
+			first := requireSyncBaseline(t, repo)
+			indexSyncUploadFile(t, repo, "/new.txt", "new data", 33)
+			next, err := repo.Latest()
+			if err != nil || next.ID == first.ID {
+				t.Fatalf("missing new snapshot: %v", err)
+			}
+			mu.Lock()
+			original := bytes.Clone(backend.objects[history])
+			competing = repo.store.compressEncoder.EncodeAll([]byte(fmt.Sprintf("{\"indexes\":[{\"id\":\"%s\",\"systemName\":\"other\"}]}", first.ID)), nil)
+			inject = true
+			mu.Unlock()
+			_, _, err = repo.Sync(nil)
+			mu.Lock()
+			inject = false
+			got := bytes.Clone(backend.objects[history])
+			head := string(backend.objects["repo/"+cloudLatestRef])
+			mu.Unlock()
+			if !hit || head != next.ID || requireSyncBaseline(t, repo).ID != next.ID {
+				t.Fatalf("expected the primary reference to remain committed: hit=%t err=%v", hit, err)
+			}
+			if fault == "success" || fault == "unsupported" {
+				if err != nil || bytes.Equal(got, original) {
+					t.Fatalf("could not publish history: %v", err)
+				}
+				return
+			}
+			want := original
+			if fault == "another version" || fault == "unsupported conflict" {
+				want = competing
+			}
+			if !errors.Is(err, ErrCloudSyncChanged) || !bytes.Equal(got, want) {
+				t.Fatalf("history publication error=%v existing history changed=%t", err, !bytes.Equal(got, want))
+			}
+			if fault == "lease changed" {
+				return
+			}
+			mu.Lock()
+			headWrites := backend.puts["repo/"+cloudLatestRef]
+			mu.Unlock()
+			if _, err = repo.SyncUpload(nil); err != nil {
+				t.Fatal(err)
+			}
+			snapshots, _, total, err := repo.cloud.GetIndexes(1)
+			if err != nil || total != 2 || len(snapshots) != 2 || snapshots[0].ID != next.ID || snapshots[1].ID != first.ID {
+				t.Fatalf("manual verification did not restore the history entry: count=%d err=%v", total, err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if backend.puts["repo/"+cloudLatestRef] != headWrites {
+				t.Fatal("manual verification republished the primary reference")
+			}
+		})
+	}
 }

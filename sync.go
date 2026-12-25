@@ -17,6 +17,7 @@
 package dejavu
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"maps"
@@ -367,7 +368,6 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 	}
 	cloudLatestFiles, latestSyncFiles = downloadPaths.files, baseDownloadPaths.files
 
-	nowStr := mergeResult.Time.Format("2006-01-02-150405")
 	cloudMergeFiles := cloudLatestFiles
 	if "" == cloudLatest.ID {
 		// 云端仓库尚未初始化时使用当前本地版本，避免将缺失的云端 latest 误判为云端删除。
@@ -523,36 +523,8 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 	if err = repo.archiveDiscardedDownloadPaths(downloadPaths.discarded, mergeResult, context); err != nil {
 		return err
 	}
-	if 0 < len(historyFiles) {
-		temp := filepath.Join(repo.TempPath, "repo", "sync", "conflicts", nowStr)
-		for i, file := range historyFiles {
-			if repo.assetDownloads != nil {
-				if err = repo.ensureFileChunks(file, context); err != nil {
-					return
-				}
-			}
-			var checkoutTmp *entity.File
-			checkoutTmp, err = repo.store.GetFile(file.ID)
-			if nil != err {
-				logging.LogErrorf("get file failed: %s", err)
-				return
-			}
-
-			err = repo.checkoutFile(checkoutTmp, temp, i+1, len(historyFiles), context)
-			if nil != err {
-				logging.LogErrorf("checkout file failed: %s", err)
-				return
-			}
-
-			absPath := filepath.Join(temp, checkoutTmp.Path)
-			err = repo.genSyncHistory(nowStr, file.Path, absPath)
-			if nil != err {
-				logging.LogErrorf("generate sync history failed: %s", err)
-				err = ErrCloudGenerateConflictHistory
-				return
-			}
-			mergeResult.HistoryPaths = append(mergeResult.HistoryPaths, file.Path)
-		}
+	if err = repo.archiveSyncConflicts(historyFiles, mergeResult, context); err != nil {
+		return
 	}
 
 	if len(legacyTimes) != 0 {
@@ -907,31 +879,25 @@ func (repo *Repo) updateCloudIndexes(latest *entity.Index, trafficStat *TrafficS
 	if len(files) == 0 {
 		return ErrEmptyIndex
 	}
-	checkIndex := &entity.CheckIndex{ID: util.RandHash(), IndexID: latest.ID}
-	for _, file := range files {
-		checkIndex.Files = append(checkIndex.Files, &entity.CheckIndexFile{ID: file.ID, Chunks: file.Chunks})
-	}
+	checkIndex := newCloudCheckIndex(latest.ID, files)
 
 	// 更新本地 latest 的关联的 checkIndexID，后续会将本地 latest 上传到云端
 	latest.CheckIndexID = checkIndex.ID
-	if err = repo.store.PutIndex(latest); nil != err {
+	encoded, err := repo.store.putIndex(latest)
+	if err != nil {
 		logging.LogErrorf("put index failed: %s", err)
 		return
 	}
 
 	// 校验索引与数据索引可先上传，只有成功发布主引用后才更新可见的辅助引用。
-	if err = repo.updateCloudCheckIndex(checkIndex, context); err != nil {
+	if err = repo.updateCloudCheckIndex(checkIndex, trafficStat, context); err != nil {
 		return
 	}
-	length, err := repo.uploadIndex(latest, context)
-	if err != nil {
+	if err = repo.uploadIndex(latest, encoded, trafficStat, context); err != nil {
 		return err
 	}
-	trafficStat.UploadFileCount++
-	trafficStat.UploadBytes += length
-	trafficStat.APIPut++
 
-	length, err = repo.publishCloudSyncRef(base, latest.ID, local == latest, context)
+	length, err := repo.publishCloudSyncRef(base, latest.ID, context)
 	if err != nil {
 		if errors.Is(err, ErrSiYuanSyncPublishPending) {
 			if saveErr := repo.savePendingSiYuanPublication(base, latest.ID, local.ID); saveErr != nil {
@@ -990,22 +956,21 @@ func (repo *Repo) updateCloudIndexes(latest *entity.Index, trafficStat *TrafficS
 	go func() {
 		defer waitGroup.Done()
 
-		downloadBytes, uploadBytes, uploadErr := repo.updateCloudIndexesV2(latest, context)
+		stats := &TrafficStat{}
+		uploadErr := repo.updateCloudIndexesV2(latest, stats, context)
 		if nil != uploadErr {
 			logging.LogErrorf("update cloud indexes failed: %s", uploadErr)
 			errLock.Lock()
 			errs = append(errs, uploadErr)
 			errLock.Unlock()
-			return
 		}
-
 		trafficStat.m.Lock()
-		trafficStat.DownloadFileCount++
-		trafficStat.DownloadBytes += downloadBytes
-		trafficStat.UploadFileCount++
-		trafficStat.UploadBytes += uploadBytes
-		trafficStat.APIGet++
-		trafficStat.APIPut++
+		trafficStat.DownloadFileCount += stats.DownloadFileCount
+		trafficStat.DownloadBytes += stats.DownloadBytes
+		trafficStat.UploadFileCount += stats.UploadFileCount
+		trafficStat.UploadBytes += stats.UploadBytes
+		trafficStat.APIGet += stats.APIGet
+		trafficStat.APIPut += stats.APIPut
 		trafficStat.m.Unlock()
 	}()
 
@@ -1125,6 +1090,7 @@ func (repo *Repo) downloadCloudChunksPut(chunkIDs []string, context map[string]i
 		chunkID := arg.(string)
 		count.Add(1)
 		var length int64
+		var downloaded downloadedObject
 		var chunk *entity.Chunk
 		var dccErr error
 		if peerChunks[chunkID] {
@@ -1143,10 +1109,10 @@ func (repo *Repo) downloadCloudChunksPut(chunkIDs []string, context map[string]i
 		if nil == chunk {
 			cloudSemaphore <- struct{}{}
 			cloudCount.Add(1)
-			length, chunk, dccErr = repo.downloadCloudChunk(chunkID, int(count.Load()), total, context)
+			downloaded, chunk, dccErr = repo.downloadCloudChunk(chunkID, int(count.Load()), total, context)
 			<-cloudSemaphore
 			if nil == dccErr {
-				cloudBytes.Add(length)
+				cloudBytes.Add(int64(len(downloaded.decoded)))
 			}
 		}
 		if nil != dccErr {
@@ -1157,7 +1123,7 @@ func (repo *Repo) downloadCloudChunksPut(chunkIDs []string, context map[string]i
 			downloadErrLock.Unlock()
 			return
 		}
-		if pcErr := repo.store.PutChunk(chunk); nil != pcErr {
+		if pcErr := repo.store.putChunk(chunk, downloaded.encoded); nil != pcErr {
 			downloadErrLock.Lock()
 			if nil == downloadErr {
 				downloadErr = pcErr
@@ -1253,6 +1219,7 @@ func (repo *Repo) downloadCloudFilesPut(fileIDs []string, context map[string]int
 		fileID := arg.(string)
 		count.Add(1)
 		var length int64
+		var downloaded downloadedObject
 		var file *entity.File
 		var dcfErr error
 		if peerFiles[fileID] {
@@ -1271,10 +1238,10 @@ func (repo *Repo) downloadCloudFilesPut(fileIDs []string, context map[string]int
 		fromCloud := file == nil
 		if fromCloud {
 			cloudSemaphore <- struct{}{}
-			length, file, dcfErr = repo.downloadCloudFile(fileID, int(count.Load()), total, context)
+			downloaded, file, dcfErr = repo.downloadCloudFile(fileID, int(count.Load()), total, context)
 			<-cloudSemaphore
 			if nil == dcfErr {
-				cloudBytes.Add(length)
+				cloudBytes.Add(int64(len(downloaded.decoded)))
 			}
 		}
 		if nil != dcfErr {
@@ -1285,7 +1252,7 @@ func (repo *Repo) downloadCloudFilesPut(fileIDs []string, context map[string]int
 			downloadErrLock.Unlock()
 			return
 		}
-		if pfErr := repo.store.PutFile(file); nil != pfErr {
+		if pfErr := repo.store.putFile(file, downloaded.encoded); nil != pfErr {
 			downloadErrLock.Lock()
 			if nil == downloadErr {
 				downloadErr = pfErr
@@ -1337,25 +1304,23 @@ func (repo *Repo) downloadCloudFilesPut(fileIDs []string, context map[string]int
 	return
 }
 
-func (repo *Repo) updateCloudRef(ref, id string, context map[string]interface{}) (uploadBytes int64, err error) {
-	eventbus.Publish(eventbus.EvtCloudBeforeUploadRef, context, ref)
-	// 只发布本轮已经上传并校验过的快照 ID，不在上传末尾重新读取可变标签。
-	length, err := repo.cloud.UploadBytes(ref, []byte(id), true)
-	if nil != err {
-		return
-	}
-	uploadBytes += length
-	logging.LogInfof("uploaded cloud ref [%s, id=%s]", ref, id)
-	return
+// 只缓存最近一个仓库的健康结果。读取或修复失败不占用下次重试机会，切换账号、工作空间和目录后重新检查。
+type healthyReport struct {
+	workspace, user, server, dir string
+	checked                      time.Time
 }
 
-var uploadedCloudMissingObjects = false
+var lastHealthyReport atomic.Pointer[healthyReport]
 
 func (repo *Repo) uploadCloudMissingObjects(trafficStat *TrafficStat, context map[string]interface{}) {
-	if !repo.isCloudSiYuan() || uploadedCloudMissingObjects {
+	if !repo.isCloudSiYuan() {
 		return
 	}
-	uploadedCloudMissingObjects = true
+	conf := repo.cloud.GetConf()
+	if last := lastHealthyReport.Load(); last != nil && last.workspace == repo.Path && last.user == conf.UserID && last.server == conf.Server && last.dir == conf.Dir && time.Since(last.checked) < time.Hour {
+		return
+	}
+	scope := &healthyReport{workspace: repo.Path, user: conf.UserID, server: conf.Server, dir: conf.Dir, checked: time.Now()}
 
 	defer eventbus.Publish(eventbus.EvtCloudAfterFixObjects, context)
 
@@ -1363,6 +1328,7 @@ func (repo *Repo) uploadCloudMissingObjects(trafficStat *TrafficStat, context ma
 	data, err := repo.cloud.DownloadObject(checkReportKey)
 	if nil != err {
 		if errors.Is(err, cloud.ErrCloudObjectNotFound) {
+			lastHealthyReport.Store(scope)
 			return
 		}
 
@@ -1388,13 +1354,20 @@ func (repo *Repo) uploadCloudMissingObjects(trafficStat *TrafficStat, context ma
 	}
 
 	if 1 > len(checkReport.MissingObjects) {
+		lastHealthyReport.Store(scope)
 		return
 	}
 
 	var missingObjects []string
 	stillMissingObjects := map[string]bool{}
 	for _, missingObject := range checkReport.MissingObjects {
-		logging.LogInfof("cloud missing object [%s]", missingObject)
+		if len(missingObject) != 41 || missingObject[2] != '/' || !util.IsValidID(missingObject[:2]+missingObject[3:]) {
+			logging.LogWarnf("invalid missing object in cloud check report")
+			return
+		}
+		if stillMissingObjects[missingObject] {
+			continue
+		}
 		stillMissingObjects[missingObject] = true
 
 		absFilePath := filepath.Join(repo.Path, "objects", missingObject)
@@ -1404,7 +1377,14 @@ func (repo *Repo) uploadCloudMissingObjects(trafficStat *TrafficStat, context ma
 		}
 		missingObjects = append(missingObjects, missingObject)
 	}
-	missingObjects = gulu.Str.RemoveDuplicatedElem(missingObjects)
+	if len(missingObjects) == 0 {
+		eventbus.Publish(eventbus.EvtCloudCorrupted)
+		return
+	}
+	if err = repo.checkCloudLease("before-repair-objects"); err != nil {
+		logging.LogWarnf("skip cloud repair after lease change: %s", err)
+		return
+	}
 	if err = repo.repairCloudObjects(missingObjects, stillMissingObjects, trafficStat, context); err != nil {
 		logging.LogWarnf("upload cloud missing objects failed: %s", err)
 		return
@@ -1438,8 +1418,21 @@ func (repo *Repo) uploadCloudMissingObjects(trafficStat *TrafficStat, context ma
 		return
 	}
 
-	if _, err = repo.cloud.UploadObject(checkReportKey, true); nil != err {
+	if err = repo.checkCloudLease("before-repair-report"); err != nil {
+		logging.LogWarnf("skip cloud check report after lease change: %s", err)
+		return
+	}
+	if _, err = repo.cloud.UploadBytes(checkReportKey, data, true); nil != err {
 		logging.LogErrorf("upload check report failed: %s", err)
+		return
+	}
+	trafficStat.m.Lock()
+	trafficStat.UploadFileCount++
+	trafficStat.UploadBytes += int64(len(data))
+	trafficStat.APIPut++
+	trafficStat.m.Unlock()
+	if len(checkReport.MissingObjects) == 0 {
+		lastHealthyReport.Store(scope)
 	}
 	return
 }
@@ -1450,7 +1443,8 @@ func (repo *Repo) repairCloudObjects(objects []string, missing map[string]bool, 
 	uploads.SetLimit(max(1, repo.cloud.GetConcurrentReqs()))
 	var failed atomic.Bool
 	var count atomic.Int32
-	for _, name := range objects {
+	receipts := make([]syncUploadReceipt, len(objects))
+	for i, name := range objects {
 		uploads.Go(func() error {
 			if failed.Load() {
 				return nil
@@ -1462,7 +1456,7 @@ func (repo *Repo) repairCloudObjects(objects []string, missing map[string]bool, 
 				failed.Store(true)
 				return errInvalidObjectID
 			}
-			length, err := repo.uploadCheckedObject(id, nil)
+			length, err := repo.uploadCheckedObject(id, nil, &receipts[i])
 			if err != nil {
 				failed.Store(true)
 				return fmt.Errorf("upload missing object [%s]: %w", key, err)
@@ -1476,10 +1470,28 @@ func (repo *Repo) repairCloudObjects(objects []string, missing map[string]bool, 
 			return nil
 		})
 	}
-	return uploads.Wait()
+	if err := uploads.Wait(); err != nil {
+		return err
+	}
+	// 修复与其他辅助索引并行，查询期间不持有流量统计锁。
+	confirmed := &TrafficStat{}
+	err := repo.confirmSyncUploads(receipts, confirmed)
+	traffic.m.Lock()
+	traffic.APIGet += confirmed.APIGet
+	traffic.DownloadBytes += confirmed.DownloadBytes
+	traffic.m.Unlock()
+	return err
 }
 
-func (repo *Repo) updateCloudCheckIndex(checkIndex *entity.CheckIndex, context map[string]interface{}) (err error) {
+func newCloudCheckIndex(id string, files []*entity.File) *entity.CheckIndex {
+	check := &entity.CheckIndex{ID: util.RandHash(), IndexID: id, Files: make([]*entity.CheckIndexFile, 0, len(files))}
+	for _, file := range files {
+		check.Files = append(check.Files, &entity.CheckIndexFile{ID: file.ID, Chunks: file.Chunks})
+	}
+	return check
+}
+
+func (repo *Repo) updateCloudCheckIndex(checkIndex *entity.CheckIndex, traffic *TrafficStat, context map[string]interface{}) (err error) {
 	if _, ok := repo.cloud.(*cloud.SiYuan); !ok {
 		// S3/WebDAV 不上传校验索引 S3/WebDAV data sync no longer uploads check index https://github.com/siyuan-note/siyuan/issues/10180
 		return
@@ -1506,33 +1518,30 @@ func (repo *Repo) updateCloudCheckIndex(checkIndex *entity.CheckIndex, context m
 		return
 	}
 
-	if _, err = repo.cloud.UploadObject("check/indexes/"+checkIndex.ID, false); nil != err {
-		logging.LogErrorf("upload check index failed: %s", err)
-		return
-	}
-	return
+	return repo.uploadMetadata("check/indexes/"+checkIndex.ID, data, traffic, nil)
 }
 
-func (repo *Repo) updateCloudIndexesV2(latest *entity.Index, context map[string]interface{}) (downloadBytes, uploadBytes int64, err error) {
+func (repo *Repo) updateCloudIndexesV2(latest *entity.Index, traffic *TrafficStat, context map[string]interface{}) (err error) {
 	eventbus.Publish(eventbus.EvtCloudBeforeUploadIndexes, context)
 
 	indexes := &cloud.Indexes{}
-	downloadBytes, err = repo.downloadCloudIndexData("indexes-v2.json", func(data []byte) error {
-		var parsed *cloud.Indexes
-		if parseErr := gulu.JSON.UnmarshalJSON(data, &parsed); nil != parseErr {
+	var prior cloudHistoryVersion
+	fetch := func(_ string) ([]byte, error) {
+		traffic.APIGet++
+		data, version, getErr := repo.readCloudHistory()
+		prior = version
+		return data, getErr
+	}
+	downloadBytes, err := readCloudIndexData(cloudHistoryKey, fetch, func(data []byte) error {
+		parsed, parseErr := cloud.DecodeIndexes(data)
+		if parseErr != nil {
 			return parseErr
-		}
-		if nil == parsed {
-			return errors.New("invalid cloud indexes list")
-		}
-		for _, index := range parsed.Indexes {
-			if nil == index {
-				return errors.New("invalid cloud indexes entry")
-			}
 		}
 		indexes = parsed
 		return nil
 	})
+	traffic.DownloadBytes += downloadBytes
+	traffic.DownloadFileCount++
 	if nil != err {
 		if !errors.Is(err, cloud.ErrCloudObjectNotFound) {
 			return
@@ -1568,47 +1577,94 @@ func (repo *Repo) updateCloudIndexesV2(latest *entity.Index, context map[string]
 			SystemOS:   latest.SystemOS,
 		},
 	}, indexes.Indexes...)
-	data, err := gulu.JSON.MarshalIndentJSON(indexes, "", "\t")
-	if nil != err {
-		logging.LogErrorf("marshal cloud indexes-v2.json failed: %s", err)
-		return
-	}
-
-	data = repo.store.compressEncoder.EncodeAll(data, nil)
-
-	if err = gulu.File.WriteFileSafer(filepath.Join(repo.Path, "indexes-v2.json"), data, 0644); nil != err {
-		logging.LogErrorf("write indexes-v2.json failed: %s", err)
-		return
-	}
-
-	length, err := repo.cloud.UploadObject("indexes-v2.json", true)
-	uploadBytes = length
-	return
+	return repo.writeCloudHistory(indexes, prior, traffic)
 }
 
-func (repo *Repo) uploadIndex(index *entity.Index, context map[string]interface{}) (uploadBytes int64, err error) {
+type versionedIndexWriter interface {
+	conditionalCloudReader
+	UploadBytesWithVersion(key string, data []byte, overwrite bool) (int64, string, error)
+}
+
+// 新索引和分块清单必须可读后才能发布引用。只有本次写入返回的强版本可用于条件回读。
+// 若存储不支持条件回读或没有返回版本，直接比对字节。零字节表示同名对象已存在，此时不能使用上传版本。
+func (repo *Repo) uploadMetadata(key string, encoded []byte, traffic *TrafficStat, existingIndex *entity.Index) error {
+	writer, versioned := repo.cloud.(versionedIndexWriter)
+	var length int64
+	var tag string
+	var err error
+	if versioned {
+		length, tag, err = writer.UploadBytesWithVersion(key, encoded, false)
+	} else {
+		length, err = repo.cloud.UploadBytes(key, encoded, false)
+	}
+	if err != nil {
+		return err
+	}
+	traffic.UploadFileCount++
+	traffic.UploadBytes += length
+	traffic.APIPut++
+	if _, local := repo.cloud.(*cloud.Local); local && length > 0 {
+		// 本地文件夹已将传入的字节刷盘，只有复用同名文件时才需要额外回读。
+		return nil
+	}
+	if length == 0 && existingIndex != nil {
+		// 中断后重试可能重新生成校验清单。同一快照允许备注和清单 ID 不同，但必须引用相同的文件。
+		return repo.checkUploadedIndex(existingIndex, traffic)
+	}
+	if length == 0 {
+		tag = ""
+	}
+	return repo.confirmUploadedMetadata(key, encoded, tag, traffic)
+}
+
+func (repo *Repo) confirmUploadedMetadata(key string, encoded []byte, tag string, traffic *TrafficStat) error {
+	traffic.APIGet++
+	var data []byte
+	var err error
+	if reader, ok := repo.cloud.(conditionalCloudReader); ok && strongMetadataETag(tag) != "" {
+		var current string
+		var unchanged bool
+		data, current, unchanged, err = reader.DownloadObjectIfChanged(key, tag)
+		if err == nil && unchanged {
+			if current != tag {
+				return cloud.ErrCloudCheckFailed
+			}
+			return nil
+		}
+	} else {
+		data, err = repo.cloud.DownloadObject(key)
+	}
+	if err != nil {
+		return fmt.Errorf("%w: confirm uploaded metadata %s: %w", cloud.ErrCloudCheckFailed, key, err)
+	}
+	traffic.DownloadBytes += int64(len(data))
+	if !bytes.Equal(data, encoded) {
+		return fmt.Errorf("%w: uploaded metadata readback mismatch %s", cloud.ErrCloudCheckFailed, key)
+	}
+	return nil
+}
+
+// 同步和备份均上传已验证的快照字节，不在发布时重新打开可能被改写的文件。
+func (repo *Repo) uploadIndex(index *entity.Index, encoded []byte, traffic *TrafficStat, context map[string]interface{}) error {
 	eventbus.Publish(eventbus.EvtCloudBeforeUploadIndex, context, index.ID)
-	length, err := repo.cloud.UploadObject(path.Join("indexes", index.ID), false)
-	if nil != err {
-		return
+	return repo.uploadMetadata("indexes/"+index.ID, encoded, traffic, index)
+}
+
+func (repo *Repo) checkUploadedIndex(index *entity.Index, traffic *TrafficStat) error {
+	n, existing, err := repo.downloadCloudIndex(index.ID, nil)
+	if err != nil {
+		return fmt.Errorf("%w: read uploaded index %s: %w", cloud.ErrCloudCheckFailed, index.ID, err)
 	}
-	if _, local := repo.cloud.(*cloud.Local); local && length == 0 {
-		// 本地文件系统不会覆盖同名索引。中断重试可以沿用原索引，但它必须引用同一份文件清单。
-		_, existing, readErr := repo.downloadCloudIndex(index.ID, context)
-		if readErr != nil {
-			return 0, fmt.Errorf("%w: read existing index %s: %w", cloud.ErrCloudCheckFailed, index.ID, readErr)
-		}
-		if !sameSyncManifest(index, existing) {
-			return 0, fmt.Errorf("%w: inconsistent existing index %s", cloud.ErrCloudCheckFailed, index.ID)
-		}
+	if !sameSyncManifest(index, existing) {
+		return fmt.Errorf("%w: inconsistent uploaded index %s", cloud.ErrCloudCheckFailed, index.ID)
 	}
-	uploadBytes += length
-	logging.LogInfof("uploaded index [%s]", index.String())
-	return
+	traffic.DownloadBytes += n
+	traffic.APIGet++
+	return nil
 }
 
 // 直接上传校验过的对象。修复报告没有文件记录，此时只能按对象 ID 验证分块或文件。
-func (repo *Repo) uploadCheckedObject(id string, expected *entity.File) (int64, error) {
+func (repo *Repo) uploadCheckedObject(id string, expected *entity.File, receipt *syncUploadReceipt) (int64, error) {
 	key, err := objectKey(id)
 	if err != nil {
 		return 0, err
@@ -1622,7 +1678,7 @@ func (repo *Repo) uploadCheckedObject(id string, expected *entity.File) (int64, 
 		return 0, err
 	}
 	if expected == nil && util.Hash(data) == id {
-		return repo.cloud.UploadBytes(key, encoded, false)
+		return repo.uploadEncodedObject(id, encoded, nil, receipt)
 	}
 	actual, err := decodeCloudFile(id, data)
 	if err != nil {
@@ -1633,14 +1689,16 @@ func (repo *Repo) uploadCheckedObject(id string, expected *entity.File) (int64, 
 		if actual.Updated != expected.Updated || !equalSyncFileVersion(actual, expected) {
 			return 0, fmt.Errorf("%w: snapshot file mismatch [%s]", ErrInconsistentIndexedFile, id)
 		}
+		// 回执可能保留到整批上传结束，复用已有记录，避免长期持有反序列化时生成的第二份分块列表。
+		actual = expected
 	} else if actual.Path == "" || actual.Size < 0 || len(actual.Chunks) == 0 ||
 		(actual.ContentID() != id && entity.NewFile(actual.Path, actual.Size, actual.Updated).ID != id) {
 		return 0, fmt.Errorf("%w: invalid repair file [%s]", ErrInconsistentIndexedFile, id)
 	}
-	return repo.cloud.UploadBytes(key, encoded, false)
+	return repo.uploadEncodedObject(id, encoded, actual, receipt)
 }
 
-func (repo *Repo) uploadFiles(upsertFiles []*entity.File, context map[string]interface{}) (uploadBytes int64, err error) {
+func (repo *Repo) uploadFiles(upsertFiles []*entity.File, receipts []syncUploadReceipt, context map[string]interface{}) (uploadBytes int64, err error) {
 	if 1 > len(upsertFiles) {
 		return
 	}
@@ -1665,8 +1723,9 @@ func (repo *Repo) uploadFiles(upsertFiles []*entity.File, context map[string]int
 		uploadErrLock.Unlock()
 
 		eventbus.Publish(eventbus.EvtCloudBeforeUploadFile, context, int(count.Add(1)), total)
-		file := arg.(*entity.File)
-		length, uoErr := repo.uploadCheckedObject(file.ID, file)
+		i := arg.(int)
+		file := upsertFiles[i]
+		length, uoErr := repo.uploadCheckedObject(file.ID, file, &receipts[i])
 		if nil != uoErr {
 			uploadErrLock.Lock()
 			if nil == uploadErr {
@@ -1682,9 +1741,9 @@ func (repo *Repo) uploadFiles(upsertFiles []*entity.File, context map[string]int
 	}
 
 	eventbus.Publish(eventbus.EvtCloudBeforeUploadFiles, context, total)
-	for _, upsertFile := range upsertFiles {
+	for i := range upsertFiles {
 		waitGroup.Add(1)
-		if err = p.Invoke(upsertFile); nil != err {
+		if err = p.Invoke(i); nil != err {
 			waitGroup.Done()
 			logging.LogErrorf("invoke failed: %s", err)
 			break
@@ -1702,7 +1761,7 @@ func (repo *Repo) uploadFiles(upsertFiles []*entity.File, context map[string]int
 	return
 }
 
-func (repo *Repo) uploadChunks(upsertChunkIDs []string, verified map[string]int64, context map[string]interface{}) (uploadBytes int64, err error) {
+func (repo *Repo) uploadChunks(upsertChunkIDs []string, verified map[string]int64, receipts []syncUploadReceipt, context map[string]interface{}) (uploadBytes int64, err error) {
 	if 1 > len(upsertChunkIDs) {
 		return
 	}
@@ -1724,7 +1783,8 @@ func (repo *Repo) uploadChunks(upsertChunkIDs []string, verified map[string]int6
 		}
 		uploadErrLock.Unlock()
 
-		upsertChunkID := arg.(string)
+		i := arg.(int)
+		upsertChunkID := upsertChunkIDs[i]
 		eventbus.Publish(eventbus.EvtCloudBeforeUploadChunk, context, int(count.Add(1)), total)
 		chunk, encoded, uoErr := repo.store.readChunk(upsertChunkID)
 		var length int64
@@ -1732,8 +1792,7 @@ func (repo *Repo) uploadChunks(upsertChunkIDs []string, verified map[string]int6
 			uploadErrLock.Lock()
 			verified[upsertChunkID] = int64(len(chunk.Data))
 			uploadErrLock.Unlock()
-			key, _ := objectKey(upsertChunkID)
-			length, uoErr = repo.cloud.UploadBytes(key, encoded, false)
+			length, uoErr = repo.uploadEncodedObject(upsertChunkID, encoded, nil, &receipts[i])
 		}
 		if nil != uoErr {
 			uploadErrLock.Lock()
@@ -1750,9 +1809,9 @@ func (repo *Repo) uploadChunks(upsertChunkIDs []string, verified map[string]int6
 	}
 
 	eventbus.Publish(eventbus.EvtCloudBeforeUploadChunks, context, total)
-	for _, upsertChunkID := range upsertChunkIDs {
+	for i := range upsertChunkIDs {
 		waitGroup.Add(1)
-		if err = p.Invoke(upsertChunkID); nil != err {
+		if err = p.Invoke(i); nil != err {
 			waitGroup.Done()
 			logging.LogErrorf("invoke failed: %s", err)
 			break
@@ -1868,7 +1927,7 @@ func (repo *Repo) uploadCloud(context map[string]interface{},
 		return nil, err
 	}
 	replacements := map[string]*entity.File{}
-	if err = repo.uploadSyncObjects(upserts, trafficStat, context, syncUploadOptions{cloudFiles: cloudFiles, replacements: replacements}); err != nil {
+	if err = repo.uploadSyncObjects(upserts, trafficStat, context, syncUploadOptions{cloudFiles: cloudFiles, replacements: replacements, initial: cloudLatest.ID == ""}); err != nil {
 		return nil, err
 	}
 	if len(replacements) != 0 {
@@ -1881,9 +1940,13 @@ func (repo *Repo) uploadCloud(context map[string]interface{},
 }
 
 type syncUploadOptions struct {
-	cloudFiles   []*entity.File
-	replacements map[string]*entity.File
-	backup       bool
+	initial        bool
+	legacyCreates  []string
+	verifiedChunks map[string]int64
+	cloudFiles     []*entity.File
+	replacements   map[string]*entity.File
+	backup         bool
+	checkAll       bool
 }
 
 func (repo *Repo) uploadSyncObjects(upserts []*entity.File, trafficStat *TrafficStat, context map[string]interface{}, options syncUploadOptions) error {
@@ -1950,9 +2013,31 @@ func (repo *Repo) uploadSyncObjects(upserts []*entity.File, trafficStat *Traffic
 		replacements[local.ID] = &promoted
 		objectIDs = append(objectIDs, promoted.ID)
 	}
-	missing, err := repo.missingSyncObjects(objectIDs, chunkIDs, trafficStat, options)
+	// 旧记录的 ID 不含内容。GET 误报缺失时，不能用新版本覆盖旧快照依赖的同名记录。
+	if _, ok := repo.cloud.(cloud.SyncObjectLookup); ok {
+		for _, file := range files {
+			if file != nil {
+				options.legacyCreates = append(options.legacyCreates, file.ID)
+			}
+		}
+		objectIDs = append(objectIDs, options.legacyCreates...)
+	}
+	verified := make(map[string]int64, len(chunkIDs))
+	options.verifiedChunks = verified
+	missing, err := repo.missingSyncObjects(objectIDs, chunkIDs, trafficStat, options, context)
 	if err != nil {
 		return err
+	}
+	// 首次同步时可能只有备份，直接备份时也可能没有读过主引用。不能依赖同名对象探测来发现仓库密钥不一致。
+	if (repo.isCloudS3() || repo.isCloudWebDAV()) && len(missing) > 0 {
+		if options.initial {
+			err = repo.checkTaggedSyncSources("", false, trafficStat, context)
+		} else if options.backup {
+			err = repo.checkSyncWriteSource(trafficStat, context, false)
+		}
+		if err != nil {
+			return err
+		}
 	}
 	for i, file := range upserts {
 		if replacement := replacements[file.ID]; replacement != nil {
@@ -1962,11 +2047,21 @@ func (repo *Repo) uploadSyncObjects(upserts []*entity.File, trafficStat *Traffic
 			files[i] = file
 		}
 	}
-	files = slices.DeleteFunc(files, func(file *entity.File) bool { return file == nil })
 	chunkIDs = slices.DeleteFunc(chunkIDs, func(id string) bool { return !missing[id] })
 	var checkSizes []*entity.File
-	for _, file := range upserts {
+	for i, file := range upserts {
 		if !slices.ContainsFunc(file.Chunks, func(id string) bool { return missing[id] }) {
+			// 所有分块都复用时也校验文件总长度，沿用解码结果，避免再次读盘。
+			// 旧版官方云只返回缺失清单，此时只核对本次新增且非按需下载的文件。
+			unverified := slices.ContainsFunc(file.Chunks, func(id string) bool {
+				_, ok := verified[id]
+				return !ok
+			})
+			if !unverified || (files[i] != nil && !repo.deferredVersion(file)) {
+				if err := repo.checkFileChunkSizes(file, verified); err != nil {
+					return err
+				}
+			}
 			continue
 		}
 		if repo.assetDownloads != nil || options.backup {
@@ -1977,30 +2072,32 @@ func (repo *Repo) uploadSyncObjects(upserts []*entity.File, trafficStat *Traffic
 		checkSizes = append(checkSizes, file)
 	}
 
-	verified := make(map[string]int64, len(chunkIDs))
+	files = slices.DeleteFunc(files, func(file *entity.File) bool { return file == nil })
+	receipts := make([]syncUploadReceipt, len(chunkIDs)+len(files))
 	var chunkBytes, fileBytes int64
+	_, local := repo.cloud.(*cloud.Local)
 	if len(chunkIDs) > 0 && len(files) > 0 && len(chunkIDs)+len(files) <= repo.cloud.GetConcurrentReqs() &&
-		(repo.isCloudS3() || repo.isCloudWebDAV()) {
+		(local || repo.isCloudS3() || repo.isCloudWebDAV()) {
 		// 小批量对象共用并发额度；必须等两类对象都写完才发布快照。
 		var uploads errgroup.Group
 		uploads.Go(func() error {
 			var err error
-			chunkBytes, err = repo.uploadChunks(chunkIDs, verified, context)
+			chunkBytes, err = repo.uploadChunks(chunkIDs, verified, receipts[:len(chunkIDs)], context)
 			return err
 		})
 		uploads.Go(func() error {
 			var err error
-			fileBytes, err = repo.uploadFiles(files, context)
+			fileBytes, err = repo.uploadFiles(files, receipts[len(chunkIDs):], context)
 			return err
 		})
 		if err := uploads.Wait(); err != nil {
 			return err
 		}
 	} else {
-		if chunkBytes, err = repo.uploadChunks(chunkIDs, verified, context); err != nil {
+		if chunkBytes, err = repo.uploadChunks(chunkIDs, verified, receipts[:len(chunkIDs)], context); err != nil {
 			return err
 		}
-		if fileBytes, err = repo.uploadFiles(files, context); err != nil {
+		if fileBytes, err = repo.uploadFiles(files, receipts[len(chunkIDs):], context); err != nil {
 			return err
 		}
 	}
@@ -2013,115 +2110,103 @@ func (repo *Repo) uploadSyncObjects(upserts []*entity.File, trafficStat *Traffic
 	trafficStat.UploadFileCount += len(files)
 	trafficStat.UploadBytes += chunkBytes + fileBytes
 	trafficStat.APIPut += len(chunkIDs) + len(files)
-	return nil
+	return repo.confirmSyncUploads(receipts, trafficStat)
 }
 
-func (repo *Repo) missingSyncObjects(ids, chunks []string, trafficStat *TrafficStat, options syncUploadOptions) (map[string]bool, error) {
-	missing := make(map[string]bool, len(ids))
+const syncObjectBatchSize = 16000
+
+func (repo *Repo) missingSyncObjects(ids, chunks []string, trafficStat *TrafficStat, options syncUploadOptions, context map[string]interface{}) (map[string]bool, error) {
 	if len(ids) == 0 {
-		return missing, nil
+		return nil, nil
 	}
 	if _, local := repo.cloud.(*cloud.Local); local {
-		// 本地同步只创建缺失对象，同名对象损坏时再次上传也不会覆盖它。只检查本次新增引用的对象。
-		for i, id := range ids {
-			if err := repo.checkoutCanceled(); err != nil {
-				return nil, err
-			}
-			trafficStat.APIGet++
-			valid, err := repo.verifySyncObject(id, i < len(chunks))
-			if errors.Is(err, cloud.ErrCloudObjectNotFound) {
-				missing[id] = true
-			} else if err != nil {
-				return nil, err
-			} else if !valid {
-				return nil, fmt.Errorf("%w: invalid existing sync object %s", cloud.ErrCloudCheckFailed, id)
+		return repo.checkStoredSyncObjects(ids, len(chunks), nil, options.verifiedChunks, trafficStat, context)
+	}
+	if backend, ok := repo.cloud.(cloud.SyncObjectLookup); ok {
+		objects, requests := backend.GetSyncObjects(ids)
+		trafficStat.APIGet += requests
+		for _, id := range options.legacyCreates {
+			if _, found := objects[id]; found {
+				return nil, ErrCloudSyncChanged
 			}
 		}
-		return missing, nil
+		return repo.checkStoredSyncObjects(ids, len(chunks), objects, options.verifiedChunks, trafficStat, context)
 	}
 	if backend, ok := repo.cloud.(cloud.SyncObjectSizes); ok {
 		sizes, requests := backend.GetSyncObjectSizes(ids)
-		if err := repo.checkoutCanceled(); err != nil {
-			return nil, err
-		}
 		trafficStat.APIGet += requests
-		isChunk := make(map[string]bool, len(chunks))
-		for _, id := range chunks {
-			isChunk[id] = true
+		objects := make(map[string]cloud.SyncObjectStat, len(sizes))
+		for id, size := range sizes {
+			objects[id] = cloud.SyncObjectStat{Size: size}
 		}
-		var verifications errgroup.Group
-		verifications.SetLimit(max(1, repo.cloud.GetConcurrentReqs()))
-		var mu sync.Mutex
-		for _, id := range ids {
-			size := sizes[id]
-			if size >= minimumEncryptedObjectSize {
-				info, err := repo.store.Stat(id)
-				if err == nil && info.Size() == size {
-					continue
-				}
-				if err != nil && !errors.Is(err, os.ErrNotExist) {
-					_ = verifications.Wait()
-					return nil, err
-				}
-				// 压缩后大小不同不一定损坏。仅核验大小不同或本地尚未缓存的对象。
-				trafficStat.APIGet++
-				verifications.Go(func() error {
-					valid, err := repo.verifySyncObject(id, isChunk[id])
-					if errors.Is(err, cloud.ErrCloudObjectNotFound) {
-						err = nil
-					}
-					if err == nil && !valid {
-						mu.Lock()
-						missing[id] = true
-						mu.Unlock()
-					}
-					return err
-				})
-				continue
-			}
-			mu.Lock()
-			missing[id] = true
-			mu.Unlock()
-		}
-		if err := verifications.Wait(); err != nil {
-			return nil, err
-		}
-		return missing, nil
+		return repo.checkStoredSyncObjects(ids, len(chunks), objects, options.verifiedChunks, trafficStat, context)
 	}
 
-	if repo.isCloudSiYuan() && !options.backup {
-		// 官方云普通新对象直接上传，只批量查询原计划复用的分块。快照清单不能证明分块仍在。
-		for _, id := range ids {
-			missing[id] = true
+	missing := make(map[string]bool, len(ids))
+	if backend, ok := repo.cloud.(*cloud.SiYuan); ok {
+		chunkCount := len(chunks)
+		if !options.backup && !options.checkAll {
+			// 官方云普通新对象直接上传，只批量查询原计划复用的分块。快照清单不能证明分块仍在。
+			for _, id := range ids {
+				missing[id] = true
+			}
+			var shared []string
+			for _, file := range options.cloudFiles {
+				for _, id := range file.Chunks {
+					if missing[id] {
+						shared = append(shared, id)
+						delete(missing, id)
+					}
+				}
+			}
+			if len(shared) == 0 {
+				return missing, nil
+			}
+			ids = shared
+			chunkCount = len(shared)
 		}
-		var shared []string
-		for _, file := range options.cloudFiles {
-			for _, id := range file.Chunks {
-				if missing[id] {
-					shared = append(shared, id)
-					delete(missing, id)
+		// 限制单次请求和响应的大小。按服务端每组 1000 个对象、最多 4 组并行对齐，不在客户端叠加并发。
+		// 分块排在文件之前，一批可能横跨两类对象。全部批次核对完毕前不上传。
+		for batch := range slices.Chunk(ids, syncObjectBatchSize) {
+			if canceled := repo.checkoutCanceled(); canceled != nil {
+				return nil, canceled
+			}
+			absent, stats, err := backend.GetChunkStats(batch)
+			trafficStat.APIGet++
+			if err != nil {
+				return nil, err
+			}
+			if canceled := repo.checkoutCanceled(); canceled != nil {
+				return nil, canceled
+			}
+			n := min(chunkCount, len(batch))
+			chunkCount -= n
+			if len(stats) > 0 {
+				checked, err := repo.checkStoredSyncObjects(batch, n, stats, options.verifiedChunks, trafficStat, context)
+				if err != nil {
+					return nil, err
+				}
+				maps.Copy(missing, checked)
+			} else {
+				for _, id := range absent {
+					missing[id] = true
 				}
 			}
 		}
-		if len(shared) == 0 {
-			return missing, nil
-		}
-		ids = shared
+		return missing, nil
 	}
 	missingIDs, err := repo.cloud.GetChunks(ids)
 	if canceled := repo.checkoutCanceled(); canceled != nil {
 		return nil, canceled
 	}
 	if err != nil {
-		if options.backup || repo.isCloudSiYuan() {
+		if options.backup {
 			return nil, err
 		}
 		if !errors.Is(err, cloud.ErrUnsupported) {
 			logging.LogWarnf("check cloud sync objects failed: %s", err)
 		}
 		missingIDs = ids
-	} else if repo.isCloudSiYuan() {
-		trafficStat.APIGet++
 	} else {
 		trafficStat.APIGet += len(ids)
 	}
@@ -2129,29 +2214,6 @@ func (repo *Repo) missingSyncObjects(ids, chunks []string, trafficStat *TrafficS
 		missing[id] = true
 	}
 	return missing, nil
-}
-
-func (repo *Repo) verifySyncObject(id string, chunk bool) (bool, error) {
-	key, err := objectKey(id)
-	if err != nil {
-		return false, err
-	}
-	data, err := repo.cloud.DownloadObject(key)
-	if canceled := repo.checkoutCanceled(); canceled != nil {
-		return false, canceled
-	}
-	if err != nil {
-		return false, err
-	}
-	data, err = repo.store.decodeData(data)
-	if err != nil {
-		return false, nil
-	}
-	if chunk {
-		return util.Hash(data) == id, nil
-	}
-	file, err := decodeCloudFile(id, data)
-	return err == nil && file.ContentID() == id, nil
 }
 
 // 旧文件 ID 可能对应不同版本；校验已有记录以保留历史快照。
@@ -2167,7 +2229,7 @@ func (repo *Repo) readLegacySyncFile(id string) (*entity.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return decodeCloudFile(id, data)
+	return decodeCloudFile(id, data.decoded)
 }
 
 func (repo *Repo) latestSync(context map[string]interface{}) (*entity.Index, error) {
@@ -2181,7 +2243,7 @@ func (repo *Repo) latestSync(context map[string]interface{}) (*entity.Index, err
 	return repo.refIndex(strings.TrimSpace(string(data)), context, ErrMissingSyncIndex)
 }
 
-func (repo *Repo) downloadCloudChunk(id string, count, total int, context map[string]interface{}) (length int64, ret *entity.Chunk, err error) {
+func (repo *Repo) downloadCloudChunk(id string, count, total int, context map[string]interface{}) (data downloadedObject, ret *entity.Chunk, err error) {
 	if err = repo.checkoutCanceled(); err != nil {
 		return
 	}
@@ -2191,18 +2253,17 @@ func (repo *Repo) downloadCloudChunk(id string, count, total int, context map[st
 	}
 	eventbus.Publish(eventbus.EvtCloudBeforeDownloadChunk, context, count, total)
 
-	data, err := repo.downloadCloudObject(key)
+	data, err = repo.downloadCloudObject(key)
 	if nil != err {
 		logging.LogErrorf("download cloud chunk [%s] failed: %s", id, err)
 		return
 	}
-	length = int64(len(data))
-	if util.Hash(data) != id {
+	if util.Hash(data.decoded) != id {
 		err = ErrCloudChunkMismatch
 		logging.LogErrorf("cloud chunk [%s] hash mismatch", id)
 		return
 	}
-	ret = &entity.Chunk{ID: id, Data: data}
+	ret = &entity.Chunk{ID: id, Data: data.decoded}
 	return
 }
 
@@ -2276,7 +2337,7 @@ func (repo *Repo) downloadSourceObject(id string, validate func(data []byte) err
 	return
 }
 
-func (repo *Repo) downloadCloudFile(id string, count, total int, context map[string]interface{}) (length int64, ret *entity.File, err error) {
+func (repo *Repo) downloadCloudFile(id string, count, total int, context map[string]interface{}) (data downloadedObject, ret *entity.File, err error) {
 	if err = repo.checkoutCanceled(); err != nil {
 		return
 	}
@@ -2286,13 +2347,12 @@ func (repo *Repo) downloadCloudFile(id string, count, total int, context map[str
 	}
 	eventbus.Publish(eventbus.EvtCloudBeforeDownloadFile, context, count, total)
 
-	data, err := repo.downloadCloudObject(key)
+	data, err = repo.downloadCloudObject(key)
 	if nil != err {
 		logging.LogErrorf("download cloud file [%s] failed: %s", id, err)
 		return
 	}
-	length = int64(len(data))
-	ret, err = decodeCloudFile(id, data)
+	ret, err = decodeCloudFile(id, data.decoded)
 	return
 }
 
@@ -2301,29 +2361,35 @@ func decodeCloudFile(id string, data []byte) (*entity.File, error) {
 	if err := gulu.JSON.UnmarshalJSON(data, file); err != nil {
 		return nil, err
 	}
-	if file.ID != id {
+	// 历史挂件修复记录的 ID 还依赖原始对象 ID，规范化后的路径无法单独还原该值。
+	if file.ID != id || (file.ContentID() != id && entity.NewFile(file.Path, file.Size, file.Updated).ID != id &&
+		!(strings.HasPrefix(file.Path, widgetPathPrefix) && validDownloadPath(file.Path))) {
 		return nil, fmt.Errorf("%w [%s]", ErrCloudFileMismatch, id)
 	}
 	return file, nil
 }
 
-func (repo *Repo) downloadCloudObject(filePath string) (ret []byte, err error) {
+type downloadedObject struct {
+	encoded []byte
+	decoded []byte
+}
+
+func (repo *Repo) downloadCloudObject(filePath string) (ret downloadedObject, err error) {
 	if err = repo.checkoutCanceled(); err != nil {
 		return
 	}
 	data, err := repo.cloud.DownloadObject(filePath)
 	if canceled := repo.checkoutCanceled(); canceled != nil {
-		return nil, canceled
+		return downloadedObject{}, canceled
 	}
 	if nil != err {
 		return
 	}
 
-	ret, err = repo.decodeDownloadedData(filePath, data)
-	if nil != err {
-		return
+	ret.decoded, err = repo.decodeDownloadedData(filePath, data)
+	if err == nil {
+		ret.encoded = data
 	}
-	//logging.LogInfof("downloaded object [%s]", filePath)
 	return
 }
 
@@ -2360,12 +2426,9 @@ func (repo *Repo) readCloudIndex(id string, context map[string]interface{}, fetc
 
 	key := path.Join("indexes", id)
 	downloadBytes, err = readCloudIndexData(key, fetch, func(data []byte) error {
-		parsed := &entity.Index{}
-		if parseErr := gulu.JSON.UnmarshalJSON(data, parsed); nil != parseErr {
+		parsed, parseErr := cloud.DecodeIndex(id, data)
+		if parseErr != nil {
 			return parseErr
-		}
-		if parsed.ID != id {
-			return errors.New("cloud index ID mismatch")
 		}
 		index = parsed
 		return nil
@@ -2527,7 +2590,7 @@ func (repo *Repo) downloadCloudLatest0(context map[string]interface{}, mode clou
 					data, listErr = util.DecodeCloudMetadata(data)
 					var list *cloud.Indexes
 					if listErr == nil {
-						listErr = gulu.JSON.UnmarshalJSON(data, &list)
+						list, listErr = cloud.DecodeIndexes(data)
 					}
 					if listErr == nil && (list == nil || len(list.Indexes) != 0) {
 						listErr = fmt.Errorf("%w: cloud latest missing with existing indexes", cloud.ErrCloudCheckFailed)
@@ -2572,6 +2635,9 @@ func (repo *Repo) downloadCloudLatest0(context map[string]interface{}, mode clou
 		return downloadBytes, index, sequence.err
 	}
 
+	if repo.cloudVersionMismatch(sequence.latestETag, ref.etag) {
+		return downloadBytes, nil, ErrCloudSyncChanged
+	}
 	if sequence.id != "" && latestID != sequence.id {
 		// 序号引用在主引用之后发布，可能因上次发布中断而滞后。不同设备的快照创建时间不能确定提交顺序。
 		if err = repo.confirmCloudSyncRef(ref, sequence); err != nil {
@@ -2633,23 +2699,61 @@ func (repo *Repo) getSeqNumLatest() (sequence cloudSyncSequence) {
 	return
 }
 
-func (repo *Repo) genSyncHistory(now, relPath, absPath string) (err error) {
-	historyDir, err := repo.getHistoryDirNow(now, "sync")
-	if nil != err {
-		return
-	}
+const syncHistoryTimeFormat = "2006-01-02-150405"
 
-	historyPath := filepath.Join(historyDir, relPath)
-	if err = gulu.File.Copy(absPath, historyPath); nil != err {
-		return
+// 历史目录名兼容既有的秒级时间格式。同一秒内多次合并时为每次合并独占一个目录，临时副本与历史使用相同时间。
+func (repo *Repo) syncHistoryDir(merge *MergeResult) (string, error) {
+	if len(merge.HistoryPaths) > 0 {
+		return filepath.Join(repo.HistoryPath, merge.Time.Format(syncHistoryTimeFormat)+"-sync"), nil
 	}
-	return
+	if err := os.MkdirAll(repo.HistoryPath, 0755); err != nil {
+		return "", err
+	}
+	for {
+		dir := filepath.Join(repo.HistoryPath, merge.Time.Format(syncHistoryTimeFormat)+"-sync")
+		err := os.Mkdir(dir, 0755)
+		if !errors.Is(err, os.ErrExist) {
+			return dir, err
+		}
+		merge.Time = merge.Time.Add(time.Second)
+	}
 }
 
-func (repo *Repo) getHistoryDirNow(now, suffix string) (ret string, err error) {
-	ret = filepath.Join(repo.HistoryPath, now+"-"+suffix)
-	err = os.MkdirAll(ret, 0755)
-	return
+func (repo *Repo) archiveSyncConflicts(files []*entity.File, merge *MergeResult, context map[string]interface{}) error {
+	if len(files) == 0 {
+		return nil
+	}
+	history, err := repo.syncHistoryDir(merge)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrCloudGenerateConflictHistory, err)
+	}
+	temp := filepath.Join(repo.TempPath, "repo", "sync", "conflicts", merge.Time.Format(syncHistoryTimeFormat))
+	for i, file := range files {
+		if err = repo.checkoutCanceled(); err != nil {
+			return err
+		}
+		if repo.assetDownloads != nil {
+			if err = repo.ensureFileChunks(file, context); err != nil {
+				return err
+			}
+		}
+		// 直接按合并选定的版本写入并刷盘。临时文件会被应用层改写，不能与历史文件共用内容。
+		historyPath := filepath.Join(history, file.Path)
+		if _, err = os.Lstat(historyPath); !errors.Is(err, os.ErrNotExist) {
+			if err == nil {
+				return fmt.Errorf("%w: duplicate conflict path %q", ErrCloudGenerateConflictHistory, file.Path)
+			}
+			return err
+		}
+		if err = repo.checkoutFile(file, history, i+1, len(files), context); err != nil {
+			return err
+		}
+		if err = gulu.File.Copy(historyPath, filepath.Join(temp, file.Path)); err != nil {
+			return fmt.Errorf("%w: %w", ErrCloudGenerateConflictHistory, err)
+		}
+		merge.HistoryPaths = append(merge.HistoryPaths, file.Path)
+	}
+	return nil
 }
 
 func (repo *Repo) CheckoutFilesFromCloud(files []*entity.File, context map[string]interface{}) (stat *DownloadTrafficStat, err error) {
@@ -2688,14 +2792,40 @@ func (repo *Repo) RemoveCloudRepo(name string) (err error) {
 	lock.Lock()
 	defer lock.Unlock()
 
+	// 删除的目录可以与当前同步目录不同。为目标建立独立的锁上下文，不改变正在使用的云端配置。
+	target := repo
+	switch backend := repo.cloud.(type) {
+	case *cloud.SiYuan:
+		conf := *backend.GetConf()
+		conf.Dir = name
+		c := cloud.NewSiYuan(&cloud.BaseCloud{Conf: &conf})
+		c.SetContext(backend.Context())
+		target = &Repo{Path: repo.Path, cloud: c, checkoutHooks: repo.checkoutHooks}
+	case *cloud.Local:
+		conf := *backend.GetConf()
+		conf.Dir = name
+		c := cloud.NewLocal(&cloud.BaseCloud{Conf: &conf})
+		c.SetContext(backend.Context())
+		target = &Repo{Path: repo.Path, cloud: c, checkoutHooks: repo.checkoutHooks}
+	}
 	context := map[string]interface{}{eventbus.CtxPushMsg: eventbus.CtxPushMsgToStatusBar}
-	err = repo.tryLockCloud("remove", context)
+	err = target.tryLockCloud("", context)
 	if nil != err {
 		return
 	}
-	defer repo.unlockCloud(context)
+	defer target.unlockCloud(context)
 
-	return repo.cloud.RemoveRepo(name)
+	if err = target.checkCloudLease("before-remove-repo"); err != nil {
+		return err
+	}
+	if backend, ok := target.cloud.(*cloud.SiYuan); ok {
+		lease := target.cloudLease
+		lease.mu.Lock()
+		id := lease.record.LeaseID
+		lease.mu.Unlock()
+		return backend.RemoveRepoWithLease(name, id)
+	}
+	return target.cloud.RemoveRepo(name)
 }
 
 func (repo *Repo) CreateCloudRepo(name string) (err error) {

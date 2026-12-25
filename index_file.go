@@ -23,7 +23,7 @@ func (repo *Repo) putIndexedFile(file *entity.File, stamp fileStamp) error {
 	} else if err != nil {
 		return err
 	}
-	previous, err := repo.store.GetFile(file.ID)
+	previous, err := repo.store.readFile(file.ID)
 	if err != nil {
 		return err
 	}

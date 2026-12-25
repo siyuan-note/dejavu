@@ -28,8 +28,14 @@ var (
 
 // UploadBytesIfUnchanged 仅在读取到的版本仍存在，或目标仍不存在时写入。
 func (s3 *S3) UploadBytesIfUnchanged(filePath string, data []byte, etag string, exists bool) (int64, error) {
+	length, _, err := s3.UploadBytesIfUnchangedWithVersion(filePath, data, etag, exists)
+	return length, err
+}
+
+// UploadBytesIfUnchangedWithVersion 返回本次条件写的版本，供调用方确认写入是否可见。
+func (s3 *S3) UploadBytesIfUnchangedWithVersion(filePath string, data []byte, etag string, exists bool) (int64, string, error) {
 	if exists && etag == "" {
-		return 0, ErrCloudConditionalWriteUnsupported
+		return 0, "", ErrCloudConditionalWriteUnsupported
 	}
 	ctx, cancel := context.WithTimeout(s3.Context(), time.Duration(s3.S3.Timeout)*time.Second)
 	defer cancel()
@@ -43,9 +49,9 @@ func (s3 *S3) UploadBytesIfUnchanged(filePath string, data []byte, etag string, 
 		input.IfNoneMatch = aws.String("*")
 	}
 	service := s3.getService()
-	_, err := service.PutObject(ctx, input)
+	out, err := service.PutObject(ctx, input)
 	if err == nil {
-		return int64(len(data)), nil
+		return int64(len(data)), aws.ToString(out.ETag), nil
 	}
 	status := s3WriteStatus(err)
 	spacesRetry := false
@@ -54,14 +60,14 @@ func (s3 *S3) UploadBytesIfUnchanged(filePath string, data []byte, etag string, 
 			input.IfMatch = aws.String(retryETag)
 			input.Body = bytes.NewReader(data)
 			spacesRetry = true
-			_, err = service.PutObject(ctx, input)
+			out, err = service.PutObject(ctx, input)
 			if err == nil {
-				return int64(len(data)), nil
+				return int64(len(data)), aws.ToString(out.ETag), nil
 			}
 			status = s3WriteStatus(err)
 		}
 	}
-	return 0, s3.conditionalWriteError(err, status, exists, spacesRetry)
+	return 0, "", s3.conditionalWriteError(err, status, exists, spacesRetry)
 }
 
 func s3WriteStatus(err error) int {
@@ -172,6 +178,9 @@ func (s3 *S3) DownloadObjectIfChanged(filePath, etag string) (data []byte, curre
 		if errors.As(err, &responseErr) {
 			switch responseErr.HTTPStatusCode() {
 			case http.StatusNotModified:
+				if !matchesNotModified(etag, responseErr.HTTPResponse().Header.Get("ETag"), false) {
+					return nil, "", false, ErrCloudObjectChanged
+				}
 				return nil, etag, true, nil
 			case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
 				return nil, "", false, s3.snapshotDownloadError(err)

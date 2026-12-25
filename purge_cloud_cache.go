@@ -23,12 +23,14 @@ const purgeCacheName = "purge-cloud.bin"
 type purgeCache struct {
 	Summary string
 	Files   map[string]purgeFile
+	Tags    []string
 }
 
 type purgeFile struct {
 	Version string
 	Stamp   cloudSnapshotStamp
 	Chunks  []string
+	recheck bool
 }
 
 func purgeIndexDigest(index *entity.Index) string {
@@ -78,8 +80,22 @@ func (repo *Repo) readPurgeCache(key []byte) purgeCache {
 	return saved
 }
 
+// 备份可能早于首次清理。记下本机已发布的云端标签，供同一同步来源在目录漏项时补查。
+// 不保存本地未上传的标签，也不把缓存当作云端引用仍存在的依据。
+func (repo *Repo) rememberCloudTag(name string) {
+	key := repo.purgeCacheKey()
+	if len(key) == 0 {
+		return
+	}
+	saved := repo.readPurgeCache(key)
+	if !slices.Contains(saved.Tags, name) {
+		saved.Tags = append(saved.Tags, name)
+		repo.writePurgeCache(key, saved)
+	}
+}
+
 func (repo *Repo) writePurgeCache(key []byte, next purgeCache) {
-	if len(key) == 0 || next.Summary == "" {
+	if len(key) == 0 || (next.Summary == "" && len(next.Tags) == 0) {
 		return
 	}
 	data, err := json.Marshal(next)
@@ -134,11 +150,26 @@ func (repo *Repo) purgeFileChunks(id string, total int, info *entity.ObjectInfo,
 			return result, err
 		}
 	}
-	// 历史挂件的规范化路径使用原始路径对象 ID 派生键，须保留经云端解密核对的分块。
-	widget := strings.HasPrefix(file.Path, widgetPathPrefix) && validDownloadPath(file.Path)
-	if len(file.Chunks) == 0 || file.Size < 0 || (!widget && file.ContentID() != id && entity.NewFile(file.Path, file.Size, file.Updated).ID != id) {
+	if len(file.Chunks) == 0 || file.Size < 0 {
 		return result, fmt.Errorf("%w: invalid cloud file record %s", cloud.ErrCloudCheckFailed, id)
 	}
 	result.Chunks = file.Chunks
+	// 旧文件 ID 不包含分块。没有强 ETag 时，同秒同大小替换可能不会改变目录中的元数据。
+	result.recheck = (stamp.ETag == "" || strings.HasPrefix(stamp.ETag, "W/")) && file.ContentID() != id
 	return result, nil
+}
+
+func (repo *Repo) checkPurgeLegacyFiles(files map[string][]string, ctx map[string]interface{}) error {
+	ids := slices.Sorted(maps.Keys(files))
+	return cloud.ReadMetadataBatch(repo.cloud, len(ids), func(i int) error {
+		id := ids[i]
+		_, file, err := repo.downloadCloudFile(id, i, len(ids), ctx)
+		if err != nil {
+			return err
+		}
+		if !slices.Equal(file.Chunks, files[id]) {
+			return ErrCloudSyncChanged
+		}
+		return nil
+	})
 }

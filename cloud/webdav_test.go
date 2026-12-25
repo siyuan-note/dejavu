@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -188,8 +189,8 @@ func TestWebDAVDirectoryCreation(t *testing.T) {
 				client = newClient()
 			}
 			if mode == "expired" {
-				for key := range client.dirs {
-					client.dirs[key] = time.Now().Add(-time.Second)
+				for _, entry := range client.dirs {
+					entry.until = time.Now().Add(-time.Second)
 				}
 			}
 			if mode == "failed write" {
@@ -258,6 +259,38 @@ func TestWebDAVEmptyCollectionResponse(t *testing.T) {
 	if _, err := client.UploadBytes("probe", []byte("test"), true); !errors.Is(err, ErrWebDAVInvalidResponse) {
 		t.Fatalf("accepted empty collection response: %v", err)
 	}
+	if etag := client.objectETag("probe"); etag != "" {
+		t.Fatalf("unexpected ETag for empty response: %q", etag)
+	}
+	id := strings.Repeat("a", 40)
+	stats, n := client.GetSyncObjects([]string{id})
+	if stat, ok := stats[id]; !ok || n != 1 || stat != (SyncObjectStat{}) {
+		t.Fatalf("treated missing properties as a missing object: %+v", stats)
+	}
+}
+
+func TestWebDAVRepeatedDirectory(t *testing.T) {
+	const collection = `<d:response><d:href>%s</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`
+	var traversed atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusMultiStatus)
+		_, _ = fmt.Fprint(w, `<d:multistatus xmlns:d="DAV:">`)
+		_, _ = fmt.Fprintf(w, collection, r.URL.Path)
+		if strings.HasSuffix(r.URL.Path, "/refs/") {
+			for range 2 {
+				_, _ = fmt.Fprintf(w, collection, r.URL.Path+"tags/")
+			}
+		} else {
+			traversed.Store(true)
+		}
+		_, _ = fmt.Fprint(w, `</d:multistatus>`)
+	}))
+	defer server.Close()
+	client := NewWebDAV(&BaseCloud{Conf: &Conf{Dir: "main"}}, gowebdav.NewClient(server.URL, "", ""))
+	objects, err := client.ListObjects("refs/")
+	if !errors.Is(err, ErrWebDAVInvalidResponse) || objects != nil || traversed.Load() {
+		t.Fatalf("repeated collection was traversed: traversed=%v err=%v", traversed.Load(), err)
+	}
 }
 
 func newWebDAVFixture(t *testing.T) (*WebDAV, *webDAVFixture) {
@@ -324,23 +357,25 @@ func webDAVCompressed(t *testing.T, source string) []byte {
 }
 
 func TestWebDAVIndexesReportReadFailures(t *testing.T) {
-	for _, failure := range []string{"get404", "stat404", "get403", "empty", "corrupt", "none"} {
+	good, bad, file := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
+	for _, failure := range []string{"get404", "missing", "get403", "empty", "corrupt", "none"} {
 		t.Run(failure, func(t *testing.T) {
 			webdav, f := newWebDAVFixture(t)
-			f.objects["indexes-v2.json"] = webDAVCompressed(t, `{"indexes":[{"id":"good"},{"id":"bad"}]}`)
-			f.objects["good"] = webDAVCompressed(t, `{"id":"good","files":["file"]}`)
-			f.objects["bad"] = webDAVCompressed(t, `{"id":"bad"}`)
+			f.objects["indexes-v2.json"] = webDAVCompressed(t, fmt.Sprintf("{\"indexes\":[{\"id\":%q},{\"id\":%q}]}", good, bad))
+			for _, id := range []string{good, bad} {
+				f.objects[id] = webDAVCompressed(t, fmt.Sprintf("{\"id\":%q,\"files\":[%q]}", id, file))
+			}
 			switch failure {
 			case "get404":
-				f.getStatus["bad"] = 404
-			case "stat404":
-				delete(f.objects, "bad")
+				f.getStatus[bad] = 404
+			case "missing":
+				delete(f.objects, bad)
 			case "get403":
-				f.getStatus["bad"] = 403
+				f.getStatus[bad] = 403
 			case "empty":
-				f.objects["bad"] = nil
+				f.objects[bad] = nil
 			case "corrupt":
-				f.objects["bad"] = []byte("invalid compressed index")
+				f.objects[bad] = []byte("invalid compressed index")
 			}
 			indexes, pages, total, err := webdav.GetIndexes(1)
 			if failure == "none" {
@@ -555,4 +590,177 @@ func TestWebDAVGetChunksUsesDirectoryListingForDenseShard(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWebDAVUsesObservedDirectorySizes(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		entries           int
+		refuse            string
+		lists, individual int32
+	}{
+		{"small", 8, "", 4, 0},
+		{"medium", 16, "", 2, 4},
+		{"large", 40, "", 1, 8},
+		{"no sample", 0, "", 0, 8},
+		{"listing failed", 8, "ab", 1, 16},
+		{"one small group failed", 8, "cd", 4, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			fs := dav.NewMemFS()
+			const root = "/main/siyuan/repo/objects"
+			for _, dir := range []string{"/main", "/main/siyuan", "/main/siyuan/repo", root} {
+				if err := fs.Mkdir(ctx, dir, 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var ids []string
+			for prefix, n := range map[string]int{"ab": tc.entries, "cd": 2, "ef": 4, "01": 2} {
+				dir := root + "/" + prefix
+				if err := fs.Mkdir(ctx, dir, 0755); err != nil {
+					t.Fatal(err)
+				}
+				for i := 0; i < n; i++ {
+					name := fmt.Sprintf("%038x", i)
+					if i < 8 {
+						ids = append(ids, prefix+name)
+					}
+					f, err := fs.OpenFile(ctx, dir+"/"+name, os.O_CREATE|os.O_WRONLY, 0644)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err = f.Write([]byte("data")); err != nil {
+						_ = f.Close()
+						t.Fatal(err)
+					}
+					if err = f.Close(); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			var lists, individual atomic.Int32
+			handler := &dav.Handler{FileSystem: fs, LockSystem: dav.NewMemLS()}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == "PROPFIND" && strings.HasPrefix(r.URL.Path, root+"/") {
+					if r.Header.Get("Depth") == "1" {
+						lists.Add(1)
+						if tc.refuse != "" && strings.TrimRight(r.URL.Path, "/") == root+"/"+tc.refuse {
+							w.WriteHeader(http.StatusMethodNotAllowed)
+							return
+						}
+					} else {
+						individual.Add(1)
+					}
+				}
+				handler.ServeHTTP(w, r)
+			}))
+			defer srv.Close()
+			client := gowebdav.NewClient(srv.URL, "", "")
+			if err := client.Connect(); err != nil {
+				t.Fatal(err)
+			}
+			backend := NewWebDAV(&BaseCloud{Conf: &Conf{Dir: "main", WebDAV: &ConfWebDAV{ConcurrentReqs: 4}}}, client)
+			found, calls := backend.GetSyncObjects(ids)
+			if len(found) != len(ids) || lists.Load() != tc.lists || individual.Load() != tc.individual || calls != int(tc.lists+tc.individual) {
+				t.Fatalf("found %d of %d, lists=%d individual=%d calls=%d", len(found), len(ids), lists.Load(), individual.Load(), calls)
+			}
+			for _, id := range ids {
+				if found[id].Size != 4 {
+					t.Fatal("wrong object size")
+				}
+			}
+		})
+	}
+}
+
+func TestWebDAVParallelDirectories(t *testing.T) {
+	ready := make(chan struct{}, 4)
+	release := make(chan struct{})
+	handler := &dav.Handler{FileSystem: dav.NewMemFS(), LockSystem: dav.NewMemLS()}
+	client := gowebdav.NewAuthClient("https://memory.invalid", gowebdav.NewPreemptiveAuth(&gowebdav.BasicAuth{}))
+	var probes, creates, writes atomic.Int32
+	client.SetTransport(conditionalTransport(func(req *http.Request) (*http.Response, error) {
+		if req.Body != nil {
+			defer req.Body.Close()
+		}
+		switch req.Method {
+		case "PROPFIND":
+			if probes.Add(1) <= 4 {
+				ready <- struct{}{}
+				<-release
+			}
+		case "MKCOL":
+			creates.Add(1)
+		case "PUT":
+			writes.Add(1)
+		}
+
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		return w.Result(), nil
+	}))
+	store := NewWebDAV(&BaseCloud{Conf: &Conf{Dir: "main", WebDAV: &ConfWebDAV{ConcurrentReqs: 8}}}, client)
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			key := fmt.Sprintf("objects/%02x/file%d", i%4, i)
+			if _, err := store.UploadBytes(key, []byte("body"), false); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	// 等待四个分片各自发起检查，避免用请求实际耗时推断是否并行。
+	timeout := time.After(5 * time.Second)
+	for range 4 {
+		select {
+		case <-ready:
+		case <-timeout:
+			close(release)
+			wg.Wait()
+			t.Fatal("independent directories were serialized")
+		}
+	}
+	close(release)
+	wg.Wait()
+	// 每个分片查询一次、创建并复核一次。四级父目录各创建且复核一次，最后并发写入。
+	if probes.Load() != 12 || creates.Load() != 8 || writes.Load() != 8 {
+		t.Fatalf("unexpected directory work: probes=%d creates=%d writes=%d", probes.Load(), creates.Load(), writes.Load())
+	}
+	if err := store.mkdirAll("main/siyuan/repo/objects/00"); err != nil || probes.Load() != 12 {
+		t.Fatalf("did not reuse directory after creation: %v, probes=%d", err, probes.Load())
+	}
+}
+
+func TestWebDAVForgetPendingDirectory(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fs := dav.NewMemFS()
+		if err := fs.Mkdir(context.Background(), "/main", 0755); err != nil {
+			t.Fatal(err)
+		}
+		handler := &dav.Handler{FileSystem: fs, LockSystem: dav.NewMemLS()}
+		client := gowebdav.NewAuthClient("https://memory.invalid", gowebdav.NewPreemptiveAuth(&gowebdav.BasicAuth{}))
+		var probes atomic.Int32
+		client.SetTransport(conditionalTransport(func(req *http.Request) (*http.Response, error) {
+			if req.Body != nil {
+				defer req.Body.Close()
+			}
+			probes.Add(1)
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+			time.Sleep(time.Second)
+			return w.Result(), nil
+		}))
+		store := NewWebDAV(&BaseCloud{Conf: &Conf{Dir: "main"}}, client)
+		result := make(chan error, 1)
+		go func() { result <- store.mkdirAll("main") }()
+		synctest.Wait()
+		store.clearDirs()
+		if err := <-result; err != nil || len(store.dirs) != 0 {
+			t.Fatalf("stale result restored an invalidated entry: %v", err)
+		}
+		if err := store.mkdirAll("main"); err != nil || probes.Load() != 2 {
+			t.Fatalf("did not recheck invalidated collection: %v, probes=%d", err, probes.Load())
+		}
+	})
 }

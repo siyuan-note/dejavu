@@ -263,12 +263,8 @@ func (repo *Repo) localSyncBaseline() (*entity.Index, error) {
 	return base, nil
 }
 
-// downloadCloudIndexData 仅对索引解压和解析失败重下两次，不重试鉴权或密钥验证失败。
+// readCloudIndexData 仅对索引解压和解析失败重下两次，不重试鉴权或密钥验证失败。
 // validate 每次调用均应解析到新对象，避免失败尝试留下的字段污染后续结果。
-func (repo *Repo) downloadCloudIndexData(key string, validate func([]byte) error) (downloadBytes int64, err error) {
-	return readCloudIndexData(key, repo.cloud.DownloadObject, validate)
-}
-
 func readCloudIndexData(key string, fetch func(string) ([]byte, error), validate func([]byte) error) (downloadBytes int64, err error) {
 	for attempt := 1; attempt <= 3; attempt++ {
 		if attempt > 1 {

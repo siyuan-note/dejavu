@@ -24,7 +24,9 @@ import (
 
 	"github.com/88250/go-humanize"
 	"github.com/88250/gulu"
+	"github.com/siyuan-note/dejavu/cloud"
 	"github.com/siyuan-note/dejavu/entity"
+	"github.com/siyuan-note/dejavu/util"
 	"github.com/siyuan-note/filelock"
 )
 
@@ -69,31 +71,50 @@ func (repo *Repo) GetCloudRepoLogs(page int) (ret []*Log, pageCount, totalCount 
 	return
 }
 
-func (repo *Repo) GetCloudRepoTagLogs(context map[string]interface{}) (ret []*Log, err error) {
+func (repo *Repo) GetCloudRepoTagLogs(context map[string]interface{}) ([]*Log, error) {
 	cloudTags, err := repo.cloud.GetTags()
-	if nil != err {
-		return
+	if err != nil || len(cloudTags) == 0 {
+		return nil, err
 	}
-	for _, tag := range cloudTags {
-		index, _ := repo.store.GetIndex(tag.ID)
-		if nil == index {
-			_, index, err = repo.downloadCloudIndex(tag.ID, context)
-			if nil != err {
-				return
+	// 同一快照可以有多个标签。每个索引只读一次，保留各自的名称和更新时间。
+	var ids []string
+	positions := make(map[string][]int, len(cloudTags))
+	for i, tag := range cloudTags {
+		if tag == nil || !util.IsValidID(tag.ID) {
+			return nil, cloud.ErrCloudCheckFailed
+		}
+		if len(positions[tag.ID]) == 0 {
+			ids = append(ids, tag.ID)
+		}
+		positions[tag.ID] = append(positions[tag.ID], i)
+	}
+	logs := make([]*Log, len(cloudTags))
+	err = cloud.ReadMetadataBatch(repo.cloud, len(ids), func(i int) error {
+		id := ids[i]
+		index, readErr := repo.store.GetIndex(id)
+		if readErr != nil || index == nil || index.ID != id || validateSyncIndex(index) != nil || !index.VerifyAESKey(repo.store.AesKey) {
+			_, index, readErr = repo.downloadCloudIndex(id, context)
+			if readErr != nil {
+				return readErr
 			}
 		}
-
-		var log *Log
-		log, err = repo.getLog(index, false)
-		if nil != err {
-			return
+		log, readErr := repo.getLog(index, false)
+		if readErr != nil {
+			return readErr
 		}
-		log.Tag = tag.Name
-		log.HTagUpdated = tag.Updated
-		ret = append(ret, log)
+		for _, pos := range positions[id] {
+			entry := *log
+			entry.Tag = cloudTags[pos].Name
+			entry.HTagUpdated = cloudTags[pos].Updated
+			logs[pos] = &entry
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	sort.Slice(ret, func(i, j int) bool { return ret[i].Created > ret[j].Created })
-	return
+	sort.SliceStable(logs, func(i, j int) bool { return logs[i].Created > logs[j].Created })
+	return logs, nil
 }
 
 func (repo *Repo) GetTagLogs() (ret []*Log, err error) {

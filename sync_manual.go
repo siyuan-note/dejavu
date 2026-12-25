@@ -17,7 +17,6 @@
 package dejavu
 
 import (
-	"path/filepath"
 	"sync"
 	"time"
 
@@ -206,32 +205,8 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 	if err = repo.archiveDiscardedDownloadPaths(downloadPaths.discarded, mergeResult, context); err != nil {
 		return
 	}
-	if 0 < len(mergeResult.Conflicts) {
-		now := mergeResult.Time.Format("2006-01-02-150405")
-		temp := filepath.Join(repo.TempPath, "repo", "sync", "conflicts", now)
-		for i, file := range mergeResult.Conflicts {
-			var checkoutTmp *entity.File
-			checkoutTmp, err = repo.store.GetFile(file.ID)
-			if nil != err {
-				logging.LogErrorf("get file failed: %s", err)
-				return
-			}
-
-			err = repo.checkoutFile(checkoutTmp, temp, i+1, len(mergeResult.Conflicts), context)
-			if nil != err {
-				logging.LogErrorf("checkout file failed: %s", err)
-				return
-			}
-
-			absPath := filepath.Join(temp, checkoutTmp.Path)
-			err = repo.genSyncHistory(now, file.Path, absPath)
-			if nil != err {
-				logging.LogErrorf("generate sync history failed: %s", err)
-				err = ErrCloudGenerateConflictHistory
-				return
-			}
-			mergeResult.HistoryPaths = append(mergeResult.HistoryPaths, file.Path)
-		}
+	if err = repo.archiveSyncConflicts(mergeResult.Conflicts, mergeResult, context); err != nil {
+		return
 	}
 
 	// 数据变更后还原文件
@@ -311,10 +286,29 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 		return
 	}
 
+	// 手动单向上传需要确认整个目标快照可以恢复。自动双向同步仍只检查本次新增引用。
+	_, local := repo.cloud.(*cloud.Local)
+	_, lookup := repo.cloud.(cloud.SyncObjectLookup)
+	verifyAll := local || lookup || repo.isCloudSiYuan()
 	if cloudLatest.ID == latest.ID {
-		// 数据一致，直接返回
+		if verifyAll {
+			files, readErr := repo.syncIndexFiles(latest)
+			if readErr != nil {
+				return trafficStat, readErr
+			}
+			if err = repo.uploadSyncObjects(files, trafficStat, context, syncUploadOptions{checkAll: true}); err != nil {
+				return
+			}
+			if err = repo.checkCloudSyncBase(base, context, "after-manual-verification"); err != nil {
+				return
+			}
+		}
 		if repo.syncSource != "" {
 			err = repo.updateLatestSyncSource(latest)
+		}
+		if err == nil && verifyAll && base.ref.exists && base.ref.id == cloudLatest.ID {
+			// 主引用发布成功后，历史清单仍可能写入失败。手动核验通过后补回缺失的条目，不重复发布主引用。
+			err = repo.updateCloudIndexesV2(cloudLatest, trafficStat, context)
 		}
 		return
 	}
@@ -351,20 +345,23 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 		}
 	}
 
-	// 计算云端缺失的文件
-	remoteIDs := make(map[string]bool, len(cloudLatest.Files))
-	for _, id := range cloudLatest.Files {
-		remoteIDs[id] = true
-	}
-	var uploadFiles []*entity.File
-	for _, uploadFile := range links.unlinked(localFiles) {
-		if !remoteIDs[uploadFile.ID] {
-			uploadFiles = append(uploadFiles, uploadFile)
+	uploadFiles := links.unlinked(localFiles)
+	if !verifyAll {
+		remoteIDs := make(map[string]bool, len(cloudLatest.Files))
+		for _, id := range cloudLatest.Files {
+			remoteIDs[id] = true
 		}
+		var added []*entity.File
+		for _, file := range uploadFiles {
+			if !remoteIDs[file.ID] {
+				added = append(added, file)
+			}
+		}
+		uploadFiles = added
 	}
 
 	// 单向上传需要补齐目标分块；即使最新快照引用了分块，也以对象是否存在为准。
-	if err = repo.uploadSyncObjects(uploadFiles, trafficStat, context, syncUploadOptions{cloudFiles: cloudFiles}); err != nil {
+	if err = repo.uploadSyncObjects(uploadFiles, trafficStat, context, syncUploadOptions{cloudFiles: cloudFiles, checkAll: true, initial: cloudLatest.ID == ""}); err != nil {
 		return
 	}
 

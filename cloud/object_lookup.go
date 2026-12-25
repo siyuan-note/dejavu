@@ -2,12 +2,34 @@ package cloud
 
 import (
 	"path"
+	"strings"
 	"sync"
 
 	"golang.org/x/sync/errgroup"
 )
 
-// SyncObjectSizes 让同步读取对象大小，不改变备份使用的 Cloud 接口。
+// SyncObjectStat 保留同次列表或单对象查询得到的大小和 ETag。大小为零时需要直接读取对象确认。
+type SyncObjectStat struct {
+	Size int64
+	ETag string
+}
+
+// SyncObjectLookup 可选地提供批量查询。仅在确定对象不存在时才从结果中省略该项。
+type SyncObjectLookup interface {
+	GetSyncObjects(ids []string) (map[string]SyncObjectStat, int)
+}
+
+func syncObjectSizes(found map[string]SyncObjectStat, requests int) (map[string]int64, int) {
+	sizes := make(map[string]int64, len(found))
+	for id, info := range found {
+		if info.Size > 0 {
+			sizes[id] = info.Size
+		}
+	}
+	return sizes, requests
+}
+
+// SyncObjectSizes 兼容只提供大小查询的存储服务。
 type SyncObjectSizes interface {
 	GetSyncObjectSizes(ids []string) (sizes map[string]int64, requests int)
 }
@@ -23,20 +45,21 @@ func objectKeysByID(ids []string, root string) (keys []string, idsByKey map[stri
 	return
 }
 
-func sizesByObjectID(sizes map[string]int64, idsByKey map[string]string) map[string]int64 {
-	ret := make(map[string]int64, len(sizes))
-	for key, size := range sizes {
-		ret[idsByKey[key]] = size
+func statsByObjectID(found map[string]SyncObjectStat, idsByKey map[string]string) map[string]SyncObjectStat {
+	ret := make(map[string]SyncObjectStat, len(found))
+	for key, info := range found {
+		ret[idsByKey[key]] = info
 	}
 	return ret
 }
 
+const minimumListKeys = 8
+
 // 一次检查同一分片下的多个对象；列表不完整时只逐个查询未确认的键。
-func sizesByObjectListing(keys []string, concurrent int, list func(string) (map[string]int64, bool)) (sizes map[string]int64, unchecked []string, requests int) {
-	sizes = make(map[string]int64)
-	const minimumListKeys = 8
-	if len(keys) < minimumListKeys {
-		return sizes, keys, 0
+func statsByObjectListing(keys []string, concurrent, minimum int, list func(string, int) (map[string]SyncObjectStat, bool, int)) (stats map[string]SyncObjectStat, unchecked []string, requests int) {
+	stats = make(map[string]SyncObjectStat)
+	if len(keys) < minimum {
+		return stats, keys, 0
 	}
 	shards := make(map[string][]string)
 	for _, key := range keys {
@@ -49,18 +72,18 @@ func sizesByObjectListing(keys []string, concurrent int, list func(string) (map[
 	var lists errgroup.Group
 	lists.SetLimit(concurrent)
 	for prefix, group := range shards {
-		if len(group) < minimumListKeys {
+		if len(group) < minimum {
 			individual = append(individual, group...)
 			continue
 		}
-		requests++
 		lists.Go(func() error {
-			found, complete := list(prefix)
+			found, complete, count := list(prefix, len(group))
 			mu.Lock()
 			defer mu.Unlock()
+			requests += count
 			for _, key := range group {
-				if size := found[key]; size > 0 {
-					sizes[key] = size
+				if info, ok := found[key]; ok && (info.Size > 0 || complete) {
+					stats[key] = info
 				} else if !complete {
 					unchecked = append(unchecked, key)
 				}
@@ -69,7 +92,7 @@ func sizesByObjectListing(keys []string, concurrent int, list func(string) (map[
 		})
 	}
 	_ = lists.Wait()
-	return sizes, append(individual, unchecked...), requests
+	return stats, append(individual, unchecked...), requests
 }
 
 func missingSizedObjects(ids []string, sizes map[string]int64) (ret []string) {
@@ -79,4 +102,19 @@ func missingSizedObjects(ids []string, sizes map[string]int64) (ret []string) {
 		}
 	}
 	return ret
+}
+
+// If-None-Match 允许弱比较。部分服务的 304 不附带 ETag，有明确响应版本时不能忽略其中的矛盾。
+func matchesNotModified(requested, returned string, siyuan bool) bool {
+	if returned == "" {
+		return true
+	}
+	value := func(tag string) string {
+		tag = strings.Trim(strings.TrimPrefix(tag, "W/"), "\"")
+		if siyuan {
+			tag = strings.TrimSuffix(tag, ".gz")
+		}
+		return tag
+	}
+	return value(requested) == value(returned)
 }

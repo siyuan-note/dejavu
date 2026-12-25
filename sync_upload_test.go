@@ -422,7 +422,7 @@ func TestSyncUploadRejectsDifferentHistoricalLegacyRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	saved, err := decodeCloudFile(historical.ID, data)
+	saved, err := decodeCloudFile(historical.ID, data.decoded)
 	if err != nil || !equalSyncFileVersion(historical, saved) {
 		t.Fatalf("historical record was overwritten: %+v, %v", saved, err)
 	}
@@ -883,4 +883,87 @@ func TestSyncLegacyCacheDoesNotProveChunkPresence(t *testing.T) {
 	syncAssetTestRepo(t, reader)
 	requireSyncText(t, reader, "/copy.txt", content)
 	requireSyncText(t, reader, "/old.txt", content)
+}
+
+func TestSyncLocalSmallUploadFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		limit     int
+		breakFile bool
+	}{
+		{"serial", 1, false},
+		{"chunk", 2, false},
+		{"file", 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			r := newAssetTestRepo(t, root, filepath.Join(root, "cloud"), "local", false)
+			r.cloud.GetConf().Local.ConcurrentReqs = tc.limit
+			syncAssetTestRepo(t, r)
+			base := requireSyncBaseline(t, r)
+			file := indexSyncUploadFile(t, r, "/new.txt", "new content", 2)
+
+			// 文件记录和分块可同时写入。一项校验失败必须等另一项结束，不能推进引用。
+			bad, other := file.Chunks[0], file.ID
+			wantChunks := 1
+			if tc.breakFile {
+				bad, other = other, bad
+				wantChunks = 0
+			}
+			_, p, err := r.store.objectAbsPath(bad)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			damaged := bytes.Clone(data)
+			damaged[0] ^= 1
+			if err = os.WriteFile(p, damaged, 0644); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err = r.Sync(nil); err == nil {
+				t.Fatal("published invalid object")
+			}
+			if head, err := r.cloud.DownloadObject(cloudLatestRef); err != nil || string(head) != base.ID || requireSyncBaseline(t, r).ID != base.ID {
+				t.Fatalf("commit advanced on upload failure: %s, %v", head, err)
+			}
+			key, err := objectKey(other)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = r.cloud.DownloadObject(key)
+			if tc.limit == 1 && !errors.Is(err, cloud.ErrCloudObjectNotFound) {
+				t.Fatalf("serial transfer continued after failure: %v", err)
+			}
+			if tc.limit == 2 && err != nil {
+				t.Fatalf("incomplete parallel upload: %v", err)
+			}
+			if err = os.WriteFile(p, data, 0644); err != nil {
+				t.Fatal(err)
+			}
+			_, stats, err := r.Sync(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stats.UploadChunkCount != wantChunks || requireSyncBaseline(t, r).ID == base.ID {
+				t.Fatalf("did not recover on retry: %+v", stats)
+			}
+			for _, id := range []string{file.ID, file.Chunks[0]} {
+				key, err := objectKey(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				body, err := r.cloud.DownloadObject(key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want, err := os.ReadFile(filepath.Join(r.Path, key))
+				if err != nil || !bytes.Equal(body, want) {
+					t.Fatalf("object mismatch on retry: %v", err)
+				}
+			}
+		})
+	}
 }

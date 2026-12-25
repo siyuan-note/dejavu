@@ -54,12 +54,19 @@ func TestLatestRejectsInvalidRef(t *testing.T) {
 }
 
 func TestLatestRecovery(t *testing.T) {
-	for _, mode := range []string{"recover", "offline", "missing", "auth", "corrupt"} {
+	for _, mode := range []string{"recover", "offline", "missing", "auth", "corrupt", "incomplete", "duplicate"} {
 		t.Run(mode, func(t *testing.T) {
 			indexCache.Clear()
 			c := &indexDownloadCloud{}
 			repo := newIndexDownloadRepo(t, c)
-			index := &entity.Index{ID: "0123456789abcdef0123456789abcdef01234567"}
+			index := &entity.Index{ID: expectedIndexID, Count: 1, Files: []string{otherIndexID}}
+			if mode == "incomplete" {
+				index.Count = 2
+			}
+			if mode == "duplicate" {
+				index.Count = 2
+				index.Files = append(index.Files, otherIndexID)
+			}
 			index.InitAESKeyVerifyVal(repo.store.AesKey)
 			data, err := gulu.JSON.MarshalJSON(index)
 			if err != nil {
@@ -116,6 +123,11 @@ func TestLatestRecovery(t *testing.T) {
 				if mode == "corrupt" && c.downloads != 0 {
 					t.Fatal("downloaded over corrupt index")
 				}
+				if mode == "incomplete" || mode == "duplicate" {
+					if _, statErr := os.Stat(indexPath); !errors.Is(statErr, os.ErrNotExist) {
+						t.Fatal("invalid remote index was persisted")
+					}
+				}
 			}
 			refData, err := os.ReadFile(ref)
 			if err != nil || string(refData) != index.ID {
@@ -123,6 +135,45 @@ func TestLatestRecovery(t *testing.T) {
 			}
 			if c.uploads != 0 || c.removes != 0 {
 				t.Fatal("cloud mutated")
+			}
+		})
+	}
+}
+
+func TestUpdateLatestKeepsUsableSnapshotOnFailure(t *testing.T) {
+	for _, mode := range []string{"missing-record", "same-id", "full-index-write"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			repo := newAssetTestRepo(t, root, filepath.Join(root, "remote"), "local", false)
+			before, err := repo.Latest()
+			if err != nil {
+				t.Fatal(err)
+			}
+			candidate := *before
+			if mode != "same-id" {
+				candidate.ID = strings.Repeat("a", 40)
+			}
+			if mode == "full-index-write" {
+				path := filepath.Join(repo.Path, "full-latest.json")
+				if err = os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				if err = os.Mkdir(path, 0755); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				candidate.Files = []string{strings.Repeat("b", 40)}
+			}
+			if err = repo.UpdateLatest(&candidate); err == nil {
+				t.Fatal("accepted an incomplete snapshot")
+			}
+			indexCache.Clear()
+			after, err := repo.Latest()
+			if err != nil || after.ID != before.ID || !sameSyncManifest(after, before) {
+				t.Fatalf("previous snapshot lost: %+v, %v", after, err)
+			}
+			if got := snapshotFileStateContent(t, repo, after, "/seed.txt"); got != "seed" {
+				t.Fatalf("previous content = %q", got)
 			}
 		})
 	}

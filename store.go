@@ -351,18 +351,24 @@ func (store *Store) readRefs() (ret map[string]bool, err error) {
 	return
 }
 
-func (store *Store) PutIndex(index *entity.Index) (err error) {
+func (store *Store) PutIndex(index *entity.Index) error {
+	_, err := store.putIndex(index)
+	return err
+}
+
+// 返回与落盘内容一致的编码，上传时无需重新打开可能已变化的索引文件。
+func (store *Store) putIndex(index *entity.Index) (data []byte, err error) {
 	dir, file, err := store.indexAbsPath(index.ID)
 	if nil != err {
 		return
 	}
 	if err = os.MkdirAll(dir, 0755); nil != err {
-		return errors.New("put index failed: " + err.Error())
+		return nil, errors.New("put index failed: " + err.Error())
 	}
 
-	data, err := gulu.JSON.MarshalJSON(index)
+	data, err = gulu.JSON.MarshalJSON(index)
 	if nil != err {
-		return errors.New("put index failed: " + err.Error())
+		return nil, errors.New("put index failed: " + err.Error())
 	}
 
 	// Index 仅压缩，不加密
@@ -370,7 +376,7 @@ func (store *Store) PutIndex(index *entity.Index) (err error) {
 
 	err = gulu.File.WriteFileSafer(file, data, 0644)
 	if nil != err {
-		return errors.New("put index failed: " + err.Error())
+		return nil, errors.New("put index failed: " + err.Error())
 	}
 
 	created := time.UnixMilli(index.Created)
@@ -386,7 +392,13 @@ func (store *Store) GetIndex(id string) (ret *entity.Index, err error) {
 	return store.getIndex(id, true)
 }
 
-func (store *Store) getIndex(id string, useCache bool) (ret *entity.Index, err error) {
+func (store *Store) getIndex(id string, useCache bool) (*entity.Index, error) {
+	index, _, err := store.readIndex(id, useCache)
+	return index, err
+}
+
+// 备份需要与校验时完全一致的原始字节。允许使用缓存的调用方无需读取原始文件。
+func (store *Store) readIndex(id string, useCache bool) (ret *entity.Index, encoded []byte, err error) {
 	_, file, err := store.indexAbsPath(id)
 	if nil != err {
 		return
@@ -394,18 +406,17 @@ func (store *Store) getIndex(id string, useCache bool) (ret *entity.Index, err e
 
 	if useCache {
 		if cached, _ := indexCache.Get(store.cachePrefix + id); cached != nil {
-			return cached.(*entity.Index), nil
+			return cached.(*entity.Index), nil, nil
 		}
 	}
 
-	var data []byte
-	data, err = os.ReadFile(file)
+	encoded, err = os.ReadFile(file)
 	if nil != err {
 		return
 	}
 
 	// Index 没有加密，直接解压
-	data, err = store.compressDecoder.DecodeAll(data, nil)
+	data, err := store.compressDecoder.DecodeAll(encoded, nil)
 	if nil == err {
 		ret = &entity.Index{}
 		err = gulu.JSON.UnmarshalJSON(data, ret)
@@ -418,7 +429,12 @@ func (store *Store) getIndex(id string, useCache bool) (ret *entity.Index, err e
 	return
 }
 
-func (store *Store) PutFile(file *entity.File) (err error) {
+func (store *Store) PutFile(file *entity.File) error {
+	return store.putFile(file, nil)
+}
+
+// 下载时直接保留已通过解码和文件 ID 校验的密文。重新加密会让下次校验无法复用云端摘要。
+func (store *Store) putFile(file *entity.File, encoded []byte) (err error) {
 	dir, f, err := store.objectAbsPath(file.ID)
 	if err != nil {
 		return err
@@ -430,20 +446,22 @@ func (store *Store) PutFile(file *entity.File) (err error) {
 		return errors.New("put failed: " + err.Error())
 	}
 
-	data, err := gulu.JSON.MarshalJSON(file)
+	if encoded == nil {
+		data, marshalErr := gulu.JSON.MarshalJSON(file)
+		if marshalErr != nil {
+			return errors.New("put file failed: " + marshalErr.Error())
+		}
+		if encoded, err = store.encodeData(data); err != nil {
+			return
+		}
+	}
+
+	err = gulu.File.WriteFileSafer(f, encoded, 0644)
 	if nil != err {
 		return errors.New("put file failed: " + err.Error())
 	}
-	if data, err = store.encodeData(data); nil != err {
-		return
-	}
 
-	err = gulu.File.WriteFileSafer(f, data, 0644)
-	if nil != err {
-		return errors.New("put file failed: " + err.Error())
-	}
-
-	fileCache.Set(store.cachePrefix+file.ID, file, int64(len(data)))
+	fileCache.Set(store.cachePrefix+file.ID, file, int64(len(encoded)))
 	return
 }
 
@@ -479,7 +497,12 @@ func (store *Store) readFile(id string) (ret *entity.File, err error) {
 	return
 }
 
-func (store *Store) PutChunk(chunk *entity.Chunk) (err error) {
+func (store *Store) PutChunk(chunk *entity.Chunk) error {
+	return store.putChunk(chunk, nil)
+}
+
+// encoded 仅用于已经解码并与分块 ID 核对过的云端数据。
+func (store *Store) putChunk(chunk *entity.Chunk, encoded []byte) (err error) {
 	dir, file, err := store.objectAbsPath(chunk.ID)
 	if err != nil {
 		return err
@@ -487,6 +510,8 @@ func (store *Store) PutChunk(chunk *entity.Chunk) (err error) {
 	filelock.Lock(file)
 	defer filelock.Unlock(file)
 	if gulu.File.IsExist(file) {
+		// 重用已有分块前核对内容，不能让新快照引用已损坏的分块或覆盖不可读的旧数据。
+		_, _, err = store.readChunkLocked(chunk.ID, file)
 		return
 	}
 
@@ -494,12 +519,13 @@ func (store *Store) PutChunk(chunk *entity.Chunk) (err error) {
 		return errors.New("put chunk failed: " + err.Error())
 	}
 
-	data := chunk.Data
-	if data, err = store.encodeData(data); nil != err {
-		return
+	if encoded == nil {
+		if encoded, err = store.encodeData(chunk.Data); err != nil {
+			return
+		}
 	}
 
-	err = gulu.File.WriteFileSafer(file, data, 0644)
+	err = gulu.File.WriteFileSafer(file, encoded, 0644)
 	if nil != err {
 		return errors.New("put chunk failed: " + err.Error())
 	}
@@ -519,6 +545,10 @@ func (store *Store) readChunk(id string) (ret *entity.Chunk, encoded []byte, err
 	}
 	filelock.Lock(file)
 	defer filelock.Unlock(file)
+	return store.readChunkLocked(id, file)
+}
+
+func (store *Store) readChunkLocked(id, file string) (ret *entity.Chunk, encoded []byte, err error) {
 	encoded, err = os.ReadFile(file)
 	if nil != err {
 		return

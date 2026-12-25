@@ -17,10 +17,14 @@
 package cloud
 
 import (
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 )
 
 func TestLocalUploadBytesDoesNotReplaceConcurrentUpload(t *testing.T) {
@@ -120,5 +124,67 @@ func TestLocalUploadObject(t *testing.T) {
 	}
 	if "second" != string(data) {
 		t.Fatalf("overwrite upload did not change data [%s]", data)
+	}
+}
+
+func TestLocalUploadRejectsIncompleteSource(t *testing.T) {
+	for _, overwrite := range []bool{false, true} {
+		for _, cause := range []string{"short", "long", "read failure"} {
+			t.Run(fmt.Sprintf("overwrite=%t/%s", overwrite, cause), func(t *testing.T) {
+				dir := t.TempDir()
+				local := NewLocal(&BaseCloud{Conf: &Conf{Dir: "main", Local: &ConfLocal{Endpoint: dir}}})
+				const key = "refs/latest"
+				item := filepath.Join(dir, "main", key)
+				if overwrite {
+					if err := os.MkdirAll(filepath.Dir(item), 0755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(item, []byte("previous"), 0644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var body io.Reader = strings.NewReader("ab")
+				switch cause {
+				case "long":
+					body = strings.NewReader("abcde")
+				case "read failure":
+					body = io.MultiReader(body, iotest.ErrReader(io.ErrUnexpectedEOF))
+				}
+				n, err := local.upload(key, body, 4, overwrite)
+				if err == nil || n != 0 {
+					t.Errorf("accepted source: n=%d err=%v", n, err)
+				}
+				data, err := os.ReadFile(item)
+				if overwrite && (err != nil || string(data) != "previous") || !overwrite && !os.IsNotExist(err) {
+					t.Errorf("destination changed: data=%q err=%v", data, err)
+				}
+				entries, err := os.ReadDir(filepath.Dir(item))
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, entry := range entries {
+					if entry.Name() != "latest" {
+						t.Fatal("temporary upload left behind")
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestLocalUploadCleansFailedReplacement(t *testing.T) {
+	dir := t.TempDir()
+	local := NewLocal(&BaseCloud{Conf: &Conf{Dir: "main", Local: &ConfLocal{Endpoint: dir}}})
+	const key = "refs/latest"
+	item := filepath.Join(dir, "main", key)
+	if err := os.MkdirAll(item, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := local.UploadBytes(key, []byte("updated"), true); err == nil {
+		t.Fatal("replaced a directory")
+	}
+	entries, err := os.ReadDir(filepath.Dir(item))
+	if err != nil || len(entries) != 1 || !entries[0].IsDir() || entries[0].Name() != "latest" {
+		t.Fatalf("unexpected files after failure: %d err=%v", len(entries), err)
 	}
 }

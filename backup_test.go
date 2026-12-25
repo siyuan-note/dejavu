@@ -17,9 +17,11 @@
 package dejavu
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -43,17 +45,13 @@ func (tracking *trackingLocalCloud) GetRefsFiles() (fileIDs []string, refs []*cl
 	return tracking.Local.GetRefsFiles()
 }
 
-func (tracking *trackingLocalCloud) UploadObject(filePath string, overwrite bool) (length int64, err error) {
+func (tracking *trackingLocalCloud) UploadBytes(filePath string, data []byte, overwrite bool) (int64, error) {
 	if strings.HasPrefix(filePath, "indexes/") {
 		tracking.indexUploads.Add(1)
 		if tracking.failIndexUpload.Load() {
 			return 0, errTestIndexUpload
 		}
 	}
-	return tracking.Local.UploadObject(filePath, overwrite)
-}
-
-func (tracking *trackingLocalCloud) UploadBytes(filePath string, data []byte, overwrite bool) (int64, error) {
 	if strings.HasPrefix(filePath, "refs/tags/") {
 		tracking.tagUploads.Add(1)
 	}
@@ -231,4 +229,168 @@ func newUploadTagIndexTestRepo(t *testing.T) (repo *Repo, index *entity.Index, t
 	tracking.indexUploads.Store(0)
 	tracking.tagUploads.Store(0)
 	return
+}
+
+type droppedBackupWrite struct {
+	*trackingLocalCloud
+	key string
+}
+
+func (c droppedBackupWrite) UploadBytes(key string, data []byte, overwrite bool) (int64, error) {
+	if key == c.key || (c.key == "check/indexes/" && strings.HasPrefix(key, c.key)) {
+		return int64(len(data)), nil
+	}
+	return c.trackingLocalCloud.UploadBytes(key, data, overwrite)
+}
+
+func TestUploadTagIndexConfirmsPublication(t *testing.T) {
+	for _, mode := range []string{"index", "tag", "old tag"} {
+		t.Run(mode, func(t *testing.T) {
+			repo, prior, tracking := newUploadTagIndexTestRepo(t)
+			writeAssetTestFile(t, repo, "/added.txt", "not synced", 32)
+			next, err := repo.Index("next", true, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if next.ID == prior.ID {
+				t.Fatal("missing local change")
+			}
+			const key = "refs/tags/reserved"
+			if err = repo.AddTag(next.ID, "reserved"); err != nil {
+				t.Fatal(err)
+			}
+			drop := key
+			if mode == "index" {
+				drop = "indexes/" + next.ID
+			} else if mode == "old tag" {
+				if _, err = tracking.UploadBytes(key, []byte(prior.ID), true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			repo.cloud = droppedBackupWrite{tracking, drop}
+			if _, _, _, err = repo.UploadTagIndex("reserved", next.ID, nil); err == nil {
+				t.Error("reported success without a recoverable backup")
+			}
+			tag, err := tracking.DownloadObject(key)
+			if mode == "old tag" {
+				if err != nil || string(tag) != prior.ID {
+					t.Fatalf("previous backup changed: %q, %v", tag, err)
+				}
+			} else if !errors.Is(err, cloud.ErrCloudObjectNotFound) {
+				t.Fatalf("published incomplete backup: %q, %v", tag, err)
+			}
+			repo.cloud = tracking
+			if _, _, _, err = repo.UploadTagIndex("reserved", next.ID, nil); err != nil {
+				t.Fatal(err)
+			}
+			if tag, err = tracking.DownloadObject(key); err != nil || string(tag) != next.ID {
+				t.Fatalf("backup unavailable after retry: %q, %v", tag, err)
+			}
+		})
+	}
+}
+
+func TestPurgeChecksLocallyUploadedBackupBeforeFirstCleanup(t *testing.T) {
+	for _, idle := range []bool{false, true} {
+		name := "immediate"
+		if idle {
+			name = "after idle cleanup"
+		}
+		t.Run(name, func(t *testing.T) {
+			repo, first, backend := newUploadTagIndexTestRepo(t)
+			if err := repo.ConfigureSyncSource("backup origin"); err != nil {
+				t.Fatal(err)
+			}
+			if err := repo.AddTag(first.ID, "offline"); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, _, err := repo.UploadTagIndex("offline", first.ID, nil); err != nil {
+				t.Fatal(err)
+			}
+			hook := &purgeListHook{Cloud: backend, omit: "refs/tags/offline", omitFromTags: true, onList: func(string) {}}
+			if idle {
+				repo.cloud = hook
+				if _, err := repo.PurgeCloud(); err != nil && !errors.Is(err, ErrCloudSyncChanged) {
+					t.Fatal(err)
+				}
+				repo.cloud = backend
+			}
+			writeAssetTestFile(t, repo, "/doc.txt", "next revision", 33)
+			if _, err := repo.Index("next", true, nil); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := repo.SyncUpload(nil); err != nil {
+				t.Fatal(err)
+			}
+			repo.cloud = hook
+			if stat, err := repo.PurgeCloud(); !errors.Is(err, ErrCloudSyncChanged) {
+				t.Fatalf("cleanup ignored a missing backup: %+v, %v", stat, err)
+			}
+			if _, err := backend.DownloadObject("indexes/" + first.ID); err != nil {
+				t.Fatal(err)
+			}
+			if err := backend.RemoveObject("refs/tags/offline"); err != nil {
+				t.Fatal(err)
+			}
+			if stat, err := repo.PurgeCloud(); err != nil || stat.Indexes != 1 {
+				t.Fatalf("cleanup after backup removal: %+v, %v", stat, err)
+			}
+		})
+	}
+}
+
+func TestNewSiYuanBackupIncludesCheckIndex(t *testing.T) {
+	repo, _, backend := newUploadTagIndexTestRepo(t)
+	writeAssetTestFile(t, repo, "/added.txt", "unsynced", 32)
+	index, err := repo.Index("local only", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := repo.syncIndexFiles(index)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 云端未保存校验清单时，不应上传无法在后台核对的索引。
+	repo.cloud = droppedBackupWrite{backend, "check/indexes/"}
+	if err = repo.uploadNewSiYuanBackup(index, files, &TrafficStat{}, nil); err == nil {
+		t.Fatal("accepted an unconfirmed check index")
+	}
+	if _, err = backend.DownloadObject("indexes/" + index.ID); !errors.Is(err, cloud.ErrCloudObjectNotFound) {
+		t.Fatalf("uploaded backup without check index: %v", err)
+	}
+
+	repo.cloud = backend
+	traffic := &TrafficStat{}
+	if err = repo.uploadNewSiYuanBackup(index, files, traffic, nil); err != nil {
+		t.Fatal(err)
+	}
+	_, stored, err := repo.downloadCloudIndex(index.ID, nil)
+	if err != nil || !sameSyncManifest(stored, index) || stored.CheckIndexID == "" {
+		t.Fatalf("incomplete backup: %v", err)
+	}
+	local, err := repo.store.getIndex(index.ID, false)
+	if err != nil || index.CheckIndexID != "" || local.CheckIndexID != "" {
+		t.Fatalf("local snapshot modified: %v", err)
+	}
+	data, err := backend.DownloadObject("check/indexes/" + stored.CheckIndexID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := repo.store.compressDecoder.DecodeAll(data, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var check entity.CheckIndex
+	if err = json.Unmarshal(raw, &check); err != nil || check.ID != stored.CheckIndexID || check.IndexID != index.ID || len(check.Files) != len(files) {
+		t.Fatalf("incorrect check index: %+v, %v", check, err)
+	}
+	for i, f := range files {
+		if check.Files[i].ID != f.ID || !slices.Equal(check.Files[i].Chunks, f.Chunks) {
+			t.Fatalf("incomplete file %d", i)
+		}
+	}
+	if traffic.APIGet != 2 || traffic.APIPut != 2 || traffic.UploadFileCount != 2 || traffic.UploadBytes == 0 || traffic.DownloadBytes != traffic.UploadBytes {
+		t.Fatalf("unexpected backup requests: %+v", traffic)
+	}
 }

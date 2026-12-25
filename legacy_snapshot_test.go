@@ -42,14 +42,18 @@ func legacySnapshotFixture(t *testing.T, syncCloud bool) (*Repo, *entity.Index, 
 	for _, f := range records {
 		broken.Files = append(broken.Files, entity.NewFile(f.Path, f.Size, f.Updated).ID)
 	}
-	if err = repo.UpdateLatest(&broken); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected missing legacy record: %v", err)
+	// 直接还原旧版中断后的磁盘状态；新版 UpdateLatest 不会发布这类索引。
+	if err = repo.store.PutIndex(&broken); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(repo.Path, "refs", "latest"), []byte(broken.ID), 0644); err != nil {
+		t.Fatal(err)
 	}
 	return repo, base, &broken
 }
 
 func TestLegacySnapshotRecovery(t *testing.T) {
-	for _, name := range []string{"unchanged", "offline edits"} {
+	for _, name := range []string{"unchanged", "offline edits", "cached legacy records"} {
 		t.Run(name, func(t *testing.T) {
 			repo, base, broken := legacySnapshotFixture(t, true)
 			edit := name == "offline edits"
@@ -69,6 +73,21 @@ func TestLegacySnapshotRecovery(t *testing.T) {
 				t.Fatal("precheck changed repository")
 			}
 			workspace := snapshotTestFiles(t, repo.DataPath)
+			if name == "cached legacy records" {
+				records, err := repo.GetFiles(base)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i, record := range records {
+					legacy := *record
+					legacy.ID = broken.Files[i]
+					repo.store.cacheFile(&legacy)
+				}
+				fileCache.Wait()
+				if _, err = repo.GetFiles(broken); err != nil {
+					t.Fatalf("failed to prime cache: %v", err)
+				}
+			}
 			index, created, err := repo.IndexWithResult("repair", true, nil)
 			if err != nil || !created || index.ID == broken.ID || index.ID == base.ID {
 				t.Fatalf("repair: index=%v created=%v err=%v", index, created, err)

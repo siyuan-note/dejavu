@@ -151,15 +151,11 @@ func (repo *Repo) rememberFile(file *entity.File, stamp fileStamp) {
 
 // saveFileState 只发布已验证且属于目标快照的记录；缓存读写失败不影响已认证的快照。
 // 缓存未成功保存时保留写入标记，后续操作重新核对内容。
-func (repo *Repo) saveFileState(index *entity.Index) error {
+func (repo *Repo) saveFileState(index *entity.Index, files []*entity.File) error {
 	repo.fileStateMu.Lock()
 	defer repo.fileStateMu.Unlock()
 	if repo.fileState == nil || (!repo.fileState.dirty && repo.fileState.IndexID == index.ID) {
 		return nil
-	}
-	files, err := repo.getFiles(index.Files)
-	if err != nil {
-		return err
 	}
 	state := repo.newFileState()
 	state.IndexID = index.ID

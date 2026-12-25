@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -100,22 +101,26 @@ func (repo *Repo) NewCloudRepoLogLoader(cache *CloudSnapshotCache) (func(int) ([
 		if page > pages {
 			return logs, pages, total, nil
 		}
-		for _, item := range view.manifest[(page-1)*32 : min(page*32, total)] {
+		entries := view.manifest[(page-1)*32 : min(page*32, total)]
+		logs = make([]*Log, len(entries))
+		err := cloud.ReadMetadataBatch(s3, len(entries), func(i int) error {
+			item := entries[i]
 			index, readErr := repo.cachedCloudSnapshotIndex(s3, state, item.ID, view.objects[item.ID])
 			if errors.Is(readErr, cloud.ErrCloudObjectNotFound) {
 				// 清单可能先于索引上传完成；不缓存缺失，下次查询继续读取。
-				continue
+				return nil
 			}
 			if readErr != nil {
-				repo.observeCloudSnapshotList(readErr)
-				return nil, 0, 0, readErr
+				return readErr
 			}
-			log, readErr := repo.getLog(index, false)
-			if readErr != nil {
-				return nil, 0, 0, readErr
-			}
-			logs = append(logs, log)
+			logs[i], readErr = repo.getLog(index, false)
+			return readErr
+		})
+		if err != nil {
+			repo.observeCloudSnapshotList(err)
+			return nil, 0, 0, err
 		}
+		logs = slices.DeleteFunc(logs, func(log *Log) bool { return log == nil })
 		return logs, pages, total, nil
 	}, nil
 }
@@ -143,17 +148,9 @@ func (repo *Repo) refreshCloudSnapshotView(s3 *cloud.S3, state *cloudSnapshotSta
 			if decodeErr != nil {
 				return nil, decodeErr
 			}
-			var parsed *cloud.Indexes
-			if err = json.Unmarshal(decoded, &parsed); err != nil {
-				return nil, err
-			}
-			if parsed == nil {
-				return nil, errors.New("invalid cloud snapshot list")
-			}
-			for _, item := range parsed.Indexes {
-				if item == nil || !util.IsValidID(item.ID) {
-					return nil, errors.New("invalid cloud snapshot list entry")
-				}
+			parsed, parseErr := cloud.DecodeIndexes(decoded)
+			if parseErr != nil {
+				return nil, parseErr
 			}
 			manifest = parsed.Indexes
 		}
@@ -230,15 +227,15 @@ func (repo *Repo) cachedCloudSnapshotIndex(s3 *cloud.S3, state *cloudSnapshotSta
 		if readErr != nil {
 			return nil, readErr
 		}
-		index := &entity.Index{}
-		if readErr = json.Unmarshal(decoded, index); readErr != nil {
+		index, readErr := cloud.DecodeIndex(id, decoded)
+		if readErr != nil {
 			return nil, readErr
-		}
-		if index.ID != id {
-			return nil, errors.New("cloud index ID mismatch")
 		}
 		if !index.VerifyAESKey(repo.store.AesKey) {
 			return nil, cloud.ErrDecryptFailed
+		}
+		if index.Count == 0 {
+			index.Count = len(index.Files)
 		}
 		index.Files = nil
 		// 列举后又被覆盖的对象可以用于本次显示，但不能登记为列举时的旧版本。
@@ -304,8 +301,9 @@ func (repo *Repo) cachedCloudSnapshotTags(s3 *cloud.S3, state *cloudSnapshotStat
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	logs := []*Log{}
-	for _, name := range names {
+	logs := make([]*Log, len(names))
+	err = cloud.ReadMetadataBatch(s3, len(names), func(i int) error {
+		name := names[i]
 		info := tags[name]
 		stamp := cloudSnapshotObjectStamp(info)
 		state.mu.Lock()
@@ -314,11 +312,11 @@ func (repo *Repo) cachedCloudSnapshotTags(s3 *cloud.S3, state *cloudSnapshotStat
 		if !exists || stamp.ETag == "" || stamp != ref.stamp {
 			data, etag, _, readErr := s3.DownloadObjectIfChanged(path.Join("refs/tags", name), "")
 			if readErr != nil {
-				return nil, readErr
+				return readErr
 			}
 			id := string(data)
 			if !util.IsValidID(id) {
-				return nil, errors.New("invalid cloud snapshot tag reference")
+				return errors.New("invalid cloud snapshot tag reference")
 			}
 			ref = cachedCloudSnapshotRef{stamp: stamp, id: id}
 			if stamp.ETag != "" && etag == stamp.ETag {
@@ -329,17 +327,21 @@ func (repo *Repo) cachedCloudSnapshotTags(s3 *cloud.S3, state *cloudSnapshotStat
 		}
 		index, readErr := repo.cachedCloudSnapshotIndex(s3, state, ref.id, objects[ref.id])
 		if readErr != nil {
-			return nil, readErr
+			return readErr
 		}
 		log, readErr := repo.getLog(index, false)
 		if readErr != nil {
-			return nil, readErr
+			return readErr
 		}
 		log.Tag = path.Base(name)
 		if !info.LastModified.IsZero() {
 			log.HTagUpdated = info.LastModified.Format("2006-01-02 15:04:05")
 		}
-		logs = append(logs, log)
+		logs[i] = log
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	sort.SliceStable(logs, func(i, j int) bool { return logs[i].Created > logs[j].Created })
 	return logs, nil

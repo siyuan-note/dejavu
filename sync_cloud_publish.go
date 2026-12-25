@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/88250/gulu"
 	"github.com/siyuan-note/dejavu/cloud"
+	"github.com/siyuan-note/dejavu/util"
 	"github.com/siyuan-note/eventbus"
 	"github.com/siyuan-note/logging"
 )
@@ -43,6 +46,15 @@ type conditionalCloudRef interface {
 	UploadBytesIfUnchanged(key string, data []byte, etag string, exists bool) (int64, error)
 }
 
+// S3 能返回本次条件写的版本，WebDAV 在条件写内完成逐字节核对。
+func uploadConditionalBytes(writer conditionalCloudRef, key string, data []byte, tag string, exists bool) (int64, string, error) {
+	if s3, ok := writer.(*cloud.S3); ok {
+		return s3.UploadBytesIfUnchangedWithVersion(key, data, tag, exists)
+	}
+	length, err := writer.UploadBytesIfUnchanged(key, data, tag, exists)
+	return length, "", err
+}
+
 func (repo *Repo) readCloudSyncRef(context map[string]interface{}, versioned bool) (ref cloudSyncRef, err error) {
 	if err = repo.checkoutCanceled(); err != nil {
 		return
@@ -68,13 +80,26 @@ func (repo *Repo) readCloudSyncRef(context map[string]interface{}, versioned boo
 	return ref, nil
 }
 
+// 目录和 GET 提供的版本相互矛盾时，即使旧缓存的主引用恰好与序号相同，也不能推进同步点。
+// 七牛 SDK 对压缩传输的 ETag 去掉 .gz 后缀，S3 等其他服务的版本标记仍按原值比较。
+func (repo *Repo) cloudVersionMismatch(listed, got string) bool {
+	if listed == "" || got == "" || strings.HasPrefix(listed, "W/") {
+		return false
+	}
+	got = strings.Trim(got, "\"")
+	if repo.isCloudSiYuan() {
+		got = strings.TrimSuffix(got, ".gz")
+	}
+	return strings.Trim(listed, "\"") != got
+}
+
 // 主引用与序号引用分歧或条件写入冲突时，优先用对象列表独立确认 GET 读到的版本。
 func (repo *Repo) confirmCloudSyncRef(ref cloudSyncRef, sequence cloudSyncSequence) error {
 	if err := repo.checkoutCanceled(); err != nil {
 		return err
 	}
 	if sequence.latestETag != "" && ref.etag != "" && !strings.HasPrefix(sequence.latestETag, "W/") {
-		if strings.Trim(sequence.latestETag, `"`) != strings.Trim(ref.etag, `"`) {
+		if repo.cloudVersionMismatch(sequence.latestETag, ref.etag) {
 			return ErrCloudSyncChanged
 		}
 		return nil
@@ -101,7 +126,10 @@ func (repo *Repo) checkCloudSyncBase(base cloudSyncBase, context map[string]inte
 		if sequence.err != nil {
 			return sequence.err
 		}
-		if sequence.number != base.sequence.number || sequence.id != base.sequence.id {
+		if sequence.number != base.sequence.number || sequence.id != base.sequence.id ||
+			repo.cloudVersionMismatch(sequence.latestETag, base.ref.etag) ||
+			repo.cloudVersionMismatch(sequence.latestETag, base.sequence.latestETag) ||
+			(sequence.listedLatest && !base.ref.exists) {
 			logging.LogWarnf("cloud sync validation failed [stage=%s, reason=sequence-changed, expected=%d, observed=%d, snapshot_changed=%t]",
 				stage, base.sequence.number, sequence.number, sequence.id != base.sequence.id)
 			return ErrCloudSyncChanged
@@ -119,7 +147,7 @@ func (repo *Repo) checkCloudSyncBase(base cloudSyncBase, context map[string]inte
 	return repo.checkCloudLease(stage)
 }
 
-func (repo *Repo) publishCloudSyncRef(base cloudSyncBase, id string, localRef bool, context map[string]interface{}) (int64, error) {
+func (repo *Repo) publishCloudSyncRef(base cloudSyncBase, id string, context map[string]interface{}) (int64, error) {
 	eventbus.Publish(eventbus.EvtCloudBeforeUploadRef, context, cloudLatestRef)
 	if err := repo.checkCloudSyncBase(base, context, "before-publish"); err != nil {
 		return 0, err
@@ -134,6 +162,10 @@ func (repo *Repo) publishCloudSyncRef(base cloudSyncBase, id string, localRef bo
 			logging.LogWarnf("cloud sync validation failed [stage=publish, reason=conditional-write-conflict]")
 			return 0, ErrCloudSyncChanged
 		}
+		if err == nil && repo.isCloudS3() {
+			// 条件写成功也需要核对主引用。WebDAV 已在条件写方法内完成回读。
+			return length, repo.verifyPublishedCloudSyncRef(base.ref, id)
+		}
 		if !errors.Is(err, cloud.ErrCloudConditionalWriteUnsupported) {
 			return length, err
 		}
@@ -142,13 +174,8 @@ func (repo *Repo) publishCloudSyncRef(base cloudSyncBase, id string, localRef bo
 			return 0, err
 		}
 	}
-	var length int64
-	var err error
-	if localRef {
-		length, err = repo.cloud.UploadObject(cloudLatestRef, true)
-	} else {
-		length, err = repo.cloud.UploadBytes(cloudLatestRef, data, true)
-	}
+	// 发布已核实的快照 ID，避免重读本地 refs/latest 时把另一份未上传的快照发布到云端。
+	length, err := repo.cloud.UploadBytes(cloudLatestRef, data, true)
 	if err != nil {
 		return length, err
 	}
@@ -198,6 +225,9 @@ func (repo *Repo) resolveS3PublishConflict(s3 *cloud.S3, base cloudSyncBase, id 
 			return int64(len(id)), nil
 		}
 		length, err := s3.UploadBytesIfUnchanged(cloudLatestRef, []byte(id), base.ref.etag, base.ref.exists)
+		if err == nil {
+			return length, repo.verifyPublishedCloudSyncRef(base.ref, id)
+		}
 		if errors.Is(err, cloud.ErrCloudConditionalWriteUnsupported) {
 			break
 		}
@@ -285,4 +315,134 @@ func (repo *Repo) retryPublishedSiYuanSyncRef(backend *cloud.SiYuan, base cloudS
 	}
 	logging.LogWarnf("cloud sync validation failed [stage=after-publish, reason=reference-readback-retries-exhausted]")
 	return ErrSiYuanSyncPublishPending
+}
+
+const cloudHistoryKey = "indexes-v2.json"
+
+type cloudHistoryVersion struct {
+	digest string
+	etag   string
+}
+
+func strongMetadataETag(tag string) string {
+	if len(tag) <= 2 || strings.HasPrefix(tag, "W/") {
+		return ""
+	}
+	return usableCloudSnapshotETag(tag)
+}
+
+// 历史清单由同步和清理共同维护。版本必须与本次解码的字节来自同一次读取。
+func (repo *Repo) readCloudHistory() ([]byte, cloudHistoryVersion, error) {
+	var data []byte
+	var tag string
+	var err error
+	if reader, ok := repo.cloud.(conditionalCloudReader); ok {
+		var unchanged bool
+		data, tag, unchanged, err = reader.DownloadObjectIfChanged(cloudHistoryKey, "")
+		if err == nil && unchanged {
+			return nil, cloudHistoryVersion{}, ErrCloudSyncChanged
+		}
+	} else {
+		data, err = repo.cloud.DownloadObject(cloudHistoryKey)
+	}
+	if err != nil {
+		return nil, cloudHistoryVersion{}, err
+	}
+	return data, cloudHistoryVersion{digest: util.Hash(data), etag: strongMetadataETag(tag)}, nil
+}
+
+func (repo *Repo) checkCloudHistory(v cloudHistoryVersion, traffic *TrafficStat) error {
+	traffic.APIGet++
+	var data []byte
+	var err error
+	if reader, ok := repo.cloud.(conditionalCloudReader); ok && v.etag != "" {
+		var current string
+		var unchanged bool
+		data, current, unchanged, err = reader.DownloadObjectIfChanged(cloudHistoryKey, v.etag)
+		if err == nil && unchanged {
+			if current != v.etag {
+				return ErrCloudSyncChanged
+			}
+			return nil
+		}
+	} else {
+		data, err = repo.cloud.DownloadObject(cloudHistoryKey)
+	}
+	if errors.Is(err, cloud.ErrCloudObjectNotFound) {
+		if v.digest == "" {
+			return nil
+		}
+		return ErrCloudSyncChanged
+	}
+	if err != nil {
+		return err
+	}
+	traffic.DownloadBytes += int64(len(data))
+	if util.Hash(data) != v.digest {
+		return ErrCloudSyncChanged
+	}
+	return nil
+}
+
+func (repo *Repo) writeCloudHistory(indexes *cloud.Indexes, prior cloudHistoryVersion, traffic *TrafficStat) error {
+	data, err := gulu.JSON.MarshalIndentJSON(indexes, "", "\t")
+	if err != nil {
+		return err
+	}
+	data = repo.store.compressEncoder.EncodeAll(data, nil)
+	if err = gulu.File.WriteFileSafer(filepath.Join(repo.Path, cloudHistoryKey), data, 0644); err != nil {
+		return err
+	}
+
+	exists := prior.digest != ""
+	var length int64
+	var tag string
+	writer, conditional := repo.cloud.(conditionalCloudRef)
+	if conditional && (!exists || prior.etag != "") {
+		if err = repo.checkCloudLease("before-history-publish"); err != nil {
+			return err
+		}
+		traffic.APIPut++
+		length, tag, err = uploadConditionalBytes(writer, cloudHistoryKey, data, prior.etag, exists)
+		if errors.Is(err, cloud.ErrCloudObjectChanged) {
+			return ErrCloudSyncChanged
+		}
+	} else {
+		err = cloud.ErrCloudConditionalWriteUnsupported
+	}
+	if errors.Is(err, cloud.ErrCloudConditionalWriteUnsupported) {
+		// 未提供强版本或不支持条件写时，尽量缩小重新核对清单、校验租约和写入之间的间隔。
+		if err = repo.checkCloudHistory(prior, traffic); err != nil {
+			return err
+		}
+		if err = repo.checkCloudLease("before-history-fallback"); err != nil {
+			return err
+		}
+		traffic.APIPut++
+		if versioned, ok := repo.cloud.(versionedIndexWriter); ok {
+			length, tag, err = versioned.UploadBytesWithVersion(cloudHistoryKey, data, exists)
+		} else {
+			length, err = repo.cloud.UploadBytes(cloudHistoryKey, data, exists)
+		}
+	} else if _, ok := writer.(*cloud.WebDAV); ok && err == nil {
+		// WebDAV 条件写已逐字节回读。
+		traffic.APIGet++
+		traffic.DownloadBytes += length
+		traffic.UploadBytes += length
+		traffic.UploadFileCount++
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	traffic.UploadBytes += length
+	traffic.UploadFileCount++
+	// 确认历史清单已生效后才能删除它曾经引用的对象。
+	if length == 0 {
+		tag = ""
+	}
+	if err = repo.confirmUploadedMetadata(cloudHistoryKey, data, tag, traffic); err != nil {
+		return fmt.Errorf("%w: %w", ErrCloudSyncChanged, err)
+	}
+	return nil
 }

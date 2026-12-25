@@ -294,7 +294,7 @@ func (repo *Repo) uploadCloudLock(record cloudLockRecord) (err error) {
 		return
 	}
 
-	_, err = repo.cloud.UploadObject(lockSyncKey, true)
+	_, err = repo.cloud.UploadBytes(lockSyncKey, data, true)
 	if nil != err {
 		if errors.Is(err, cloud.ErrSystemTimeIncorrect) || errors.Is(err, cloud.ErrCloudAuthFailed) || errors.Is(err, cloud.ErrDeprecatedVersion) ||
 			errors.Is(err, cloud.ErrCloudCheckFailed) || errors.Is(err, cloud.ErrCloudServiceUnavailable) ||

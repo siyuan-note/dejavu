@@ -38,11 +38,11 @@ type countingLocalCloud struct {
 	indexDownloads atomic.Int32
 }
 
-func (c *countingLocalCloud) UploadObject(filePath string, overwrite bool) (length int64, err error) {
+func (c *countingLocalCloud) UploadBytes(filePath string, data []byte, overwrite bool) (length int64, err error) {
 	if "lock-sync" == filePath {
 		c.lockUploads.Add(1)
 	}
-	return c.Local.UploadObject(filePath, overwrite)
+	return c.Local.UploadBytes(filePath, data, overwrite)
 }
 
 func (c *countingLocalCloud) DownloadObject(filePath string) (data []byte, err error) {

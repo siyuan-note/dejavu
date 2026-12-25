@@ -1,6 +1,7 @@
 package dejavu
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -153,6 +154,34 @@ func TestSyncReusedPluginTimestamp(t *testing.T) {
 	}
 	syncAssetTestRepo(t, repo)
 	syncAssetTestRepo(t, other)
+}
+
+func TestIndexRejectsCorruptReusedChunk(t *testing.T) {
+	repo := newAssetTestRepo(t, t.TempDir(), t.TempDir(), "device", false)
+	before, err := repo.Latest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := assetTestFile(t, repo, "/seed.txt")
+	_, path := repo.store.AbsPath(file.Chunks[0])
+	broken, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	broken[len(broken)/2] ^= 1
+	if err = os.WriteFile(path, broken, 0644); err != nil {
+		t.Fatal(err)
+	}
+	writeAssetTestFile(t, repo, "/duplicate.txt", "seed", 4)
+	if _, err = repo.Index("reused chunk", true, nil); err == nil {
+		t.Error("published a file referring to an unreadable chunk")
+	}
+	if latest, err := repo.Latest(); err != nil || latest.ID != before.ID {
+		t.Fatalf("advanced latest after chunk failure: %v", err)
+	}
+	if data, err := os.ReadFile(path); err != nil || !bytes.Equal(data, broken) {
+		t.Fatalf("damaged chunk was overwritten: %v", err)
+	}
 }
 
 func TestIndexReusedTimestampPreservesCorruptObject(t *testing.T) {
