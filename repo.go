@@ -276,6 +276,7 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 		return nil, fmt.Errorf("%w: cloud latest missing with unreferenced snapshots", cloud.ErrCloudCheckFailed)
 	}
 	eventbus.Publish(eventbus.EvtCloudPurgeDownloadIndexes, context)
+	indexDigests := map[string]string{}
 	referencedChecks := map[string]bool{}
 	referencedFileIDs := map[string]bool{}
 	referencedObjIDs := map[string]bool{}
@@ -286,6 +287,7 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 			return nil, getErr
 		}
 
+		indexDigests[refID] = purgeIndexDigest(index)
 		if len(index.Files) == 0 || index.Count != len(index.Files) {
 			return nil, fmt.Errorf("%w: incomplete cloud index %s", cloud.ErrCloudCheckFailed, refID)
 		}
@@ -306,6 +308,56 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 		}
 	}
 
+	// 部分云端仍保留校验索引，已引用快照的校验记录随快照保留。
+	checkIndexIDs, err := repo.cloud.ListObjects("check/indexes/")
+	if err != nil {
+		return nil, err
+	}
+	var unreferencedCheckIndexPaths []string
+	for checkIndexID := range checkIndexIDs {
+		if !util.IsValidID(checkIndexID) {
+			return nil, fmt.Errorf("%w: invalid cloud check index %q", cloud.ErrCloudCheckFailed, checkIndexID)
+		}
+		if referencedChecks[checkIndexID] {
+			continue
+		}
+		checkIndexPath := path.Join("check", "indexes", checkIndexID)
+		unreferencedCheckIndexPaths = append(unreferencedCheckIndexPaths, checkIndexPath)
+	}
+
+	if err = repo.checkoutCanceled(); err != nil {
+		return nil, err
+	}
+	cacheKey := repo.purgeCacheKey()
+	saved := repo.readPurgeCache(cacheKey)
+	_, hasLatest := refs["latest"]
+	if saved.Summary != "" && len(unreferencedIndexIDs)+len(unreferencedCheckIndexPaths)+len(unreferencedObjPaths) == 0 &&
+		saved.Summary == purgeSummary(refs, indexDigests, objInfos) {
+		pending, readErr := repo.readPurgeIndexesV2(refIndexIDs, hasLatest)
+		if readErr != nil {
+			return nil, readErr
+		}
+		if pending == nil {
+			if err = repo.checkPurgeRefs(refs); err != nil {
+				return nil, err
+			}
+			return &entity.PurgeStat{}, nil
+		}
+	}
+
+	next := purgeCache{Files: make(map[string]purgeFile)}
+	s3, _ := repo.cloud.(*cloud.S3)
+	var versions map[string]string
+	if s3 != nil && len(saved.Files) > 0 && len(unreferencedObjPaths) == 0 {
+		// 不具备版本列举权限或历史过多时，仍然可以全量回读文件。
+		versions, listErr = s3.PurgeObjectVersions(objInfos)
+		if listErr != nil {
+			if errors.Is(listErr, cloud.ErrCloudCheckFailed) {
+				return nil, listErr
+			}
+			versions = nil
+		}
+	}
 	// 旧文件 ID 可能在不同设备上对应不同分块；保留集合只采用云端文件记录。
 	eventbus.Publish(eventbus.EvtCloudPurgeDownloadFiles, context)
 	purgeContext := stdcontext.Background()
@@ -323,14 +375,10 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 			if err := groupCtx.Err(); err != nil {
 				return err
 			}
-			_, file, err := repo.downloadCloudFile(fileID, 0, len(referencedFileIDs), lockCtx)
+			key := fileID[:2] + "/" + fileID[2:]
+			file, err := repo.purgeFileChunks(fileID, len(referencedFileIDs), objInfos[key], versions[key], saved.Files[fileID], lockCtx)
 			if err != nil {
 				return err
-			}
-			// 历史挂件的规范化路径使用原始路径对象 ID 派生键，须保留经云端解密核对的分块。
-			widget := strings.HasPrefix(file.Path, widgetPathPrefix) && validDownloadPath(file.Path)
-			if len(file.Chunks) == 0 || file.Size < 0 || (!widget && file.ContentID() != fileID && entity.NewFile(file.Path, file.Size, file.Updated).ID != fileID) {
-				return fmt.Errorf("%w: invalid cloud file record %s", cloud.ErrCloudCheckFailed, fileID)
 			}
 			for _, id := range file.Chunks {
 				if !objIDs[id] {
@@ -338,6 +386,9 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 				}
 			}
 			retainedMu.Lock()
+			if file.Version != "" {
+				next.Files[fileID] = file
+			}
 			for _, id := range file.Chunks {
 				referencedObjIDs[id] = true
 			}
@@ -351,9 +402,6 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 	if err = purgeContext.Err(); err != nil {
 		return nil, err
 	}
-	if err = repo.checkCloudLease("before-purge"); err != nil {
-		return nil, err
-	}
 
 	ret = &entity.PurgeStat{Indexes: len(unreferencedIndexIDs), Size: probeSize}
 	for key, info := range objInfos {
@@ -364,34 +412,27 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 	}
 	ret.Objects = len(unreferencedObjPaths)
 
-	// 部分云端仍保留校验索引，已引用快照的校验记录随快照保留。
-	checkIndexIDs, err := repo.cloud.ListObjects("check/indexes/")
-	if err != nil {
-		return nil, err
-	}
-	var unreferencedCheckIndexPaths []string
-	for checkIndexID := range checkIndexIDs {
-		if !util.IsValidID(checkIndexID) {
-			return nil, fmt.Errorf("%w: invalid cloud check index %q", cloud.ErrCloudCheckFailed, checkIndexID)
+	if versions != nil {
+		current, listErr := s3.PurgeObjectVersions(objInfos)
+		if listErr != nil {
+			return nil, listErr
 		}
-		if referencedChecks[checkIndexID] {
-			continue
+		if !maps.Equal(versions, current) {
+			return nil, ErrCloudSyncChanged
 		}
-		checkIndexPath := path.Join("check", "indexes", checkIndexID)
-		unreferencedCheckIndexPaths = append(unreferencedCheckIndexPaths, checkIndexPath)
 	}
-	currentRefs, err := repo.cloudPurgeRefs()
-	if err != nil {
-		return nil, err
-	}
-	if !maps.Equal(refs, currentRefs) {
-		return nil, ErrCloudSyncChanged
-	}
-
 	// 清理索引列表
 	eventbus.Publish(eventbus.EvtCloudPurgeRemoveIndexesV2, context)
-	_, hasLatest := refs["latest"]
-	err = repo.purgeIndexesV2(refIndexIDs, hasLatest)
+	indexes, err := repo.readPurgeIndexesV2(refIndexIDs, hasLatest)
+	if err != nil {
+		return nil, err
+	}
+	if err = repo.checkPurgeRefs(refs); err != nil {
+		return nil, err
+	}
+	if indexes != nil {
+		err = repo.publishPurgeIndexesV2(indexes)
+	}
 	if nil != err {
 		logging.LogErrorf("purge indexes-v2.json failed: %s", err)
 		return
@@ -426,6 +467,13 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 		return
 	}
 
+	if len(cacheKey) > 0 {
+		for _, key := range unreferencedObjPaths {
+			delete(objInfos, strings.TrimPrefix(key, "objects/"))
+		}
+		next.Summary = purgeSummary(refs, indexDigests, objInfos)
+		repo.writePurgeCache(cacheKey, next)
+	}
 	logging.LogInfof("purged cloud, [%d] indexes, [%d] objects, [%d] bytes", ret.Indexes, ret.Objects, ret.Size)
 	return
 }
@@ -454,7 +502,21 @@ func (repo *Repo) cloudPurgeRefs() (map[string]string, error) {
 	return result, nil
 }
 
-func (repo *Repo) purgeIndexesV2(refIndexIDs map[string]bool, hasLatest bool) (err error) {
+func (repo *Repo) checkPurgeRefs(refs map[string]string) error {
+	currentRefs, err := repo.cloudPurgeRefs()
+	if err != nil {
+		return err
+	}
+	if !maps.Equal(refs, currentRefs) {
+		return ErrCloudSyncChanged
+	}
+	if err = repo.checkoutCanceled(); err != nil {
+		return err
+	}
+	return repo.checkCloudLease("before-purge-commit")
+}
+
+func (repo *Repo) readPurgeIndexesV2(refIndexIDs map[string]bool, hasLatest bool) (indexes *cloud.Indexes, err error) {
 	data, err := repo.cloud.DownloadObject("indexes-v2.json")
 	if nil != err {
 		if !errors.Is(err, cloud.ErrCloudObjectNotFound) {
@@ -469,25 +531,31 @@ func (repo *Repo) purgeIndexesV2(refIndexIDs map[string]bool, hasLatest bool) (e
 		return
 	}
 
-	var indexes *cloud.Indexes
 	if err = gulu.JSON.UnmarshalJSON(data, &indexes); err != nil {
-		return err
+		return nil, err
 	}
 
 	if indexes == nil || (!hasLatest && len(indexes.Indexes) != 0) {
-		return cloud.ErrCloudCheckFailed
+		return nil, cloud.ErrCloudCheckFailed
 	}
 	var tmp []*cloud.Index
 	for _, index := range indexes.Indexes {
 		if index == nil || !util.IsValidID(index.ID) {
-			return cloud.ErrCloudCheckFailed
+			return nil, cloud.ErrCloudCheckFailed
 		}
 		if refIndexIDs[index.ID] {
 			tmp = append(tmp, index)
 		}
 	}
+	if len(tmp) == len(indexes.Indexes) {
+		return nil, nil
+	}
 	indexes.Indexes = tmp
+	return indexes, nil
+}
 
+func (repo *Repo) publishPurgeIndexesV2(indexes *cloud.Indexes) (err error) {
+	var data []byte
 	if data, err = gulu.JSON.MarshalIndentJSON(indexes, "", "\t"); nil != err {
 		return
 	}
@@ -1000,12 +1068,26 @@ func (repo *Repo) GetIndexes(page, pageSize int) (ret []*entity.Index, totalCoun
 
 func (repo *Repo) removeCloudObjects(objects []string) error {
 	limit := max(1, repo.cloud.GetConcurrentReqs())
+	s3, _ := repo.cloud.(*cloud.S3)
 	for len(objects) > 0 {
 		if err := repo.checkoutCanceled(); err != nil {
 			return err
 		}
 		if err := repo.checkCloudLease("before-cloud-object-removal"); err != nil {
 			return err
+		}
+		if s3 != nil && len(objects) > 1 {
+			n := min(cloud.S3DeleteLimit, len(objects))
+			err := s3.RemoveObjects(objects[:n])
+			if errors.Is(err, cloud.ErrUnsupported) {
+				s3 = nil
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			objects = objects[n:]
+			continue
 		}
 		n := min(limit, len(objects))
 		var group errgroup.Group

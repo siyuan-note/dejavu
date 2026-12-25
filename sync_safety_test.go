@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -349,7 +351,14 @@ func TestIndexTouchKeepsSnapshotAndRemoteObjects(t *testing.T) {
 func TestWebDAVPurgeRetainsTaggedSnapshotAndColdRecovery(t *testing.T) {
 	root := t.TempDir()
 	davDir := t.TempDir()
-	server := httptest.NewServer(&webdav.Handler{FileSystem: webdav.Dir(davDir), LockSystem: webdav.NewMemLS()})
+	var reads atomic.Int32
+	handler := &webdav.Handler{FileSystem: webdav.Dir(davDir), LockSystem: webdav.NewMemLS()}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/objects/") {
+			reads.Add(1)
+		}
+		handler.ServeHTTP(w, r)
+	}))
 	defer server.Close()
 	open := func(device string) *Repo {
 		r := newAssetTestRepo(t, root, filepath.Join(root, "local"), device, false)
@@ -357,6 +366,9 @@ func TestWebDAVPurgeRetainsTaggedSnapshotAndColdRecovery(t *testing.T) {
 		return r
 	}
 	a := open("a")
+	if err := a.ConfigureSyncSource("webdav-a"); err != nil {
+		t.Fatal(err)
+	}
 	writeAssetTestFile(t, a, "/doc.txt", "tagged", 2)
 	syncAssetTestRepo(t, a)
 	tag := requireSyncBaseline(t, a)
@@ -382,6 +394,16 @@ func TestWebDAVPurgeRetainsTaggedSnapshotAndColdRecovery(t *testing.T) {
 	}
 	if _, err = a.cloud.DownloadObject(check); err != nil {
 		t.Fatalf("lost tagged check index: %v", err)
+	}
+	reads.Store(0)
+	if stat, err = a.PurgeCloud(); err != nil || stat.Objects != 0 || reads.Load() != 0 {
+		t.Fatalf("unchanged WebDAV purge: %+v GET=%d %v", stat, reads.Load(), err)
+	}
+	if _, err = a.cloud.UploadBytes(orphan, []byte("unused"), true); err != nil {
+		t.Fatal(err)
+	}
+	if stat, err = a.PurgeCloud(); err != nil || stat.Objects != 1 || reads.Load() == 0 {
+		t.Fatalf("changed WebDAV purge must read files: %+v GET=%d %v", stat, reads.Load(), err)
 	}
 	c := open("cold")
 	syncAssetTestRepo(t, c)

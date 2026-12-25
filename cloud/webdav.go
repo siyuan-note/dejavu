@@ -448,7 +448,11 @@ func (webdav *WebDAV) ListObjects(pathPrefix string) (map[string]*entity.ObjectI
 			if entry.IsDir() {
 				dirs = append(dirs, rel)
 			} else {
-				objects[rel] = &entity.ObjectInfo{Path: rel, Size: entry.Size()}
+				info := &entity.ObjectInfo{Path: rel, Size: entry.Size(), LastModified: entry.ModTime()}
+				if tagged, ok := entry.(interface{ ETag() string }); ok {
+					info.ETag = tagged.ETag()
+				}
+				objects[rel] = info
 			}
 		}
 	}

@@ -187,7 +187,7 @@ func (local *Local) ListObjects(pathPrefix string) (map[string]*entity.ObjectInf
 			return err
 		}
 		key := filepath.ToSlash(rel)
-		objects[key] = &entity.ObjectInfo{Path: key, Size: info.Size()}
+		objects[key] = &entity.ObjectInfo{Path: key, Size: info.Size(), LastModified: info.ModTime()}
 		return nil
 	})
 	return objects, err

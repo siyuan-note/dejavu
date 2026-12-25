@@ -130,6 +130,12 @@ func (s3 *S3) UploadBytes(filePath string, data []byte, overwrite bool) (length 
 }
 
 func (s3 *S3) DownloadObject(filePath string) (data []byte, err error) {
+	data, _, err = s3.DownloadObjectWithVersion(filePath, nil)
+	return
+}
+
+// DownloadObjectWithVersion 从同一次 GET 提取对象内容与版本，避免把另一次查询的版本关联到旧内容。
+func (s3 *S3) DownloadObjectWithVersion(filePath string, listed *entity.ObjectInfo) (data []byte, version string, err error) {
 	svc := s3.getService()
 	ctx, cancelFn := context.WithTimeout(s3.Context(), time.Duration(s3.S3.Timeout)*time.Second)
 	defer cancelFn()
@@ -152,7 +158,9 @@ func (s3 *S3) DownloadObject(filePath string) (data []byte, err error) {
 		return
 	}
 
-	//logging.LogInfof("downloaded object [%s]", key)
+	if listed != nil && listed.ETag != "" && listed.ETag == aws.ToString(resp.ETag) && listed.Size == int64(len(data)) {
+		version = validS3Version(resp.VersionId)
+	}
 	return
 }
 
