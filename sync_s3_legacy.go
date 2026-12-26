@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
+	"strings"
 
 	"github.com/siyuan-note/dejavu/cloud"
 	"github.com/siyuan-note/dejavu/entity"
@@ -14,7 +15,43 @@ import (
 type s3LegacyVerification struct {
 	manual, repairMissing bool
 	versions              map[string]legacyFileVersion
+	listed                map[string]cloud.SyncObjectStat
 	missing               map[string]bool
+}
+
+// 同一轮内，核对文件、分块和回执可能多次列举同一目录。复用已有响应，不额外发送请求。
+func (repo *Repo) lookupUploadObjects(backend cloud.SyncObjectLookup, ids []string, traffic *TrafficStat) (map[string]cloud.SyncObjectStat, error) {
+	v := traffic.s3Legacy
+	if s3, ok := backend.(*cloud.S3); ok && v != nil && (len(v.listed) > 0 || v.manual && len(v.versions) > 0) {
+		stats, requests, err := s3.GetSyncObjectsChecked(ids, v.checkListed)
+		traffic.APIGet += requests
+		if err == cloud.ErrCloudObjectChanged {
+			return nil, ErrCloudSyncChanged
+		}
+		return stats, err
+	}
+	stats, requests := backend.GetSyncObjects(ids)
+	traffic.APIGet += requests
+	return stats, nil
+}
+
+func (v *s3LegacyVerification) checkListed(id string, stat cloud.SyncObjectStat) bool {
+	prior, listed := v.listed[id]
+	// 自动同步可沿用历史缓存，不能将上次的密文版本当成本轮实际观察值。单向上传还核对列表外直接 GET 的记录。
+	if !listed && !v.manual {
+		return true
+	}
+	record := v.versions[id]
+	if record.Size > 0 {
+		prior.Size = record.Size
+		if tag := record.tag(); tag != "" {
+			prior.ETag = tag
+		}
+		if record.sameChecksum(stat.ETag) {
+			prior.ETag = stat.ETag
+		}
+	}
+	return !(stat.Size == 0 && prior.Size > 0) && !stat.ConflictsWith(prior)
 }
 
 func (v *s3LegacyVerification) remember(id string, version legacyFileVersion) {
@@ -27,8 +64,8 @@ func (v *s3LegacyVerification) remember(id string, version legacyFileVersion) {
 func (repo *Repo) legacyVersion(content string, data downloadedObject) legacyFileVersion {
 	v := legacyFileVersion{Content: content, ETag: strongFileETag(data.etag)}
 	if repo.isCloudS3() {
+		v.Size = int64(len(data.encoded))
 		if v.ETag != "" {
-			v.Size = int64(len(data.encoded))
 			// 分段上传和服务端加密的强 ETag 只能作为本机的版本标记，不能参与跨设备摘要。
 			if !matchesSyncChecksum(v.ETag, data.encoded) {
 				v.Validator, v.ETag = v.ETag, ""
@@ -43,6 +80,18 @@ func (v legacyFileVersion) tag() string {
 		return v.ETag
 	}
 	return v.Validator
+}
+
+// 仅当已确认标记确实是密文摘要时才允许十六进制大小写差异。分段及不透明版本始终严格比较。
+func (v legacyFileVersion) sameChecksum(tag string) bool {
+	return v.ETag != "" && cloud.MayHaveSyncChecksum(tag) && strings.EqualFold(v.ETag, tag)
+}
+
+func (v legacyFileVersion) matches(stat cloud.SyncObjectStat, s3 bool) bool {
+	if s3 && (v.Size < minimumEncryptedObjectSize || v.Size != stat.Size) {
+		return false
+	}
+	return v.tag() != "" && (strongFileETag(stat.ETag) == v.tag() || s3 && v.sameChecksum(stat.ETag))
 }
 
 // 一些服务会给不同对象返回同一个固定标记。只有观察到可区分的版本才复用不透明标记。
@@ -62,6 +111,29 @@ func uniqueLegacyValidators(versions map[string]legacyFileVersion) map[string]bo
 		return nil
 	}
 	return unique
+}
+
+// 不完整列表可能只含一个恰好相同的固定标记。当前响应也须能区分至少两个对象，
+// 同一标记只要出现在其他键上就不能再复用。
+func confirmedLegacyValidators(unique map[string]bool, saved map[string]legacyFileVersion, listed map[string]cloud.SyncObjectStat) map[string]bool {
+	if len(unique) < 2 || len(listed) < 2 {
+		return nil
+	}
+	for id, stat := range listed {
+		if unique[stat.ETag] && saved[id].Validator != stat.ETag {
+			delete(unique, stat.ETag)
+		}
+	}
+	matches := 0
+	for id, stat := range listed {
+		if unique[stat.ETag] && saved[id].matches(stat, true) {
+			matches++
+			if matches >= 2 {
+				return unique
+			}
+		}
+	}
+	return nil
 }
 
 // 用快照中的文件顺序将明文版本和 S3 密文摘要绑定。不同设备的相同记录可能使用不同的加密随机数。

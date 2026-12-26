@@ -145,7 +145,8 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 	links := buildSyncLinkView(cloudLatestFiles, linked)
 	localUpserts, localRemoves := repo.diffUpsertRemove(latestFiles, latestSyncFiles)
 	localUpserts, localRemoves = links.unlinked(localUpserts), links.unlinked(localRemoves)
-	localChanged := 0 < len(localUpserts) || 0 < len(localRemoves)
+	// 云端摘要中的毫秒时间不同，不能直接把该索引作为本地文件记录的快照。
+	localChanged := 0 < len(localUpserts) || 0 < len(localRemoves) || len(trafficStat.legacyTimes) > 0
 
 	// 计算云端最新相比本地最新的 upsert 和 remove 差异
 	// 在单向同步的情况下该结果可直接作为合并结果

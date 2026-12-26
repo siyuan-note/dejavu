@@ -134,6 +134,7 @@ type TrafficStat struct {
 	// 记录本轮已遇到旧文件的情况，复用下载和上传校验结果，避免发布前再次遍历并计算全部文件 ID。
 	hasLegacyFiles bool
 	s3Legacy       *s3LegacyVerification
+	legacyTimes    legacySyncConflicts
 	DownloadTrafficStat
 	UploadTrafficStat
 	APITrafficStat
@@ -1081,7 +1082,13 @@ func (repo *Repo) getSyncCloudFiles(cloudLatest *entity.Index, preview bool, con
 			return
 		}
 		if err = repo.checkFileVersions(cloudLatest, files, nil); err != nil {
-			return nil, trafficStat, err
+			if !repo.isCloudS3() {
+				return nil, trafficStat, err
+			}
+			// 预览同样核对云端原始时间，不能因同秒旧记录的本机时间不同而阻止切换来源。
+			if err = repo.verifyLegacySyncFiles(files, nil, traffic, context, nil, cloudLatest, check); err != nil {
+				return nil, trafficStat, err
+			}
 		}
 		if check != nil && cloudLatest.CheckIndexID != "" {
 			for _, file := range files {
@@ -2168,8 +2175,9 @@ func (repo *Repo) uploadSyncObjects(upserts []*entity.File, trafficStat *Traffic
 			if proof.versions[file.ID].Content == version {
 				continue
 			}
-			if proof.missing[file.ID] {
-				// 同一快照刚刚 GET 确认缺失，仍须通过下方的列表复核和条件创建。
+			if proof.missing[file.ID] && options.existing != nil && len(options.existing.FileVersionsMAC) > 0 {
+				// 仅当快照摘要已核实待补写的确切版本时复用缺失结果。无摘要的旧快照仍须独立复读，
+				// 防止服务端短暂误报缺失并忽略条件创建时覆盖同名历史对象。
 				files[i] = file
 				continue
 			}
@@ -2364,8 +2372,10 @@ func (repo *Repo) missingSyncObjects(ids, chunks []string, trafficStat *TrafficS
 			}()
 			eventbus.Publish(eventbus.EvtCloudBeforeFixObjects, context, 0, len(ids))
 		}
-		objects, requests := backend.GetSyncObjects(ids)
-		trafficStat.APIGet += requests
+		objects, err := repo.lookupUploadObjects(backend, ids, trafficStat)
+		if err != nil {
+			return nil, err
+		}
 		for _, id := range options.legacyCreates {
 			if _, found := objects[id]; found {
 				return nil, ErrCloudSyncChanged

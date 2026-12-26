@@ -111,8 +111,15 @@ func (repo *Repo) downloadIndex(id string, context map[string]interface{}) (down
 	if err = repo.verifyLegacySyncFiles(files, downloadStat.CloudFileVersions, traffic, context, nil, nil, check); err != nil {
 		return
 	}
-	if err = repo.checkFileVersions(index, files, nil); err != nil {
+	if err = repo.checkFileVersions(index, files, traffic.legacyTimes); err != nil {
 		return
+	}
+	if len(traffic.legacyTimes) > 0 && len(index.FileVersionsMAC) != 0 {
+		// 云端原始摘要已经通过验证。保留本地同内容旧记录，按实际落盘版本生成本地摘要，不改写云端或其他历史。
+		local := *index
+		local.FileVersionsMAC = repo.fileVersionsMAC(index.ID, files)
+		local.LegacyObjectsMAC = nil
+		index = &local
 	}
 	check.addTraffic(traffic)
 	downloadFileCount += traffic.DownloadFileCount
@@ -227,7 +234,10 @@ func (repo *Repo) uploadTagIndex(tag, id string, context map[string]interface{})
 	}
 
 	// 备份需要独立可恢复。已发布的快照引用不保证文件记录和分块仍存在，也不能证明旧 ID 的版本相同。
+	traffic := &TrafficStat{}
+	traffic.APIGet = 2
 	readBytes, stored, readErr := repo.downloadCloudIndex(id, context)
+	traffic.DownloadBytes = readBytes
 	if readErr == nil {
 		if !sameSyncManifest(stored, index) {
 			err = fmt.Errorf("%w: inconsistent existing cloud index %s", cloud.ErrCloudCheckFailed, id)
@@ -235,16 +245,20 @@ func (repo *Repo) uploadTagIndex(tag, id string, context map[string]interface{})
 		}
 		if !bytes.Equal(stored.FileVersionsMAC, index.FileVersionsMAC) {
 			if err = repo.checkFileVersions(stored, files, nil); err != nil {
-				return
+				if !repo.isCloudS3() {
+					return
+				}
+				// 恢复过的快照可能保留了本机旧记录的毫秒时间。再次备份时必须以云端原件核对已发布的摘要。
+				traffic.s3Legacy = &s3LegacyVerification{manual: true}
+				if err = repo.verifyLegacySyncFiles(files, nil, traffic, context, nil, stored, nil); err != nil {
+					return
+				}
 			}
 		}
 	} else if !errors.Is(readErr, cloud.ErrCloudObjectNotFound) {
 		err = readErr
 		return
 	}
-	traffic := &TrafficStat{}
-	traffic.APIGet = 2
-	traffic.DownloadBytes = readBytes
 	if err = repo.uploadSyncObjects(files, traffic, context, syncUploadOptions{backup: true, existing: stored}); err != nil {
 		return
 	}

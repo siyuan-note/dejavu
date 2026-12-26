@@ -320,6 +320,7 @@ func TestS3LegacyObjectVersionsShortPages(t *testing.T) {
 	var denied atomic.Bool
 	var opaque atomic.Bool
 	var inconsistent atomic.Bool
+	var short atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		calls.Add(1)
 		if req.Method != http.MethodGet {
@@ -335,6 +336,9 @@ func TestS3LegacyObjectVersionsShortPages(t *testing.T) {
 			start++
 		}
 		end := min(len(ids), start+8)
+		if short.Load() {
+			end = min(len(ids), start+4)
+		}
 		w.Header().Set("Content-Type", "application/xml")
 		fmt.Fprintf(w, "<ListBucketResult><IsTruncated>%t</IsTruncated>", end < len(ids))
 		for _, id := range ids[start:end] {
@@ -365,6 +369,11 @@ func TestS3LegacyObjectVersionsShortPages(t *testing.T) {
 		t.Fatalf("accepted inconsistent root and shard: versions=%d err=%v", len(versions), err)
 	}
 	inconsistent.Store(false)
+	short.Store(true)
+	if versions, requests, err := s3.LookupLegacyObjectVersions(ids, false, true); err != nil || len(versions) != len(ids) || requests != 7 {
+		t.Fatalf("short page: %d/%d requests=%d err=%v", len(versions), len(ids), requests, err)
+	}
+	short.Store(false)
 	opaque.Store(true)
 	calls.Store(0)
 	if versions, requests := s3.ListSyncObjectVersions(ids); len(versions) != 0 || requests != 1 || calls.Load() != 1 {

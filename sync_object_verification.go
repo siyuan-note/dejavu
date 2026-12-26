@@ -464,8 +464,10 @@ func (repo *Repo) confirmSyncUploads(receipts []syncUploadReceipt, traffic *Traf
 	if !ok {
 		return cloud.ErrCloudCheckFailed
 	}
-	stats, requests := backend.GetSyncObjects(ids)
-	traffic.APIGet += requests
+	stats, err := repo.lookupUploadObjects(backend, ids, traffic)
+	if err != nil {
+		return err
+	}
 	if err := repo.checkUploadReceipts(receipts, stats, traffic); err != nil {
 		return err
 	}
@@ -475,7 +477,7 @@ func (repo *Repo) confirmSyncUploads(receipts []syncUploadReceipt, traffic *Traf
 				continue
 			}
 			stat := stats[receipt.id]
-			if stat.ETag == receipt.tag && stat.Size == receipt.size {
+			if strings.EqualFold(stat.ETag, receipt.tag) && stat.Size == receipt.size {
 				traffic.s3Legacy.remember(receipt.id, legacyFileVersion{Content: receipt.file.ContentID(), ETag: stat.ETag, Size: stat.Size})
 			}
 		}
@@ -497,6 +499,10 @@ func (repo *Repo) checkUploadReceipts(receipts []syncUploadReceipt, stats map[st
 			matches := strings.Trim(stat.ETag, "\"") == strings.Trim(receipt.tag, "\"")
 			if repo.isCloudSiYuan() {
 				matches = strings.EqualFold(strings.Trim(stat.ETag, "\""), receipt.tag)
+			}
+			if !matches && repo.isCloudS3() && cloud.MayHaveSyncChecksum(stat.ETag) && strings.EqualFold(stat.ETag, receipt.tag) {
+				// PUT 和 LIST 的摘要大小写可能不同，只有与实际编码字节匹配才能放行。
+				matches = receipt.legacyChecksum || repo.matchingSyncObject(receipt.id, stat) != nil
 			}
 			if !matches {
 				return fmt.Errorf("%w: uploaded object version changed %s", cloud.ErrCloudCheckFailed, receipt.id)

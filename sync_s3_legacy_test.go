@@ -1,6 +1,7 @@
 package dejavu
 
 import (
+	"bytes"
 	"crypto/md5"
 	"crypto/sha256"
 	"encoding/json"
@@ -8,9 +9,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/siyuan-note/dejavu/cloud"
 	"github.com/siyuan-note/dejavu/entity"
@@ -216,6 +219,159 @@ func TestSyncLegacyS3MillisecondPrecision(t *testing.T) {
 	}
 }
 
+func TestSyncLegacyS3RestoreMilliseconds(t *testing.T) {
+	b := &syncUploadS3{objects: map[string][]byte{}, puts: map[string]int{}}
+	server := httptest.NewServer(b)
+	defer server.Close()
+	root := t.TempDir()
+	writer := newSyncUploadS3Repo(t, root, "writer", server, false)
+	writeAssetTestFile(t, writer, "/doc.txt", "same", 2)
+	stamp := time.UnixMilli(1700000002123)
+	if err := os.Chtimes(writer.absPath("/doc.txt"), stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Index("original", true, nil); err != nil {
+		t.Fatal(err)
+	}
+	original := useLegacySyncUploadFile(t, writer, assetTestFile(t, writer, "/doc.txt"))
+	if _, err := writer.SyncUpload(nil); err != nil {
+		t.Fatal(err)
+	}
+	head := requireSyncBaseline(t, writer)
+	for _, mode := range []string{"download", "backup"} {
+		t.Run(mode, func(t *testing.T) {
+			reader := newSyncUploadS3Repo(t, root, mode, server, false)
+			local := useLegacySyncUploadFile(t, reader, indexSyncUploadFile(t, reader, "/doc.txt", "same", 2))
+			if original.ID != local.ID || original.Updated-local.Updated != 123 {
+				t.Fatal("expected millisecond collision")
+			}
+			if mode == "download" {
+				if _, err := reader.PreviewSyncSource(head, nil); err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := reader.SyncDownload(nil); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if _, _, _, err := reader.DownloadTagIndex("copy", head.ID, nil); err != nil {
+					t.Fatal(err)
+				}
+				stored, err := reader.store.getIndex(head.ID, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				files, err := reader.syncIndexFiles(stored)
+				if err != nil || len(stored.FileVersionsMAC) == 0 || reader.checkFileVersions(stored, files, nil) != nil {
+					t.Fatalf("invalid local snapshot: %v", err)
+				}
+				if _, _, err = reader.Checkout(head.ID, nil); err != nil {
+					t.Fatal(err)
+				}
+				if _, _, _, err = reader.UploadTagIndex("copy", head.ID, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			requireSyncText(t, reader, "/doc.txt", "same")
+			record, err := reader.store.readFile(local.ID)
+			if err != nil || record.Updated != local.Updated {
+				t.Fatalf("modified local history: %v %v", record, err)
+			}
+		})
+	}
+}
+
+func TestSyncLegacyS3ConflictingListings(t *testing.T) {
+	for _, mode := range []string{"missing", "two-lists", "opaque-page"} {
+		t.Run(mode, func(t *testing.T) {
+			b := &syncUploadS3{objects: map[string][]byte{}, puts: map[string]int{}}
+			var active atomic.Bool
+			var reads, lists atomic.Int32
+			var object string
+			var stale, current []byte
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if active.Load() {
+					if req.URL.Query().Get("prefix") == "repo/objects/" && lists.Add(1) == 1 {
+						switch mode {
+						case "two-lists":
+							// 第一份列表命中本机旧版本，随后核对分块时同一个键返回了不同版本。
+							b.mu.Lock()
+							b.objects[object] = stale
+							b.mu.Unlock()
+							b.ServeHTTP(w, req)
+							b.mu.Lock()
+							b.objects[object] = current
+							b.mu.Unlock()
+							return
+						case "opaque-page":
+							w.Header().Set("Content-Type", "application/xml")
+							fmt.Fprintf(w, `<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>%s</Key><Size>%d</Size><ETag>"current"</ETag></Contents></ListBucketResult>`, object, len(current))
+							return
+						}
+					}
+					if req.URL.Path == "/bucket/"+object {
+						switch mode {
+						case "missing":
+							// 兼容服务短暂误报缺失，同时静默忽略创建条件。
+							if req.Method == http.MethodHead || req.Method == http.MethodGet && reads.Add(1) == 1 {
+								writeSyncS3Error(w, http.StatusNotFound, "NoSuchKey")
+								return
+							}
+							req.Header.Del("If-None-Match")
+						case "opaque-page":
+							if req.Method == http.MethodGet {
+								w.Header().Set("ETag", `"old"`)
+								_, _ = w.Write(stale)
+								return
+							}
+						}
+					}
+				}
+				b.ServeHTTP(w, req)
+			}))
+			defer server.Close()
+			writer := newSyncUploadS3Repo(t, t.TempDir(), "writer", server, false)
+			n := 20
+			if mode == "missing" {
+				n = 2
+			}
+			files := seedS3LegacyFiles(t, writer, n)
+			if _, err := writer.SyncUpload(nil); err != nil {
+				t.Fatal(err)
+			}
+			old := *requireSyncBaseline(t, writer)
+			old.LegacyObjectsMAC, old.FileVersionsMAC = nil, nil
+			raw, err := json.Marshal(old)
+			if err != nil {
+				t.Fatal(err)
+			}
+			key, _ := objectKey(files[0].ID)
+			object = "repo/" + key
+			changed := *files[0]
+			changed.Chunks = files[1].Chunks
+			current = encodeS3LegacyFile(t, writer, &changed)
+			b.mu.Lock()
+			stale = b.objects[object]
+			b.objects[object] = current
+			b.objects["repo/indexes/"+old.ID] = writer.store.compressEncoder.EncodeAll(raw, nil)
+			b.mu.Unlock()
+			if mode != "missing" {
+				indexSyncUploadFile(t, writer, "/added.txt", "one", 5)
+			}
+			active.Store(true)
+			_, err = writer.SyncUpload(nil)
+			active.Store(false)
+			if !errors.Is(err, ErrCloudSyncChanged) && !errors.Is(err, ErrCloudHistoryMismatch) {
+				t.Fatalf("unexpected upload: %v", err)
+			}
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if !bytes.Equal(current, b.objects[object]) || string(b.objects["repo/refs/latest"]) != old.ID {
+				t.Fatal("changed old record or published conflicting snapshot")
+			}
+		})
+	}
+}
+
 func TestSyncLegacyS3Providers(t *testing.T) {
 	const count = 16
 	_, r, _ := newSyncUploadS3Repos(t)
@@ -235,7 +391,7 @@ func TestSyncLegacyS3Providers(t *testing.T) {
 	if len(proof) != sha256.Size {
 		t.Fatal("no proof for verified MD5 objects")
 	}
-	for _, mode := range []string{"md5", "weak", "multipart", "opaque", "opaque-distinct", "unquoted", "absent", "constant", "partial", "gap", "denied", "old", "mismatch", "changed"} {
+	for _, mode := range []string{"md5", "hex-case", "weak", "multipart", "opaque", "opaque-distinct", "opaque-short", "unquoted", "absent", "constant", "partial", "gap", "denied", "old", "mismatch", "changed"} {
 		t.Run(mode, func(t *testing.T) {
 			if err := r.ConfigureSyncSource(mode); err != nil {
 				t.Fatal(err)
@@ -253,7 +409,7 @@ func TestSyncLegacyS3Providers(t *testing.T) {
 					return "\"" + sum + "-2\""
 				case "opaque":
 					return "\"revision\""
-				case "opaque-distinct":
+				case "opaque-distinct", "opaque-short":
 					return "\"revision-" + sum + "\""
 				case "unquoted":
 					return sum
@@ -277,6 +433,15 @@ func TestSyncLegacyS3Providers(t *testing.T) {
 					listed := 0
 					for key, data := range objects {
 						etag := tag(data)
+						if mode == "hex-case" {
+							etag = strings.ToUpper(etag)
+						}
+						if fixed.Load() && mode == "opaque-short" {
+							first, _ := objectKey(files[0].ID)
+							if key != "repo/"+first {
+								continue
+							}
+						}
 						if mode == "changed" {
 							etag = "\"" + strings.Repeat("e", 32) + "\""
 						}
@@ -334,7 +499,7 @@ func TestSyncLegacyS3Providers(t *testing.T) {
 				t.Fatalf("GET=%d HEAD=%d traffic=%+v", gets.Load(), heads.Load(), stat)
 			}
 			switch mode {
-			case "weak", "multipart", "opaque", "opaque-distinct", "unquoted", "absent", "constant":
+			case "weak", "multipart", "opaque", "opaque-distinct", "opaque-short", "unquoted", "absent", "constant":
 				if len(r.legacyObjectsMAC(&index, files, stat.s3Legacy.versions, nil)) != 0 {
 					t.Fatal("published an unverified version")
 				}
@@ -345,11 +510,11 @@ func TestSyncLegacyS3Providers(t *testing.T) {
 				if err = r.verifyLegacySyncFiles(files, nil, stats, nil, nil, next, nil); err != nil {
 					t.Fatal(err)
 				}
-				if mode == "multipart" || mode == "opaque-distinct" {
+				if mode == "multipart" || mode == "opaque-distinct" || mode == "opaque-short" {
 					if gets.Load() != 0 || stats.APIGet != 1 {
 						t.Fatalf("reread unchanged versions: GET=%d requests=%d", gets.Load(), stats.APIGet)
 					}
-					if mode == "opaque-distinct" {
+					if mode == "opaque-distinct" || mode == "opaque-short" {
 						fixed.Store(true)
 						next.ID = util.RandHash()
 						if err = r.verifyLegacySyncFiles(files, nil, stats, nil, nil, next, nil); err != nil || gets.Load() != count {

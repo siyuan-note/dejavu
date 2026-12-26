@@ -158,9 +158,6 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 	hasProof := index != nil && len(index.FileVersionsMAC) != 0
 	matched := hasProof && hmac.Equal(index.FileVersionsMAC, repo.fileVersionsMAC(head, files))
 	manual := traffic.s3Legacy != nil && traffic.s3Legacy.manual
-	if manual && traffic.s3Legacy.repairMissing && hasProof && !matched {
-		return fmt.Errorf("%w: file versions disagree with snapshot %s", ErrCloudHistoryMismatch, index.ID)
-	}
 	reusable := (!hasProof && saved.Head == head) || matched
 	// 不能把本轮与摘要不符的记录写成该快照的续传依据。
 	cache = cache && (!hasProof || matched)
@@ -175,14 +172,20 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 				return err
 			}
 		} else if len(exactTimes) > 0 {
-			// 仅替换本轮云端视图，保留本地引用。联接路径下保留的云端记录也必须按原始毫秒时间计算摘要。
-			if err := repo.checkFileVersions(index, files, exactTimes); err != nil {
-				return err
-			}
-			for i, file := range files {
-				if original := exactTimes[file.Path]; original != nil {
-					files[i] = original
+			// 同秒同内容也必须先按云端原始毫秒时间核验摘要。独立备份由调用方核对，不能复用同步缓存。
+			if hasProof {
+				if err := repo.checkFileVersions(index, files, exactTimes); err != nil {
+					return err
 				}
+			}
+			if manual {
+				for i, file := range files {
+					if original := exactTimes[file.Path]; original != nil {
+						files[i] = original
+					}
+				}
+			} else {
+				traffic.legacyTimes = exactTimes
 			}
 		} else if hasProof && !matched {
 			return fmt.Errorf("%w: file versions disagree with snapshot %s", ErrCloudHistoryMismatch, index.ID)
@@ -234,6 +237,7 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 	}
 	total := len(current) + len(pending)
 	var versions map[string]cloud.SyncObjectStat
+	var fromList bool
 	var requests, reads, localMatches, missing, batchMatches int
 	if total > 0 {
 		reused := len(current)
@@ -256,6 +260,7 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 			}
 			var err error
 			versions, requests, err = s3.LookupLegacyObjectVersions(ids, len(validators) > 0, batch)
+			fromList = requests > 0
 			if err != nil {
 				traffic.APIGet += requests
 				if errors.Is(err, cloud.ErrCloudObjectChanged) {
@@ -268,6 +273,9 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 			versions, requests = backend.GetSyncObjects(tagged)
 		}
 		traffic.APIGet += requests
+		if traffic.s3Legacy != nil {
+			traffic.s3Legacy.listed = versions
+		}
 		if batch && len(versions) >= len(pending) && hmac.Equal(index.LegacyObjectsMAC, repo.legacyObjectsMAC(index, files, current, versions)) {
 			for _, file := range pending {
 				stat := versions[file.ID]
@@ -275,20 +283,13 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 			}
 			batchMatches = len(pending)
 		} else {
-			if len(validators) > 0 {
-				// 服务端也可能从本轮起改用固定标记。其他对象出现相同值时不能据此复用旧版本。
-				for id, stat := range versions {
-					if validators[stat.ETag] && saved.Versions[id].Validator != stat.ETag {
-						delete(validators, stat.ETag)
-					}
-				}
-			}
+			validators = confirmedLegacyValidators(validators, saved.Versions, versions)
 			for _, id := range tagged {
 				previous, stat := saved.Versions[id], versions[id]
 				if previous.Validator != "" && !validators[previous.Validator] {
 					continue
 				}
-				if strongFileETag(stat.ETag) == previous.tag() && (!repo.isCloudS3() || (stat.Size >= minimumEncryptedObjectSize && previous.Size == stat.Size)) {
+				if previous.matches(stat, repo.isCloudS3()) {
 					current[id] = previous
 					batchMatches++
 				}
@@ -340,12 +341,18 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 				if err != nil {
 					return err
 				}
-				if listed && repo.isCloudS3() && (remote == nil || stat.ConflictsWith(cloud.SyncObjectStat{Size: n, ETag: record.tag()})) {
-					return ErrCloudSyncChanged
+				if listed && repo.isCloudS3() {
+					// LIST 明确给出零长度与 HEAD 不可用时的未知长度不同。
+					if record.sameChecksum(stat.ETag) {
+						record.ETag = stat.ETag
+					}
+					if remote == nil || fromList && stat.Size == 0 || stat.ConflictsWith(cloud.SyncObjectStat{Size: n, ETag: record.tag()}) {
+						return ErrCloudSyncChanged
+					}
 				}
 				if remote == nil {
 					// 同一快照的手动上传可以修补缺失记录，但不能将缺失对象记入已验证集合。
-					if !manual || !traffic.s3Legacy.repairMissing {
+					if !manual || !traffic.s3Legacy.repairMissing || (hasProof && !matched) {
 						return fmt.Errorf("%w: missing cloud file %s: %w", cloud.ErrCloudCheckFailed, file.ID, cloud.ErrCloudObjectNotFound)
 					}
 				} else if err = check.verify(remote, false); err != nil {
@@ -363,7 +370,7 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 					traffic.s3Legacy.missing = make(map[string]bool)
 				}
 				traffic.s3Legacy.missing[file.ID] = true
-			} else if manual && !traffic.s3Legacy.repairMissing && file.Updated != remote.Updated && equalSyncFileVersion(file, remote) {
+			} else if conflicts == nil && file.Updated != remote.Updated && (manual || hasProof || index == nil) && equalSyncFileVersion(file, remote) && isLegacySyncConflict(file, remote) {
 				if exactTimes == nil {
 					exactTimes = legacySyncConflicts{}
 				}
