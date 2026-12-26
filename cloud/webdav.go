@@ -18,6 +18,7 @@ package cloud
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -121,7 +122,57 @@ func (webdav *WebDAV) UploadObject(filePath string, overwrite bool) (length int6
 	return
 }
 
+// gowebdav 不向调用方返回响应头。按请求记录版本，避免把并发传输或后续目录查询的结果配给本次正文。
+type webDAVResponseKey struct{}
+
+type webDAVResponse struct {
+	etag string
+}
+
+// ObserveWebDAVResponse 由 WebDAV 的 HTTP 传输层在返回响应前调用。不支持观察响应头时仍能通过回读核验。
+func ObserveWebDAVResponse(req *http.Request, resp *http.Response) {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return
+	}
+	if result, ok := req.Context().Value(webDAVResponseKey{}).(*webDAVResponse); ok {
+		result.etag = resp.Header.Get("ETag")
+	}
+}
+
+func (webdav *WebDAV) recordClient(method string, result *webDAVResponse) *gowebdav.Client {
+	client := *webdav.Client
+	client.SetInterceptor(func(m string, req *http.Request) {
+		ctx := webdav.Context()
+		if m == method {
+			ctx = context.WithValue(ctx, webDAVResponseKey{}, result)
+			if method == http.MethodGet {
+				req.Header.Set("Cache-Control", "no-cache")
+			}
+		}
+		*req = *req.WithContext(ctx)
+	})
+	return &client
+}
+
+// DownloadFileRecord 只用于读取文件对象，保留与内容一起返回的版本。
+func (webdav *WebDAV) DownloadFileRecord(filePath string) ([]byte, string, error) {
+	var result webDAVResponse
+	data, err := webdav.recordClient(http.MethodGet, &result).Read(path.Join(webdav.Dir, "siyuan", "repo", filePath))
+	return data, result.etag, webdav.parseErr(err)
+}
+
+// UploadSyncBytes 返回本次 PUT 的 ETag。服务端未提供可核对的内容摘要时由调用方核验实际写入。
+func (webdav *WebDAV) UploadSyncBytes(filePath string, data []byte) (int64, string, error) {
+	var result webDAVResponse
+	length, err := webdav.uploadBytes(webdav.recordClient(http.MethodPut, &result), filePath, data)
+	return length, result.etag, err
+}
+
 func (webdav *WebDAV) UploadBytes(filePath string, data []byte, overwrite bool) (length int64, err error) {
+	return webdav.uploadBytes(webdav.Client, filePath, data)
+}
+
+func (webdav *WebDAV) uploadBytes(client *gowebdav.Client, filePath string, data []byte) (length int64, err error) {
 	defer func() {
 		if nil != err {
 			webdav.clearDirs()
@@ -135,7 +186,7 @@ func (webdav *WebDAV) UploadBytes(filePath string, data []byte, overwrite bool) 
 		return
 	}
 
-	err = webdav.Client.Write(key, data, 0644)
+	err = client.Write(key, data, 0644)
 	err = webdav.parseErr(err)
 	if nil != err {
 		logging.LogErrorf("upload object [%s] failed: %s", key, err)

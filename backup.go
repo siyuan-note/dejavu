@@ -107,7 +107,7 @@ func (repo *Repo) downloadIndex(id string, context map[string]interface{}) (down
 	}
 	// 已缓存或来自局域网的旧文件 ID 可能对应另一版内容。无法核对时保留本地历史，不发布下载标签。
 	traffic := &TrafficStat{}
-	if err = repo.verifyLegacySyncFiles(files, downloadStat.CloudFileVersions, traffic, context, nil, false, check); err != nil {
+	if err = repo.verifyLegacySyncFiles(files, downloadStat.CloudFileVersions, traffic, context, nil, nil, check); err != nil {
 		return
 	}
 	check.addTraffic(traffic)

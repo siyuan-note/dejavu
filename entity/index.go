@@ -39,6 +39,8 @@ type Index struct {
 	SystemOS        string   `json:"systemOS"`        // 系统操作系统
 	CheckIndexID    string   `json:"checkIndexID"`    // Check Index ID
 	AesKeyVerifyVal string   `json:"aesKeyVerifyVal"` // Aes Key 校验值
+	// 第三方同步快照的可选文件版本摘要。旧客户端忽略，新客户端在缺失时仍逐项核对旧文件。
+	FileVersionsMAC []byte `json:"fileVersionsMAC,omitempty"`
 }
 
 func (index *Index) String() string {

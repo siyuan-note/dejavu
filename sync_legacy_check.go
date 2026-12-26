@@ -107,6 +107,15 @@ func (check *legacyFileCheck) verify(file *entity.File, creating bool) error {
 	return nil
 }
 
+// verify 已经按需读取清单，后续调用复用同一份结果。
+func (check *legacyFileCheck) hasManifest() bool {
+	if check == nil {
+		return false
+	}
+	chunks, err := check.load()
+	return err == nil && chunks != nil
+}
+
 func (check *legacyFileCheck) addTraffic(stats *TrafficStat) {
 	if check != nil {
 		stats.APIGet += check.traffic.APIGet

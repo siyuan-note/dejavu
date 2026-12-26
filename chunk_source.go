@@ -41,7 +41,7 @@ type ObjectSource interface {
 
 type chunkDownloadStat struct {
 	// 仅记录直接从云端读取的旧文件版本，局域网返回的同 ID 记录仍须核对。
-	CloudFileVersions map[string]string
+	CloudFileVersions map[string]legacyFileVersion
 	CloudCount        int
 	CloudBytes        int64
 	PeerBytes         int64

@@ -711,7 +711,7 @@ func TestSyncLegacyVerificationScope(t *testing.T) {
 		}
 	}
 	fetch(1)
-	if b.readLegacySyncFiles()[f.ID] != f.ContentID() {
+	if b.readLegacySyncFiles().Versions[f.ID].Content != f.ContentID() {
 		t.Fatal("downloaded record not cached")
 	}
 	fetch(0)
@@ -778,8 +778,8 @@ func TestSyncLegacyResumeAfterCancellation(t *testing.T) {
 	if _, err = b.fetchSyncFiles(head, &TrafficStat{}, nil, nil); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	saved := b.readLegacySyncFiles()
-	if len(saved) != 1 || saved[old[0].ID] != old[0].ContentID() || len(backend.reads) != 2 {
+	saved := b.readLegacySyncFiles().Versions
+	if len(saved) != 1 || saved[old[0].ID].Content != old[0].ContentID() || len(backend.reads) != 2 {
 		t.Fatalf("unexpected checkpoint after cancellation: %v, reads=%v", saved, backend.reads)
 	}
 	b.SetCheckoutHooks(CheckoutHooks{})
@@ -793,7 +793,7 @@ func TestSyncLegacyResumeAfterCancellation(t *testing.T) {
 	if !errors.Is(err, cloud.ErrCloudCheckFailed) || !errors.Is(err, cloud.ErrCloudObjectNotFound) {
 		t.Fatalf("expected a missing cloud object during legacy verification, got %v", err)
 	}
-	if len(backend.reads) != 1 || backend.reads[0] != key || len(b.readLegacySyncFiles()) != 1 {
+	if len(backend.reads) != 1 || backend.reads[0] != key || len(b.readLegacySyncFiles().Versions) != 1 {
 		t.Fatalf("retry reused missing file or reread completed files: %v", backend.reads)
 	}
 	if _, err = a.cloud.UploadObject(key, false); err != nil {
@@ -803,7 +803,7 @@ func TestSyncLegacyResumeAfterCancellation(t *testing.T) {
 	if _, err = b.fetchSyncFiles(head, &TrafficStat{}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if len(backend.reads) != 2 || len(b.readLegacySyncFiles()) != 3 {
+	if len(backend.reads) != 2 || len(b.readLegacySyncFiles().Versions) != 3 {
 		t.Fatalf("retry reads: %v", backend.reads)
 	}
 	backend.reads = nil
@@ -841,10 +841,10 @@ func TestSyncLegacyMixedDownloads(t *testing.T) {
 	changed := *fromPeer
 	changed.Chunks = []string{util.Hash([]byte("edited"))}
 	for range 2 {
-		if err = b.verifyLegacySyncFiles([]*entity.File{&changed}, nil, &TrafficStat{}, nil, nil, true, nil); !errors.Is(err, ErrCloudHistoryMismatch) {
+		if err = b.verifyLegacySyncFiles([]*entity.File{&changed}, nil, &TrafficStat{}, nil, nil, head, nil); !errors.Is(err, ErrCloudHistoryMismatch) {
 			t.Fatalf("cached different version accepted: %v", err)
 		}
-		if b.readLegacySyncFiles()[changed.ID] == changed.ContentID() {
+		if b.readLegacySyncFiles().Versions[changed.ID].Content == changed.ContentID() {
 			t.Fatal("cached unverified version")
 		}
 	}
@@ -862,7 +862,7 @@ func TestSyncLegacyCacheDoesNotProveChunkPresence(t *testing.T) {
 	if _, err := writer.fetchSyncFiles(head, &TrafficStat{}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if writer.readLegacySyncFiles()[legacy.ID] != legacy.ContentID() {
+	if writer.readLegacySyncFiles().Versions[legacy.ID].Content != legacy.ContentID() {
 		t.Fatal("missing verification cache")
 	}
 

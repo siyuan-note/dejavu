@@ -141,6 +141,12 @@ func (s3 *S3) DownloadObject(filePath string) (data []byte, err error) {
 
 // DownloadObjectWithVersion 从同一次 GET 提取对象内容与版本，避免把另一次查询的版本关联到旧内容。
 func (s3 *S3) DownloadObjectWithVersion(filePath string, listed *entity.ObjectInfo) (data []byte, version string, err error) {
+	data, version, _, err = s3.DownloadFileRecord(filePath, listed)
+	return
+}
+
+// DownloadFileRecord 将同一次 GET 的 ETag 和存储版本与文件记录一起返回。没有响应版本时不能用目录版本代替。
+func (s3 *S3) DownloadFileRecord(filePath string, listed *entity.ObjectInfo) (data []byte, version, etag string, err error) {
 	svc := s3.getService()
 	ctx, cancelFn := context.WithTimeout(s3.Context(), time.Duration(s3.S3.Timeout)*time.Second)
 	defer cancelFn()
@@ -164,13 +170,13 @@ func (s3 *S3) DownloadObjectWithVersion(filePath string, listed *entity.ObjectIn
 	}
 
 	// 清理时即使没有开启版本控制，也不能采用和目录记录冲突的旧文件分块列表。
+	etag = aws.ToString(resp.ETag)
 	if listed != nil {
-		etag := aws.ToString(resp.ETag)
 		sizeChanged := listed.Size > 0 && listed.Size != int64(len(data))
 		tagChanged := listed.ETag != "" && etag != "" && !strings.HasPrefix(listed.ETag, "W/") &&
 			strings.Trim(listed.ETag, "\"") != strings.Trim(etag, "\"")
 		if sizeChanged || tagChanged {
-			return nil, "", ErrCloudObjectChanged
+			return nil, "", "", ErrCloudObjectChanged
 		}
 		if listed.ETag != "" && listed.ETag == etag && listed.Size == int64(len(data)) {
 			version = validS3Version(resp.VersionId)

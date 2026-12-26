@@ -117,6 +117,7 @@ func (repo *Repo) purgeFileChunks(id string, total int, info *entity.ObjectInfo,
 	var file *entity.File
 	var err error
 	var result purgeFile
+	var responseTag string
 	if s3, ok := repo.cloud.(*cloud.S3); ok {
 		if err = repo.checkoutCanceled(); err != nil {
 			return result, err
@@ -126,7 +127,8 @@ func (repo *Repo) purgeFileChunks(id string, total int, info *entity.ObjectInfo,
 			return result, err
 		}
 		eventbus.Publish(eventbus.EvtCloudBeforeDownloadFile, ctx, 0, total)
-		data, actual, err := s3.DownloadObjectWithVersion(key, info)
+		data, actual, tag, err := s3.DownloadFileRecord(key, info)
+		responseTag = tag
 		if err != nil {
 			return result, err
 		}
@@ -145,17 +147,29 @@ func (repo *Repo) purgeFileChunks(id string, total int, info *entity.ObjectInfo,
 			return result, err
 		}
 	} else {
-		_, file, err = repo.downloadCloudFile(id, 0, total, ctx)
+		var data downloadedObject
+		data, file, err = repo.downloadCloudFile(id, 0, total, ctx)
 		if err != nil {
 			return result, err
+		}
+		responseTag = data.etag
+		if repo.isCloudWebDAV() && info != nil && info.Size > 0 && info.Size != int64(len(data.encoded)) {
+			return result, ErrCloudSyncChanged
 		}
 	}
 	if len(file.Chunks) == 0 || file.Size < 0 {
 		return result, fmt.Errorf("%w: invalid cloud file record %s", cloud.ErrCloudCheckFailed, id)
 	}
 	result.Chunks = file.Chunks
-	// 旧文件 ID 不包含分块。没有强 ETag 时，同秒同大小替换可能不会改变目录中的元数据。
-	result.recheck = (stamp.ETag == "" || strings.HasPrefix(stamp.ETag, "W/")) && file.ContentID() != id
+	// 目录版本不能证明 GET 返回了同一版本。明确冲突时中止，缺少可靠响应版本时在删除前独立复读旧记录。
+	if file.ContentID() != id {
+		listed := strongFileETag(stamp.ETag)
+		actual := strongFileETag(responseTag)
+		if listed != "" && actual != "" && listed != actual {
+			return purgeFile{}, ErrCloudSyncChanged
+		}
+		result.recheck = listed == "" || actual == ""
+	}
 	return result, nil
 }
 
@@ -172,4 +186,12 @@ func (repo *Repo) checkPurgeLegacyFiles(files map[string][]string, ctx map[strin
 		}
 		return nil
 	})
+}
+
+// 比较强 ETag 时保留大小写。仅复用格式完整的响应标签。
+func strongFileETag(tag string) string {
+	if len(tag) < 3 || strings.HasPrefix(tag, "W/") {
+		return ""
+	}
+	return usableCloudSnapshotETag(tag)
 }

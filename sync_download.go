@@ -4,6 +4,7 @@ import (
 	stdcontext "context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -83,7 +84,7 @@ func (repo *Repo) readSyncIndexFiles(index *entity.Index) ([]*entity.File, error
 	return files, nil
 }
 
-func (repo *Repo) downloadMissingSyncFiles(index *entity.Index, traffic *TrafficStat, check *legacyFileCheck, context map[string]interface{}) ([]*entity.File, map[string]string, error) {
+func (repo *Repo) downloadMissingSyncFiles(index *entity.Index, traffic *TrafficStat, check *legacyFileCheck, context map[string]interface{}) ([]*entity.File, map[string]legacyFileVersion, error) {
 	missing, err := repo.localNotFoundFiles(index.Files)
 	if err != nil {
 		return nil, nil, err
@@ -121,7 +122,7 @@ func (repo *Repo) fetchSyncFiles(index *entity.Index, traffic *TrafficStat, cont
 		return nil, cloud.ErrCloudCheckFailed
 	}
 
-	if err = repo.verifyLegacySyncFiles(files, downloaded, traffic, context, conflicts, true, check); err != nil {
+	if err = repo.verifyLegacySyncFiles(files, downloaded, traffic, context, conflicts, index, check); err != nil {
 		return nil, err
 	}
 	if err = conflicts.checkSize(index, files, sizeErr); err != nil {
@@ -138,38 +139,78 @@ func (repo *Repo) fetchSyncFiles(index *entity.Index, traffic *TrafficStat, cont
 // EvtVerifyLegacySyncFiles 报告当前快照已核对的旧文件数和总数，包含从同一来源恢复的进度。
 const EvtVerifyLegacySyncFiles = "repo.verifyLegacySyncFiles"
 
-func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[string]string, traffic *TrafficStat, context map[string]interface{}, conflicts legacySyncConflicts, cache bool, check *legacyFileCheck) error {
+func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[string]legacyFileVersion, traffic *TrafficStat, context map[string]interface{}, conflicts legacySyncConflicts, index *entity.Index, check *legacyFileCheck) error {
 	// 3.9.0 及更早版本的同步基点可能已经复用了同路径、同秒但分块不同的旧文件。
 	// 只有当前来源已核实的版本和本轮直接从云端获取的版本可以作为复用分块的依据。
 	// 历史快照独立核对，不能覆盖当前同步的断点进度。
-	var verified map[string]string
-	if cache {
-		verified = repo.readLegacySyncFiles()
+	var head string
+	if index != nil {
+		head = index.ID
 	}
-	current := make(map[string]string)
+	cache := head != "" && repo.syncSource != ""
+	var saved legacySyncFiles
+	if cache {
+		saved = repo.readLegacySyncFiles()
+	}
+	// 同一快照续传不重算摘要。新快照必须匹配完整有序文件列表，不能拿旧摘要证明被替换的文件。
+	reusable := saved.Head == head || (cache && len(saved.Versions) > 0 && len(index.FileVersionsMAC) == sha256.Size &&
+		!repo.isCloudSiYuan() && hmac.Equal(index.FileVersionsMAC, repo.fileVersionsMAC(head, files)))
+	current := make(map[string]legacyFileVersion)
 	var pending []*entity.File
+	var tagged []string
 	for _, file := range files {
 		version := file.ContentID()
 		if file.ID == version {
 			continue
 		}
-		// 缓存可能早于本次校验清单。版本冲突时复读云端，仍允许正常处理本机同 ID 的另一版本。
-		if verified[file.ID] == version || downloaded[file.ID] == version {
+		traffic.hasLegacyFiles = true
+		received := downloaded[file.ID]
+		previous := saved.Versions[file.ID]
+		// 中断续查限定到同一快照。跨快照时允许复用官方云清单实际核对过的分块，不能只凭同一个来源和旧 ID。
+		if received.Content == version || previous.Content == version {
 			err := check.verify(file, false)
 			if err != nil && !errors.Is(err, ErrCloudHistoryMismatch) {
 				return err
 			}
 			if err == nil {
-				current[file.ID] = version
-				continue
+				if received.Content == version {
+					current[file.ID] = received
+					continue
+				}
+				if !reusable && check.hasManifest() {
+					reusable = true
+				}
+				if reusable {
+					current[file.ID] = previous
+					continue
+				}
+				if previous.ETag != "" {
+					tagged = append(tagged, file.ID)
+				}
 			}
 		}
 		pending = append(pending, file)
 	}
-	// 中途取消或出错也保留已核实的版本。缓存不推进同步基点，未完成的记录下次仍要核对。
+	// S3 和 WebDAV 沿用分片目录批查，只在没有可信响应版本或版本变化时重读文件记录。
+	if backend, ok := repo.cloud.(cloud.SyncObjectLookup); ok && len(tagged) > 0 {
+		if err := repo.checkoutCanceled(); err != nil {
+			return err
+		}
+		stats, requests := backend.GetSyncObjects(tagged)
+		traffic.APIGet += requests
+		for _, id := range tagged {
+			previous := saved.Versions[id]
+			if strongFileETag(stats[id].ETag) == previous.ETag {
+				current[id] = previous
+			}
+		}
+		pending = slices.DeleteFunc(pending, func(file *entity.File) bool { return current[file.ID].Content != "" })
+	}
+	// 中途取消不推进同步基点，只保存当前快照已经核对的部分。
 	defer func() {
-		if cache && !maps.Equal(verified, current) {
-			repo.writeLegacySyncFiles(current)
+		// 清单或摘要已证明跨快照可复用时，不为更新快照 ID 重写整份未变化的缓存。
+		if cache && (len(current) > 0 || len(saved.Versions) > 0) && (!reusable || !maps.Equal(saved.Versions, current)) {
+			repo.writeLegacySyncFiles(head, current)
 		}
 	}()
 	if len(pending) == 0 {
@@ -190,7 +231,7 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			remote, err := repo.readLegacySyncFile(file.ID)
+			remote, tag, err := repo.readLegacyFileVersion(file.ID)
 			if err != nil {
 				return err
 			}
@@ -209,12 +250,12 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 				// 不将存在分歧的旧 ID 记入校验缓存，发布失败后必须重新读取云端版本。
 				conflicts[file.Path] = remote
 			} else {
-				current[file.ID] = file.ContentID()
+				current[file.ID] = legacyFileVersion{Content: file.ContentID(), ETag: tag}
 			}
 			eventbus.Publish(EvtVerifyLegacySyncFiles, context, len(current)+len(conflicts), total)
 			// 移动端进程可能在收到取消信号前被回收，定期保存以限制重试开销。
 			if cache && len(current) < total && time.Since(lastSave) >= 15*time.Second {
-				repo.writeLegacySyncFiles(current)
+				repo.writeLegacySyncFiles(head, current)
 				lastSave = time.Now()
 			}
 			return nil
@@ -227,40 +268,70 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 	return repo.checkoutCanceled()
 }
 
+// 将版本摘要绑定到快照 ID、文件顺序和实际内容。只在索引中携带摘要，不额外暴露文件路径和分块列表。
+// 复用每条记录的编码缓冲区，避免为每个文件生成独立的 JSON 或分块清单。
+func (repo *Repo) fileVersionsMAC(head string, files []*entity.File) []byte {
+	if len(repo.store.AesKey) == 0 {
+		return nil
+	}
+	mac := hmac.New(sha256.New, repo.store.AesKey)
+	mac.Write([]byte("siyuan-sync-file-versions-v1\x00" + head))
+	buf := make([]byte, 0, 256)
+	for _, file := range files {
+		buf = append(buf[:0], file.ID...)
+		buf = binary.LittleEndian.AppendUint64(buf, uint64(len(file.Path)))
+		buf = append(buf, file.Path...)
+		buf = binary.LittleEndian.AppendUint64(buf, uint64(file.Updated))
+		buf = binary.LittleEndian.AppendUint64(buf, uint64(file.Size))
+		buf = binary.LittleEndian.AppendUint64(buf, uint64(len(file.Chunks)))
+		for _, chunk := range file.Chunks {
+			buf = append(buf, chunk...)
+		}
+		mac.Write(buf)
+	}
+	return mac.Sum(nil)
+}
+
 const legacySyncFilesName = "sync-legacy-files.json"
 
 // 只保存当前云端快照中的旧文件。缓存缺失或损坏只会重新核对，不影响旧客户端读取仓库。
-type legacySyncFiles struct {
-	Versions map[string]string `json:"versions"`
-	MAC      []byte            `json:"mac"`
+type legacyFileVersion struct {
+	Content string `json:"content"`
+	ETag    string `json:"etag,omitempty"`
 }
 
-func (repo *Repo) legacySyncMAC(versions map[string]string) []byte {
+type legacySyncFiles struct {
+	Head     string                       `json:"head"`
+	Versions map[string]legacyFileVersion `json:"versions"`
+	MAC      []byte                       `json:"mac"`
+}
+
+func (repo *Repo) legacySyncMAC(head string, versions map[string]legacyFileVersion) []byte {
 	mac := hmac.New(sha256.New, repo.store.AesKey)
 	enc := json.NewEncoder(mac)
-	if enc.Encode("siyuan-sync-legacy-files-v1") != nil || enc.Encode(repo.syncSource) != nil || enc.Encode(versions) != nil {
+	if enc.Encode("siyuan-sync-legacy-files-v2") != nil || enc.Encode(repo.syncSource) != nil || enc.Encode(head) != nil || enc.Encode(versions) != nil {
 		return nil
 	}
 	return mac.Sum(nil)
 }
 
-func (repo *Repo) readLegacySyncFiles() map[string]string {
+func (repo *Repo) readLegacySyncFiles() legacySyncFiles {
 	if repo.syncSource == "" || len(repo.store.AesKey) == 0 {
-		return nil
+		return legacySyncFiles{}
 	}
 	data, err := os.ReadFile(filepath.Join(repo.Path, legacySyncFilesName))
 	var cache legacySyncFiles
-	if err != nil || json.Unmarshal(data, &cache) != nil || len(cache.MAC) != sha256.Size || !hmac.Equal(cache.MAC, repo.legacySyncMAC(cache.Versions)) {
-		return nil
+	if err != nil || json.Unmarshal(data, &cache) != nil || len(cache.MAC) != sha256.Size || !hmac.Equal(cache.MAC, repo.legacySyncMAC(cache.Head, cache.Versions)) {
+		return legacySyncFiles{}
 	}
-	return cache.Versions
+	return cache
 }
 
-func (repo *Repo) writeLegacySyncFiles(versions map[string]string) {
+func (repo *Repo) writeLegacySyncFiles(head string, versions map[string]legacyFileVersion) {
 	if repo.syncSource == "" || len(repo.store.AesKey) == 0 {
 		return
 	}
-	cache := legacySyncFiles{Versions: versions, MAC: repo.legacySyncMAC(versions)}
+	cache := legacySyncFiles{Head: head, Versions: versions, MAC: repo.legacySyncMAC(head, versions)}
 	if data, err := json.Marshal(cache); err == nil {
 		_ = gulu.File.WriteFileSafer(filepath.Join(repo.Path, legacySyncFilesName), data, 0600)
 	}

@@ -1,6 +1,7 @@
 package dejavu
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
@@ -265,8 +266,17 @@ func (repo *Repo) uploadEncodedObject(id string, encoded []byte, file *entity.Fi
 			if readErr = repo.checkCloudLease("before-legacy-create"); readErr != nil {
 				return 0, readErr
 			}
+			if dav, ok := repo.cloud.(*cloud.WebDAV); ok {
+				return uploadWebDAVObject(dav, key, id, encoded, file, receipt)
+			}
 			length, err = repo.cloud.UploadBytes(key, encoded, false)
+		} else if err == nil && repo.isCloudWebDAV() {
+			// 条件创建已回读并逐字节比较，无需重复查询。
+			receipt.readBytes = length
+			return length, nil
 		}
+	} else if dav, ok := repo.cloud.(*cloud.WebDAV); ok {
+		return uploadWebDAVObject(dav, key, id, encoded, file, receipt)
 	} else if s3, ok := repo.cloud.(*cloud.S3); ok {
 		length, tag, err = s3.UploadBytesWithVersion(key, encoded, false)
 	} else {
@@ -281,7 +291,7 @@ func (repo *Repo) uploadEncodedObject(id string, encoded []byte, file *entity.Fi
 		receipt.readBytes, err = repo.verifyExistingSyncObject(id, file)
 		return 0, err
 	}
-	if repo.isCloudS3() || repo.isCloudSiYuan() || repo.isCloudWebDAV() {
+	if repo.isCloudS3() || repo.isCloudSiYuan() {
 		if length != int64(len(encoded)) {
 			return 0, fmt.Errorf("%w: incomplete upload %s", cloud.ErrCloudCheckFailed, id)
 		}
@@ -293,6 +303,34 @@ func (repo *Repo) uploadEncodedObject(id string, encoded []byte, file *entity.Fi
 			}
 		}
 		*receipt = syncUploadReceipt{id: id, size: length, tag: tag, file: file}
+	}
+	return length, nil
+}
+
+// 支持内容摘要的 WebDAV 仍批量确认版本。其他服务直接回读新写入的编码字节，取代逐个 PROPFIND，
+// 不解密、不重新读取本地文件，已存在且已核验的对象不进入此路径。
+func uploadWebDAVObject(dav *cloud.WebDAV, key, id string, encoded []byte, file *entity.File, receipt *syncUploadReceipt) (int64, error) {
+	length, tag, err := dav.UploadSyncBytes(key, encoded)
+	if err != nil {
+		return 0, err
+	}
+	if length != int64(len(encoded)) {
+		return 0, cloud.ErrCloudCheckFailed
+	}
+	if len(strongFileETag(tag)) == md5.Size*2+2 {
+		digest := md5.New()
+		if _, err = digest.Write(encoded); err == nil && strings.EqualFold(tag[1:len(tag)-1], hex.EncodeToString(digest.Sum(nil))) {
+			*receipt = syncUploadReceipt{id: id, size: length, tag: tag, file: file}
+			return length, nil
+		}
+	}
+	got, _, err := dav.DownloadFileRecord(key)
+	receipt.readBytes = int64(len(got))
+	if err != nil {
+		return 0, fmt.Errorf("%w: read uploaded object %s: %w", cloud.ErrCloudCheckFailed, id, err)
+	}
+	if !bytes.Equal(got, encoded) {
+		return 0, fmt.Errorf("%w: inconsistent uploaded object %s", cloud.ErrCloudCheckFailed, id)
 	}
 	return length, nil
 }
@@ -396,7 +434,7 @@ func (repo *Repo) checkUploadReceipts(receipts []syncUploadReceipt, stats map[st
 				return fmt.Errorf("%w: uploaded object version changed %s", cloud.ErrCloudCheckFailed, receipt.id)
 			}
 		}
-		if stat.Size <= 0 {
+		if stat.Size <= 0 || (repo.isCloudWebDAV() && (strongFileETag(stat.ETag) == "" || strongFileETag(receipt.tag) == "")) {
 			unread = append(unread, receipt)
 		}
 	}
