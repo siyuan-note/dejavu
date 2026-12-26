@@ -1,6 +1,8 @@
 package cloud
 
 import (
+	"crypto/md5"
+	"crypto/sha256"
 	"path"
 	"strings"
 	"sync"
@@ -12,6 +14,11 @@ import (
 type SyncObjectStat struct {
 	Size int64
 	ETag string
+}
+
+// MayHaveSyncChecksum 只用于筛选可能携带摘要的 ETag，不能代替密文校验。
+func MayHaveSyncChecksum(tag string) bool {
+	return (len(tag) == md5.Size*2+2 || len(tag) == sha256.Size*2+2) && tag[0] == '"' && tag[len(tag)-1] == '"'
 }
 
 // SyncObjectLookup 可选地提供批量查询。仅在确定对象不存在时才从结果中省略该项。

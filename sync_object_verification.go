@@ -12,10 +12,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/siyuan-note/dejavu/cloud"
 	"github.com/siyuan-note/dejavu/entity"
 	"github.com/siyuan-note/dejavu/util"
+	"github.com/siyuan-note/eventbus"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -26,34 +28,59 @@ type syncObjectVerification struct {
 
 // 只在 ETag 恰好等于已验证的本地编码字节摘要时省去下载。分段上传、弱标记和不透明版本号走内容核验。
 func (repo *Repo) verifyStoredSyncObject(id string, chunk bool, stat cloud.SyncObjectStat) syncObjectVerification {
-	tag := stat.ETag
-	if stat.Size < minimumEncryptedObjectSize || (len(tag) != md5.Size*2+2 && len(tag) != sha256.Size*2+2) || tag[0] != '"' || tag[len(tag)-1] != '"' {
+	data := repo.matchingSyncObject(id, stat)
+	if data == nil {
 		return syncObjectVerification{}
 	}
-	tag = tag[1 : len(tag)-1]
+	return repo.inspectSyncObject(id, chunk, data)
+}
+
+func (repo *Repo) matchingSyncObject(id string, stat cloud.SyncObjectStat) []byte {
+	if stat.Size < minimumEncryptedObjectSize || !cloud.MayHaveSyncChecksum(stat.ETag) {
+		return nil
+	}
 	_, name, err := repo.store.objectAbsPath(id)
 	if err != nil {
-		return syncObjectVerification{}
+		return nil
 	}
 	data, err := os.ReadFile(name)
-	if err != nil || int64(len(data)) != stat.Size {
-		return syncObjectVerification{}
+	if err != nil || int64(len(data)) != stat.Size || !matchesSyncChecksum(stat.ETag, data) {
+		return nil
 	}
+	return data
+}
+
+func matchesSyncChecksum(tag string, data []byte) bool {
+	if !cloud.MayHaveSyncChecksum(tag) {
+		return false
+	}
+	tag = tag[1 : len(tag)-1]
 	var digest []byte
 	if len(tag) == md5.Size*2 {
 		hash := md5.New()
 		if _, err := hash.Write(data); err != nil {
-			return syncObjectVerification{}
+			return false
 		}
 		digest = hash.Sum(nil)
 	} else {
 		sum := sha256.Sum256(data)
 		digest = sum[:]
 	}
-	if !strings.EqualFold(tag, hex.EncodeToString(digest)) {
-		return syncObjectVerification{}
+	return strings.EqualFold(tag, hex.EncodeToString(digest))
+}
+
+// 历史文件 ID 只含路径和秒级时间。即使密文摘要相同，也要从磁盘重新解码核对具体版本。
+func (repo *Repo) matchesStoredLegacyFile(file *entity.File, stat cloud.SyncObjectStat) bool {
+	data := repo.matchingSyncObject(file.ID, stat)
+	if data == nil {
+		return false
 	}
-	return repo.inspectSyncObject(id, chunk, data)
+	raw, err := repo.store.decodeData(data)
+	if err != nil {
+		return false
+	}
+	stored, err := decodeCloudFile(file.ID, raw)
+	return err == nil && stored.Updated == file.Updated && equalSyncFileVersion(stored, file)
 }
 
 func (repo *Repo) inspectSyncObject(id string, chunk bool, encoded []byte) syncObjectVerification {
@@ -94,6 +121,17 @@ func (repo *Repo) checkStoredSyncObjects(ids []string, chunkCount int, objects m
 	sizes := make([]int64, chunkCount)
 	var mu sync.Mutex
 	var repair bool
+	manual := traffic.s3Legacy != nil && traffic.s3Legacy.manual
+	completed, last := 0, time.Now()
+	advance := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		completed++
+		if completed == len(ids) || time.Since(last) >= 200*time.Millisecond {
+			eventbus.Publish(eventbus.EvtCloudBeforeFixObjects, syncContext, completed, len(ids))
+			last = time.Now()
+		}
+	}
 	checks, ctx := errgroup.WithContext(context.Background())
 	checks.SetLimit(min(8, max(1, repo.cloud.GetConcurrentReqs())))
 	for i, id := range ids {
@@ -103,9 +141,19 @@ func (repo *Repo) checkStoredSyncObjects(ids []string, chunkCount int, objects m
 		stat, found := objects[id]
 		if !found && !local {
 			needsUpload[i] = true
+			if manual {
+				advance()
+			}
 			continue
 		}
-		checks.Go(func() error {
+		checks.Go(func() (err error) {
+			if manual {
+				defer func() {
+					if err == nil {
+						advance()
+					}
+				}()
+			}
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -235,11 +283,12 @@ func (repo *Repo) checkTaggedSyncSources(headID string, repair bool, traffic *Tr
 
 // 同一批上传的各个工作协程只写自己的回执。已核验的同名对象无需再查。
 type syncUploadReceipt struct {
-	id        string
-	size      int64
-	tag       string
-	file      *entity.File
-	readBytes int64
+	legacyChecksum bool
+	id             string
+	size           int64
+	tag            string
+	file           *entity.File
+	readBytes      int64
 }
 
 func (repo *Repo) uploadEncodedObject(id string, encoded []byte, file *entity.File, receipt *syncUploadReceipt) (int64, error) {
@@ -249,7 +298,9 @@ func (repo *Repo) uploadEncodedObject(id string, encoded []byte, file *entity.Fi
 	}
 	var length int64
 	var tag string
-	if writer, ok := repo.cloud.(conditionalCloudRef); ok && file != nil && file.ID != file.ContentID() {
+	writer, conditional := repo.cloud.(conditionalCloudRef)
+	legacy := conditional && file != nil && file.ID != file.ContentID()
+	if legacy {
 		// 查询后仍可能有其他设备抢先写入同一旧 ID，创建冲突时保留已有版本。
 		length, tag, err = uploadConditionalBytes(writer, key, encoded, "", false)
 		if errors.Is(err, cloud.ErrCloudObjectChanged) {
@@ -303,6 +354,9 @@ func (repo *Repo) uploadEncodedObject(id string, encoded []byte, file *entity.Fi
 			}
 		}
 		*receipt = syncUploadReceipt{id: id, size: length, tag: tag, file: file}
+		if legacy && repo.isCloudS3() {
+			receipt.legacyChecksum = matchesSyncChecksum(tag, encoded)
+		}
 	}
 	return length, nil
 }
@@ -412,7 +466,21 @@ func (repo *Repo) confirmSyncUploads(receipts []syncUploadReceipt, traffic *Traf
 	}
 	stats, requests := backend.GetSyncObjects(ids)
 	traffic.APIGet += requests
-	return repo.checkUploadReceipts(receipts, stats, traffic)
+	if err := repo.checkUploadReceipts(receipts, stats, traffic); err != nil {
+		return err
+	}
+	if traffic.s3Legacy != nil {
+		for _, receipt := range receipts {
+			if !receipt.legacyChecksum {
+				continue
+			}
+			stat := stats[receipt.id]
+			if stat.ETag == receipt.tag && stat.Size == receipt.size {
+				traffic.s3Legacy.remember(receipt.id, legacyFileVersion{Content: receipt.file.ContentID(), ETag: stat.ETag, Size: stat.Size})
+			}
+		}
+	}
+	return nil
 }
 
 func (repo *Repo) checkUploadReceipts(receipts []syncUploadReceipt, stats map[string]cloud.SyncObjectStat, traffic *TrafficStat) error {

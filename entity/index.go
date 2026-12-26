@@ -41,6 +41,8 @@ type Index struct {
 	AesKeyVerifyVal string   `json:"aesKeyVerifyVal"` // Aes Key 校验值
 	// 第三方同步快照的可选文件版本摘要。旧客户端忽略，新客户端在缺失时仍逐项核对旧文件。
 	FileVersionsMAC []byte `json:"fileVersionsMAC,omitempty"`
+	// S3 快照中旧文件的可选密文摘要。缺失或不匹配时逐项校验旧记录。
+	LegacyObjectsMAC []byte `json:"legacyObjectsMAC,omitempty"`
 }
 
 func (index *Index) String() string {

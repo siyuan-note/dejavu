@@ -224,26 +224,44 @@ func (s3 *S3) GetSyncObjectSizes(ids []string) (map[string]int64, int) {
 }
 
 func (s3 *S3) GetSyncObjects(ids []string) (map[string]SyncObjectStat, int) {
+	return s3.lookupSyncObjects(ids, true)
+}
+
+// ListSyncObjectVersions 只批量预取能确认的版本，未命中的键由调用方直接读取正文。
+// 零散记录不逐一发送 HEAD，也不能把列表中缺少的键当成不存在。
+func (s3 *S3) ListSyncObjectVersions(ids []string) (map[string]SyncObjectStat, int) {
+	if len(ids) < minimumRootListKeys {
+		return nil, 0
+	}
+	return s3.lookupSyncObjects(ids, false)
+}
+
+const minimumRootListKeys = 16
+
+func (s3 *S3) lookupSyncObjects(ids []string, statMissing bool) (map[string]SyncObjectStat, int) {
 	const root = "repo/objects/"
 	keys, idsByKey := objectKeysByID(ids, root)
 	list := func(prefix string, count int) (map[string]SyncObjectStat, bool, int) {
-		return s3.listSyncObjects(prefix, idsByKey, count, prefix == root)
+		return s3.listSyncObjects(prefix, idsByKey, count, prefix == root, !statMissing)
 	}
 	found := make(map[string]SyncObjectStat)
 	requests := 0
-	const minimumRootListKeys = 16
 	if len(keys) >= minimumRootListKeys {
 		var complete bool
 		found, complete, requests = list(root, len(keys))
-		if complete {
+		// 预取失败直接由调用方读取记录，避免对不允许列举的服务再发起整批分片请求。
+		if complete || (!statMissing && len(found) == 0) {
 			return statsByObjectID(found, idsByKey), requests
 		}
 		keys = slices.DeleteFunc(keys, func(key string) bool { return found[key].Size > 0 })
 	}
 	listed, unchecked, lists := statsByObjectListing(keys, s3.GetConcurrentReqs(), minimumListKeys, list)
 	maps.Copy(found, listed)
-	maps.Copy(found, s3.statObjects(unchecked))
-	return statsByObjectID(found, idsByKey), requests + lists + len(unchecked)
+	if statMissing {
+		maps.Copy(found, s3.statObjects(unchecked))
+		requests += len(unchecked)
+	}
+	return statsByObjectID(found, idsByKey), requests + lists
 }
 
 func (s3 *S3) GetIndex(id string) (index *entity.Index, err error) {
@@ -432,7 +450,7 @@ func (s3 *S3) statFile(key string) (info *objectInfo, err error) {
 }
 
 // 目标密集时顺序翻页，避免按分片重复列举。稀疏请求或分页失败时，只对未核实的对象继续查询。
-func (s3 *S3) listSyncObjects(prefix string, idsByKey map[string]string, count int, root bool) (stats map[string]SyncObjectStat, complete bool, requests int) {
+func (s3 *S3) listSyncObjects(prefix string, idsByKey map[string]string, count int, root, versionsOnly bool) (stats map[string]SyncObjectStat, complete bool, requests int) {
 	const pageSize = 1000
 	limit := int32(pageSize)
 	if root {
@@ -465,14 +483,30 @@ func (s3 *S3) listSyncObjects(prefix string, idsByKey map[string]string, count i
 				stats[key] = SyncObjectStat{Size: aws.ToInt64(item.Size), ETag: aws.ToString(item.ETag)}
 			}
 		}
-		if !*out.IsTruncated || len(stats) == count {
+		// 分片内可能再次列到根目录已确认的键，不能仅凭命中数判断已收齐整组旧文件。
+		if !*out.IsTruncated || (len(stats) == count && (root || !versionsOnly)) {
 			return stats, !*out.IsTruncated, requests
+		}
+		if versionsOnly && root && requests == 1 {
+			// 首屏没有可供核对的摘要时直接读正文，避免为不支持的服务额外扫描整个仓库。
+			usable := false
+			for _, stat := range stats {
+				if MayHaveSyncChecksum(stat.ETag) {
+					usable = true
+					break
+				}
+			}
+			if !usable {
+				return nil, false, requests
+			}
 		}
 		hits := len(stats) - before
 		if root && count > pageSize*256/s3.GetConcurrentReqs() {
 			return
 		}
-		if hits < pageSize/4 {
+		// 部分兼容服务限制单页返回数量。分片内仍能批量命中时继续翻页，限制稀疏目录的额外请求。
+		shortPage := versionsOnly && !root && hits >= minimumListKeys && requests < 32
+		if hits < pageSize/4 && !shortPage {
 			received, _ := awsmiddleware.GetResponseAt(out.ResultMetadata)
 			if !root || !listIncrementalS3Page(hits, requests, s3.GetConcurrentReqs(), received.Sub(start), time.Since(start)) {
 				return

@@ -262,6 +262,7 @@ func (repo *Repo) uploadTagIndex(tag, id string, context map[string]interface{})
 			}
 			snapshot = *stored
 		}
+		snapshot.LegacyObjectsMAC = nil
 		snapshot.FileVersionsMAC = repo.fileVersionsMAC(index.ID, files)
 		eventbus.Publish(eventbus.EvtCloudBeforeUploadIndex, context, index.ID)
 		err = repo.uploadBackupMetadata("indexes/"+index.ID, &snapshot, traffic, readErr == nil)

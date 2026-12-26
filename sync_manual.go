@@ -341,16 +341,27 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 	_, local := repo.cloud.(*cloud.Local)
 	_, lookup := repo.cloud.(cloud.SyncObjectLookup)
 	verifyAll := local || lookup || repo.isCloudSiYuan()
+	options := syncUploadOptions{checkAll: true, initial: cloudLatest.ID == ""}
+	if repo.isCloudS3() {
+		trafficStat.s3Legacy = &s3LegacyVerification{manual: true, repairMissing: cloudLatest.ID == latest.ID}
+		defer func() { trafficStat.s3Legacy = nil }()
+	}
 	if cloudLatest.ID == latest.ID {
 		if verifyAll {
 			files, readErr := repo.syncIndexFiles(latest)
 			if readErr != nil {
 				return trafficStat, readErr
 			}
-			if err = repo.checkFileVersions(cloudLatest, files, nil); err != nil {
+			if trafficStat.s3Legacy != nil && len(cloudLatest.FileVersionsMAC) > 0 {
+				err = repo.verifyLegacySyncFiles(files, nil, trafficStat, context, nil, cloudLatest, nil)
+			} else {
+				err = repo.checkFileVersions(cloudLatest, files, nil)
+			}
+			if err != nil {
 				return
 			}
-			if err = repo.uploadSyncObjects(files, trafficStat, context, syncUploadOptions{checkAll: true, existing: cloudLatest}); err != nil {
+			options.existing = cloudLatest
+			if err = repo.uploadSyncObjects(files, trafficStat, context, options); err != nil {
 				return
 			}
 			if err = repo.checkCloudSyncBase(base, context, "after-manual-verification"); err != nil {
@@ -417,7 +428,8 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 	}
 
 	// 单向上传需要补齐目标分块；即使最新快照引用了分块，也以对象是否存在为准。
-	if err = repo.uploadSyncObjects(uploadFiles, trafficStat, context, syncUploadOptions{cloudFiles: cloudFiles, checkAll: true, initial: cloudLatest.ID == ""}); err != nil {
+	options.cloudFiles = cloudFiles
+	if err = repo.uploadSyncObjects(uploadFiles, trafficStat, context, options); err != nil {
 		return
 	}
 

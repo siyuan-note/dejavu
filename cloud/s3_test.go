@@ -311,6 +311,63 @@ func TestS3GetChunksBatchesObjectChecks(t *testing.T) {
 	}
 }
 
+func TestS3LegacyObjectVersionsShortPages(t *testing.T) {
+	ids := make([]string, 24)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("%040x", i)
+	}
+	var calls atomic.Int32
+	var denied atomic.Bool
+	var opaque atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		calls.Add(1)
+		if req.Method != http.MethodGet {
+			t.Errorf("unexpected %s", req.Method)
+		}
+		if denied.Load() {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		// 根目录和分片都限制每次最多返回 8 条。分片的第一页会再次包含根目录已返回的 8 条。
+		start := 0
+		for start < len(ids) && "repo/objects/00/"+ids[start][2:] <= req.URL.Query().Get("marker") {
+			start++
+		}
+		end := min(len(ids), start+8)
+		w.Header().Set("Content-Type", "application/xml")
+		fmt.Fprintf(w, "<ListBucketResult><IsTruncated>%t</IsTruncated>", end < len(ids))
+		for _, id := range ids[start:end] {
+			tag := id[8:]
+			if opaque.Load() {
+				tag = "opaque"
+			}
+			fmt.Fprintf(w, `<Contents><Key>repo/objects/00/%s</Key><Size>100</Size><ETag>"%s"</ETag></Contents>`, id[2:], tag)
+		}
+		fmt.Fprint(w, "</ListBucketResult>")
+	}))
+	defer server.Close()
+	s3 := NewS3(&BaseCloud{Conf: &Conf{S3: &ConfS3{
+		Endpoint: server.URL, Region: "test", Bucket: "bucket", PathStyle: true,
+		AccessKey: "test", SecretKey: "test", Timeout: 5,
+	}}}, server.Client())
+	if versions, requests := s3.ListSyncObjectVersions(ids[:3]); len(versions) != 0 || requests != 0 || calls.Load() != 0 {
+		t.Fatal("prefetched sparse records")
+	}
+	if versions, requests := s3.ListSyncObjectVersions(ids); len(versions) != len(ids) || requests != 4 || calls.Load() != 4 {
+		t.Fatalf("versions=%d requests=%d calls=%d", len(versions), requests, calls.Load())
+	}
+	opaque.Store(true)
+	calls.Store(0)
+	if versions, requests := s3.ListSyncObjectVersions(ids); len(versions) != 0 || requests != 1 || calls.Load() != 1 {
+		t.Fatalf("scanned opaque versions: versions=%d requests=%d calls=%d", len(versions), requests, calls.Load())
+	}
+	denied.Store(true)
+	calls.Store(0)
+	if versions, requests := s3.ListSyncObjectVersions(ids); len(versions) != 0 || requests != 1 || calls.Load() != 1 {
+		t.Fatalf("retried denied list: versions=%d requests=%d calls=%d", len(versions), requests, calls.Load())
+	}
+}
+
 func TestS3SyncObjectPages(t *testing.T) {
 	ids := make([]string, 1002)
 	for i := range ids {

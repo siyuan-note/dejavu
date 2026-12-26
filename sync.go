@@ -133,6 +133,7 @@ type APITrafficStat struct {
 type TrafficStat struct {
 	// 记录本轮已遇到旧文件的情况，复用下载和上传校验结果，避免发布前再次遍历并计算全部文件 ID。
 	hasLegacyFiles bool
+	s3Legacy       *s3LegacyVerification
 	DownloadTrafficStat
 	UploadTrafficStat
 	APITrafficStat
@@ -249,6 +250,10 @@ func (repo *Repo) Sync(context map[string]interface{}) (mergeResult *MergeResult
 func (repo *Repo) sync(context map[string]interface{}, pendingHistory string) (mergeResult *MergeResult, trafficStat *TrafficStat, err error) {
 	mergeResult = &MergeResult{Time: time.Now()}
 	trafficStat = &TrafficStat{m: &sync.Mutex{}}
+	if repo.isCloudS3() {
+		trafficStat.s3Legacy = &s3LegacyVerification{}
+		defer func(stat *TrafficStat) { stat.s3Legacy = nil }(trafficStat)
+	}
 
 	// 获取本地最新索引
 	latest, err := repo.Latest()
@@ -935,6 +940,7 @@ func (repo *Repo) updateCloudIndexes(latest *entity.Index, trafficStat *TrafficS
 	if len(files) == 0 {
 		return ErrEmptyIndex
 	}
+	latest.LegacyObjectsMAC = nil
 	var checkIndex *entity.CheckIndex
 	if repo.isCloudSiYuan() {
 		checkIndex = newCloudCheckIndex(latest.ID, files)
@@ -946,6 +952,9 @@ func (repo *Repo) updateCloudIndexes(latest *entity.Index, trafficStat *TrafficS
 		latest.FileVersionsMAC = nil
 		if trafficStat.hasLegacyFiles {
 			latest.FileVersionsMAC = repo.fileVersionsMAC(latest.ID, files)
+			if verified := trafficStat.s3Legacy; verified != nil && len(verified.versions) > 0 {
+				latest.LegacyObjectsMAC = repo.legacyObjectsMAC(latest, files, verified.versions, nil)
+			}
 		}
 	}
 	encoded, err := repo.store.putIndex(latest)
@@ -1328,7 +1337,7 @@ func (repo *Repo) downloadCloudFilesPut(fileIDs []string, check *legacyFileCheck
 				if stat.CloudFileVersions == nil {
 					stat.CloudFileVersions = make(map[string]legacyFileVersion)
 				}
-				stat.CloudFileVersions[file.ID] = legacyFileVersion{Content: version, ETag: strongFileETag(downloaded.etag)}
+				stat.CloudFileVersions[file.ID] = repo.legacyVersion(version, downloaded)
 			}
 		}
 		retLock.Unlock()
@@ -2132,20 +2141,37 @@ func (repo *Repo) uploadSyncObjects(upserts []*entity.File, trafficStat *Traffic
 	var checks errgroup.Group
 	var mu sync.Mutex
 	var historical []*entity.File
+	var legacy s3LegacyVerification
 	var creates map[string][]string
 	official := repo.isCloudSiYuan()
 	checks.SetLimit(max(1, repo.cloud.GetConcurrentReqs()))
 	check := repo.newLegacyFileCheck(options.existing, false)
 	defer check.addTraffic(trafficStat)
 	for i, file := range upserts {
-		if file.ID == file.ContentID() {
+		version := file.ContentID()
+		if file.ID == version {
 			objectIDs = append(objectIDs, file.ID)
 			continue
 		}
 		trafficStat.hasLegacyFiles = true
+		// 仅复用本次持锁期间已核对的完整版本。历史同名记录、变更后的版本和缺失记录仍走原校验。
+		if proof := trafficStat.s3Legacy; proof != nil && proof.manual {
+			// 没有版本摘要的同一快照等遇到旧文件再批查，全是内容 ID 的快照无需多扫描一次。
+			if proof.repairMissing && proof.versions == nil {
+				if err := repo.verifyLegacySyncFiles(upserts[i:], nil, trafficStat, context, nil, options.existing, nil); err != nil {
+					return err
+				}
+			}
+			if proof.versions[file.ID].Content == version {
+				continue
+			}
+		}
 		trafficStat.APIGet++
 		checks.Go(func() error {
-			remote, err := repo.readLegacySyncFile(file.ID)
+			remote, record, n, err := repo.readLegacyFileVersion(file.ID)
+			mu.Lock()
+			trafficStat.DownloadBytes += n
+			mu.Unlock()
 			if err != nil {
 				return err
 			}
@@ -2172,12 +2198,19 @@ func (repo *Repo) uploadSyncObjects(upserts []*entity.File, trafficStat *Traffic
 				}
 				historical[i] = remote
 				mu.Unlock()
+			} else if trafficStat.s3Legacy != nil && record.Size > 0 {
+				mu.Lock()
+				legacy.remember(file.ID, record)
+				mu.Unlock()
 			}
 			return nil
 		})
 	}
 	if err := checks.Wait(); err != nil {
 		return err
+	}
+	for id, record := range legacy.versions {
+		trafficStat.s3Legacy.remember(id, record)
 	}
 	if len(creates) > 0 {
 		readHead := options.backup || options.existing == nil && !options.initial
@@ -2315,6 +2348,13 @@ func (repo *Repo) missingSyncObjects(ids, chunks []string, trafficStat *TrafficS
 		return repo.checkStoredSyncObjects(ids, len(chunks), nil, options.verifiedChunks, trafficStat, context)
 	}
 	if backend, ok := repo.cloud.(cloud.SyncObjectLookup); ok {
+		if trafficStat.s3Legacy != nil && trafficStat.s3Legacy.manual {
+			start, reads, bytes := time.Now(), trafficStat.APIGet, trafficStat.DownloadBytes
+			defer func() {
+				logging.LogInfof("S3 sync object verification [objects=%d, chunks=%d, requests=%d, downloaded=%d, cost=%s]", len(ids), len(chunks), trafficStat.APIGet-reads, trafficStat.DownloadBytes-bytes, time.Since(start))
+			}()
+			eventbus.Publish(eventbus.EvtCloudBeforeFixObjects, context, 0, len(ids))
+		}
 		objects, requests := backend.GetSyncObjects(ids)
 		trafficStat.APIGet += requests
 		for _, id := range options.legacyCreates {
@@ -2410,24 +2450,28 @@ func (repo *Repo) missingSyncObjects(ids, chunks []string, trafficStat *TrafficS
 
 // 旧文件 ID 可能对应不同版本；校验已有记录以保留历史快照。
 func (repo *Repo) readLegacySyncFile(id string) (*entity.File, error) {
-	file, _, err := repo.readLegacyFileVersion(id)
+	file, _, _, err := repo.readLegacyFileVersion(id)
 	return file, err
 }
 
-func (repo *Repo) readLegacyFileVersion(id string) (*entity.File, string, error) {
+func (repo *Repo) readLegacyFileVersion(id string) (*entity.File, legacyFileVersion, int64, error) {
 	key, err := objectKey(id)
 	if err != nil {
-		return nil, "", err
+		return nil, legacyFileVersion{}, 0, err
 	}
 	data, err := repo.downloadFileRecord(key)
+	n := int64(len(data.encoded))
 	if errors.Is(err, cloud.ErrCloudObjectNotFound) {
-		return nil, "", nil
+		return nil, legacyFileVersion{}, n, nil
 	}
 	if err != nil {
-		return nil, "", err
+		return nil, legacyFileVersion{}, n, err
 	}
 	file, err := decodeCloudFile(id, data.decoded)
-	return file, strongFileETag(data.etag), err
+	if err != nil {
+		return nil, legacyFileVersion{}, n, err
+	}
+	return file, repo.legacyVersion(file.ContentID(), data), n, nil
 }
 
 func (repo *Repo) latestSync(context map[string]interface{}) (*entity.Index, error) {
