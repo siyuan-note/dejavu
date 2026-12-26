@@ -30,6 +30,9 @@ type purgeFile struct {
 	Version string
 	Stamp   cloudSnapshotStamp
 	Chunks  []string
+	Path    string `json:",omitempty"`
+	Size    int64  `json:",omitempty"`
+	Updated int64  `json:",omitempty"`
 	recheck bool
 }
 
@@ -109,9 +112,9 @@ func (repo *Repo) writePurgeCache(key []byte, next purgeCache) {
 }
 
 // 即使本机有相同 ID 的文件，也只采用云端 GET 核实过的分块。只将同次响应提供的非空版本号用于后续清理。
-func (repo *Repo) purgeFileChunks(id string, total int, info *entity.ObjectInfo, version string, previous purgeFile, ctx map[string]interface{}) (purgeFile, error) {
+func (repo *Repo) purgeFileChunks(id string, total int, info *entity.ObjectInfo, version string, previous purgeFile, needProof bool, ctx map[string]interface{}) (purgeFile, error) {
 	stamp := cloudSnapshotObjectStamp(info)
-	if version != "" && previous.Version == version && previous.Stamp == stamp && len(previous.Chunks) > 0 {
+	if version != "" && previous.Version == version && previous.Stamp == stamp && len(previous.Chunks) > 0 && (!needProof || previous.Path != "") {
 		return previous, nil
 	}
 	var file *entity.File
@@ -161,6 +164,9 @@ func (repo *Repo) purgeFileChunks(id string, total int, info *entity.ObjectInfo,
 		return result, fmt.Errorf("%w: invalid cloud file record %s", cloud.ErrCloudCheckFailed, id)
 	}
 	result.Chunks = file.Chunks
+	if needProof {
+		result.Path, result.Size, result.Updated = file.Path, file.Size, file.Updated
+	}
 	// 目录版本不能证明 GET 返回了同一版本。明确冲突时中止，缺少可靠响应版本时在删除前独立复读旧记录。
 	if file.ContentID() != id {
 		listed := strongFileETag(stamp.ETag)

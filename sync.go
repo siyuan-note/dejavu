@@ -211,16 +211,15 @@ func (repo *Repo) Sync(context map[string]interface{}) (mergeResult *MergeResult
 		trafficStat.DownloadFileCount++
 		trafficStat.DownloadBytes += length
 		trafficStat.APIGet++
-		if err = repo.checkSyncSource(cloudLatest.ID); err != nil {
+		var verified bool
+		verified, err = repo.checkSyncSource(cloudLatest)
+		if err != nil {
 			return
 		}
-		if cloudLatest.ID == latest.ID {
+		if cloudLatest.ID == latest.ID && verified {
 			// 数据一致时不获取云端锁，减少无变更同步的远程请求。
-			if repo.assetDownloads != nil || repo.syncSource != "" {
-				err = repo.updateLatestSyncSource(latest)
-				if err == nil && repo.assetDownloads != nil && !repo.assetDownloads.onDemand {
-					err = repo.ensureAllAssets(context)
-				}
+			if repo.assetDownloads != nil && !repo.assetDownloads.onDemand {
+				err = repo.ensureAllAssets(context)
 			}
 			return
 		}
@@ -268,37 +267,29 @@ func (repo *Repo) sync(context map[string]interface{}, pendingHistory string) (m
 	trafficStat.DownloadFileCount++
 	trafficStat.DownloadBytes += length
 	trafficStat.APIGet++
-	if err = repo.checkSyncSource(cloudLatest.ID); err != nil {
+	verified, err := repo.checkSyncSource(cloudLatest)
+	if err != nil {
 		return
 	}
-	if err = repo.reconcilePendingSiYuanPublication(base, cloudLatest.ID, context); err != nil {
+	if mergeResult.RecoveredPublication, err = repo.recoverCloudPublication(&base, cloudLatest, trafficStat, pendingHistory, context); err != nil {
 		return
-	}
-
-	if pendingHistory != "" {
-		// 只为上次已确认发布、且仍为最新引用的版本补写。云端已前进时不能把旧版本重新插到历史首位。
-		if pendingHistory == cloudLatest.ID && base.ref.exists && base.ref.id == pendingHistory {
-			if err = repo.checkCloudSyncBase(base, context, "before-history-retry"); err != nil {
-				return
-			}
-			if err = repo.updateCloudIndexesV2(cloudLatest, trafficStat, context); err != nil {
-				return
-			}
-			mergeResult.RecoveredPublication = true
-		}
-		if err = os.Remove(repo.pendingHistoryPath()); err != nil && !os.IsNotExist(err) {
-			return
-		}
-		err = nil
 	}
 
 	if cloudLatest.ID == latest.ID {
-		// 数据一致，直接返回
-		if repo.assetDownloads != nil || repo.syncSource != "" {
-			err = repo.updateLatestSyncSource(latest)
-			if err == nil && repo.assetDownloads != nil && !repo.assetDownloads.onDemand {
-				err = repo.ensureAllAssets(context)
+		if !verified {
+			conflicts := legacySyncConflicts{}
+			files, fetchErr := repo.fetchSyncFiles(cloudLatest, trafficStat, context, conflicts)
+			if fetchErr != nil {
+				return mergeResult, trafficStat, fetchErr
 			}
+			if len(conflicts) > 0 {
+				err = repo.sync0(context, base, cloudLatest, latest, files, conflicts, mergeResult, trafficStat, false)
+				return
+			}
+			err = repo.updateVerifiedSyncSource(latest, cloudLatest)
+		}
+		if err == nil && repo.assetDownloads != nil && !repo.assetDownloads.onDemand {
+			err = repo.ensureAllAssets(context)
 		}
 		return
 	}
@@ -881,12 +872,30 @@ func (repo *Repo) mergeSync(mergeResult *MergeResult, localChanged, needSyncClou
 	}
 
 	// 更新本地同步点
-	err = repo.updateLatestSyncSource(latest)
+	err = repo.updateVerifiedSyncSource(latest, cloudLatest)
 	if nil != err {
 		logging.LogErrorf("update latest sync failed: %s", err)
 		return
 	}
 	return
+}
+
+func (repo *Repo) publishSyncSequence(sequence *cloudSyncSequence, id string) error {
+	key := "refs/latest-" + strconv.Itoa(sequence.number+1) + "-" + id
+	if _, err := repo.cloud.UploadBytes(key, []byte(id), true); err != nil {
+		return err
+	}
+	previous := sequence.refs
+	sequence.number++
+	sequence.id, sequence.refs = id, []string{key}
+	go func() {
+		for _, seqRef := range previous {
+			if err := repo.cloud.RemoveObject(seqRef); err != nil {
+				logging.LogWarnf("delete cloud [%s] failed: %s", seqRef, err)
+			}
+		}
+	}()
+	return nil
 }
 
 func (repo *Repo) updateCloudIndexes(latest *entity.Index, trafficStat *TrafficStat, context map[string]interface{}, links syncLinkView, base cloudSyncBase) (err error) {
@@ -949,7 +958,7 @@ func (repo *Repo) updateCloudIndexes(latest *entity.Index, trafficStat *TrafficS
 
 	// 主引用一经确认，下一轮就必须以本机刚发布的版本为基点。辅助索引失败不能让重试再应用一次删除。
 	// 联接路径可能使云端投影与本机快照不同，基点仍使用本机实际参与合并的版本。
-	baselineErr := repo.updateLatestSyncSource(local)
+	baselineErr := repo.updateVerifiedSyncSource(local, latest)
 	if err = repo.checkCloudLease("before-auxiliary-indexes"); err != nil {
 		// 此时不再写云端。由后续持锁的一轮核对主引用并补齐历史。
 		logging.LogWarnf("cloud snapshot published, skip auxiliary indexes: %s", err)
@@ -968,22 +977,12 @@ func (repo *Repo) updateCloudIndexes(latest *entity.Index, trafficStat *TrafficS
 		waitGroup.Add(1)
 		go func() {
 			defer waitGroup.Done()
-			seqNum := base.sequence.number + 1
-			_, uploadErr := repo.cloud.UploadBytes("refs/latest-"+strconv.Itoa(seqNum)+"-"+latest.ID, []byte(latest.ID), true)
-			if uploadErr != nil {
-				logging.LogErrorf("update cloud [refs/latest-%d] failed: %s", seqNum, uploadErr)
+			if uploadErr := repo.publishSyncSequence(&base.sequence, latest.ID); uploadErr != nil {
+				logging.LogErrorf("update cloud sequence failed: %s", uploadErr)
 				errLock.Lock()
 				errs = append(errs, uploadErr)
 				errLock.Unlock()
-				return
 			}
-			go func() {
-				for _, seqRef := range base.sequence.refs {
-					if deleteErr := repo.cloud.RemoveObject(seqRef); deleteErr != nil {
-						logging.LogWarnf("delete cloud [%s] failed: %s", seqRef, deleteErr)
-					}
-				}
-			}()
 		}()
 	}
 
@@ -1047,6 +1046,9 @@ func (repo *Repo) getSyncCloudFiles(cloudLatest *entity.Index, preview bool, con
 		files, err = repo.syncIndexFiles(cloudLatest)
 		if err != nil {
 			return
+		}
+		if err = repo.checkFileVersions(cloudLatest, files, nil); err != nil {
+			return nil, trafficStat, err
 		}
 		if check != nil && cloudLatest.CheckIndexID != "" {
 			for _, file := range files {

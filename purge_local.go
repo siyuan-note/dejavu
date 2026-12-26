@@ -169,18 +169,13 @@ type localPurgePlan struct {
 }
 
 func (store *Store) markPurgeObjects(ctx context.Context, refs []string, latest string, deferred func(*entity.File) bool, versions purgeVersions) (*localPurgePlan, error) {
-	type fileInfo struct {
-		path         string
-		size         int64
-		legacyChunks []string
-	}
 	plan := &localPurgePlan{
 		objects:        map[string]bool{},
 		checks:         map[string]bool{},
 		requiredChunks: map[string]bool{},
 	}
 	var packed bytes.Buffer
-	files := map[string]fileInfo{}
+	files := map[string]*entity.File{}
 	seen := map[string]bool{}
 	for _, id := range refs {
 		if isCancelled(ctx) {
@@ -208,22 +203,22 @@ func (store *Store) markPurgeObjects(ctx context.Context, refs []string, latest 
 		clear(seen)
 		var expected map[string][]string
 		loaded := false
+		var digest fileVersionsDigest
+		if len(index.FileVersionsMAC) != 0 {
+			digest = store.newFileVersionsDigest(id)
+		}
 		var size int64
 		for _, fileID := range index.Files {
 			if isCancelled(ctx) {
 				return nil, nil
 			}
-			info, ok := files[fileID]
+			file, ok := files[fileID]
 			if !ok {
-				file, err := store.readPurgeFile(fileID, versions, &packed)
+				file, err = store.readPurgeFile(fileID, versions, &packed)
 				if err != nil {
 					return nil, err
 				}
-				info = fileInfo{path: file.Path, size: file.Size}
-				if _, legacy := versions[purgeRecord{id: fileID, kind: purgeLegacyFile}]; legacy {
-					info.legacyChunks = file.Chunks
-				}
-				files[fileID] = info
+				files[fileID] = file
 				plan.objects[fileID] = true
 				// 最新快照先于历史快照扫描。历史快照可能只有云端分块，当前快照只有明确延期的资源可以缺少本地分块。
 				required := id == latest && (deferred == nil || !deferred(file))
@@ -234,7 +229,10 @@ func (store *Store) markPurgeObjects(ctx context.Context, refs []string, latest 
 					}
 				}
 			}
-			if info.legacyChunks != nil {
+			if digest.mac != nil {
+				digest.add(file)
+			}
+			if _, legacy := versions[purgeRecord{id: fileID, kind: purgeLegacyFile}]; legacy {
 				if !loaded {
 					expected, err = store.purgeLegacyChunks(index, id == latest, versions, &packed)
 					if err != nil {
@@ -242,15 +240,18 @@ func (store *Store) markPurgeObjects(ctx context.Context, refs []string, latest 
 					}
 					loaded = true
 				}
-				if expected != nil && !slices.Equal(expected[fileID], info.legacyChunks) {
+				if expected != nil && !slices.Equal(expected[fileID], file.Chunks) {
 					return nil, fmt.Errorf("%w: legacy file %s disagrees with snapshot %s", ErrInconsistentIndexedFile, fileID, id)
 				}
 			}
-			if seen[info.path] || info.size > math.MaxInt64-size {
+			if seen[file.Path] || file.Size > math.MaxInt64-size {
 				return nil, fmt.Errorf("%w: %s", ErrInvalidSnapshotIndex, id)
 			}
-			seen[info.path] = true
-			size += info.size
+			seen[file.Path] = true
+			size += file.Size
+		}
+		if err = digest.check(index); err != nil {
+			return nil, err
 		}
 		if (index.Size != 0 || index.AesKeyVerifyVal != "") && size != index.Size {
 			return nil, fmt.Errorf("%w: %s", ErrInvalidSnapshotIndex, id)

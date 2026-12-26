@@ -139,12 +139,18 @@ func ObserveWebDAVResponse(req *http.Request, resp *http.Response) {
 	}
 }
 
-func (webdav *WebDAV) recordClient(method string, result *webDAVResponse) *gowebdav.Client {
+// 每次请求复制客户端，只给目标方法附加条件头并记录本次响应。
+func (webdav *WebDAV) requestClient(method, header, value string, result *webDAVResponse) *gowebdav.Client {
 	client := *webdav.Client
 	client.SetInterceptor(func(m string, req *http.Request) {
 		ctx := webdav.Context()
 		if m == method {
-			ctx = context.WithValue(ctx, webDAVResponseKey{}, result)
+			if result != nil {
+				ctx = context.WithValue(ctx, webDAVResponseKey{}, result)
+			}
+			if header != "" {
+				req.Header.Set(header, value)
+			}
 			if method == http.MethodGet {
 				req.Header.Set("Cache-Control", "no-cache")
 			}
@@ -154,17 +160,17 @@ func (webdav *WebDAV) recordClient(method string, result *webDAVResponse) *goweb
 	return &client
 }
 
-// DownloadFileRecord 只用于读取文件对象，保留与内容一起返回的版本。
+// DownloadFileRecord 读取文件记录或清理所需的元数据，仅保留与内容一起返回的版本。
 func (webdav *WebDAV) DownloadFileRecord(filePath string) ([]byte, string, error) {
 	var result webDAVResponse
-	data, err := webdav.recordClient(http.MethodGet, &result).Read(path.Join(webdav.Dir, "siyuan", "repo", filePath))
+	data, err := webdav.requestClient(http.MethodGet, "", "", &result).Read(path.Join(webdav.Dir, "siyuan", "repo", filePath))
 	return data, result.etag, webdav.parseErr(err)
 }
 
 // UploadSyncBytes 返回本次 PUT 的 ETag。服务端未提供可核对的内容摘要时由调用方核验实际写入。
 func (webdav *WebDAV) UploadSyncBytes(filePath string, data []byte) (int64, string, error) {
 	var result webDAVResponse
-	length, err := webdav.uploadBytes(webdav.recordClient(http.MethodPut, &result), filePath, data)
+	length, err := webdav.uploadBytes(webdav.requestClient(http.MethodPut, "", "", &result), filePath, data)
 	return length, result.etag, err
 }
 
@@ -234,18 +240,6 @@ func (webdav *WebDAV) DownloadObject(filePath string) (data []byte, err error) {
 	return
 }
 
-// 每次条件请求复制客户端，只给目标方法附加条件头，其他并发传输继续使用原客户端。
-func (webdav *WebDAV) conditionalClient(method, header, value string) *gowebdav.Client {
-	client := *webdav.Client
-	client.SetInterceptor(func(m string, req *http.Request) {
-		*req = *req.WithContext(webdav.Context())
-		if m == method {
-			req.Header.Set(header, value)
-		}
-	})
-	return &client
-}
-
 func (webdav *WebDAV) objectETag(key string) string {
 	info, err := webdav.Client.Stat(key)
 	if err != nil {
@@ -282,7 +276,8 @@ func (webdav *WebDAV) DownloadObjectIfChanged(filePath, previous string) ([]byte
 	if etag == previous {
 		return nil, etag, true, nil
 	}
-	data, err := webdav.conditionalClient(http.MethodGet, "If-Match", etag).Read(key)
+	var result webDAVResponse
+	data, err := webdav.requestClient(http.MethodGet, "If-Match", etag, &result).Read(key)
 	if gowebdav.IsErrCode(err, http.StatusPreconditionFailed) {
 		return nil, "", false, ErrCloudObjectChanged
 	}
@@ -296,9 +291,13 @@ func (webdav *WebDAV) DownloadObjectIfChanged(filePath, previous string) ([]byte
 	if strings.HasPrefix(filePath, "refs/") && webDAVHTML(data) {
 		return nil, "", false, ErrWebDAVInvalidResponse
 	}
+	if result.etag != "" && result.etag != etag {
+		return nil, "", false, ErrCloudObjectChanged
+	}
 	if current := webdav.objectETag(key); current != etag {
 		return nil, "", false, ErrCloudObjectChanged
 	}
+	// 普通读取兼容只在 PROPFIND 中给出版本的服务。清理另行要求 GET 自身携带可核对的版本。
 	return data, etag, false, nil
 }
 
@@ -314,7 +313,7 @@ func (webdav *WebDAV) UploadBytesIfUnchanged(filePath string, data []byte, etag 
 	if err := webdav.mkdirAll(path.Dir(key)); err != nil {
 		return 0, err
 	}
-	err := webdav.conditionalClient(http.MethodPut, header, value).Write(key, data, 0644)
+	err := webdav.requestClient(http.MethodPut, header, value, nil).Write(key, data, 0644)
 	if err != nil {
 		webdav.clearDirs()
 		switch {

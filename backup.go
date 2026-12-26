@@ -17,6 +17,7 @@
 package dejavu
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -110,6 +111,9 @@ func (repo *Repo) downloadIndex(id string, context map[string]interface{}) (down
 	if err = repo.verifyLegacySyncFiles(files, downloadStat.CloudFileVersions, traffic, context, nil, nil, check); err != nil {
 		return
 	}
+	if err = repo.checkFileVersions(index, files, nil); err != nil {
+		return
+	}
 	check.addTraffic(traffic)
 	downloadFileCount += traffic.DownloadFileCount
 	downloadBytes += traffic.DownloadBytes
@@ -197,6 +201,9 @@ func (repo *Repo) uploadTagIndex(tag, id string, context map[string]interface{})
 		return
 	}
 
+	if err = repo.checkFileVersions(index, files, nil); err != nil {
+		return
+	}
 	availableSize := repo.cloud.GetAvailableSize()
 	if availableSize <= index.Size {
 		err = ErrCloudStorageSizeExceeded
@@ -225,6 +232,11 @@ func (repo *Repo) uploadTagIndex(tag, id string, context map[string]interface{})
 		if !sameSyncManifest(stored, index) {
 			err = fmt.Errorf("%w: inconsistent existing cloud index %s", cloud.ErrCloudCheckFailed, id)
 			return
+		}
+		if !bytes.Equal(stored.FileVersionsMAC, index.FileVersionsMAC) {
+			if err = repo.checkFileVersions(stored, files, nil); err != nil {
+				return
+			}
 		}
 	} else if !errors.Is(readErr, cloud.ErrCloudObjectNotFound) {
 		err = readErr

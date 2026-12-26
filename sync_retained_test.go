@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/88250/gulu"
 	"github.com/klauspost/compress/zstd"
@@ -396,6 +397,176 @@ func TestSiYuanReportPreservesConflictsAfterRepair(t *testing.T) {
 	}
 }
 
+func TestSnapshotVersionProofPreventsSubstitution(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "remote")
+	a := newAssetTestRepo(t, root, dir, "writer", false)
+	b := newAssetTestRepo(t, root, dir, "other", false)
+	c := newAssetTestRepo(t, root, dir, "reader", false)
+	for _, r := range []*Repo{a, b, c} {
+		if err := r.ConfigureSyncSource("source"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := useLegacySyncUploadFile(t, a, indexSyncUploadFile(t, a, "/doc.txt", "before", 2))
+	if _, err := a.SyncUpload(nil); err != nil {
+		t.Fatal(err)
+	}
+	head, err := a.GetCloudLatest(nil)
+	if err != nil || len(head.FileVersionsMAC) == 0 {
+		t.Fatalf("missing file version proof: %v", err)
+	}
+	second := useLegacySyncUploadFile(t, b, indexSyncUploadFile(t, b, "/doc.txt", "second", 2))
+	if first.ID != second.ID || first.Chunks[0] == second.Chunks[0] {
+		t.Fatal("expected legacy collision")
+	}
+	if err = a.AddTag(head.ID, "retained"); err != nil {
+		t.Fatal(err)
+	}
+	indexSyncUploadFile(t, a, "/doc.txt", "latest edit", 5)
+	for _, id := range []string{second.Chunks[0], second.ID} {
+		key, _ := objectKey(id)
+		if _, err = b.cloud.UploadObject(key, true); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(filepath.Join(b.Path, key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(a.Path, key)
+		if err = os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(target, data, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err = c.SyncDownload(nil); !errors.Is(err, ErrCloudHistoryMismatch) {
+		t.Errorf("download: %v", err)
+	}
+	if _, _, _, err = c.DownloadIndex(head.ID, nil); !errors.Is(err, ErrCloudHistoryMismatch) {
+		t.Errorf("restore: %v", err)
+	}
+	if _, _, _, err = a.UploadTagIndex("retained", head.ID, nil); !errors.Is(err, ErrCloudHistoryMismatch) {
+		t.Errorf("backup: %v", err)
+	}
+	if _, err = c.PurgeCloud(); !errors.Is(err, ErrCloudHistoryMismatch) {
+		t.Errorf("cloud purge: %v", err)
+	}
+	if _, err = a.Purge(t.Context()); !errors.Is(err, ErrCloudHistoryMismatch) {
+		t.Errorf("local purge: %v", err)
+	}
+	key, _ := objectKey(first.Chunks[0])
+	if _, err = os.Stat(filepath.Join(a.Path, key)); err != nil {
+		t.Error(err)
+	}
+	if _, err = c.cloud.DownloadObject(key); err != nil {
+		t.Error(err)
+	}
+}
+
+type repairTrafficS3 struct {
+	*cloud.S3
+	recorded chan *cloud.Traffic
+}
+
+func (s *repairTrafficS3) AddTraffic(stat *cloud.Traffic) {
+	s.recorded <- stat
+}
+
+func TestSyncUploadReportsRepairTraffic(t *testing.T) {
+	backend, a, _ := newSyncUploadS3Repos(t)
+	syncAssetTestRepo(t, a)
+	file := assetTestFile(t, a, "/seed.txt")
+	key, _ := objectKey(file.Chunks[0])
+	backend.mu.Lock()
+	delete(backend.objects, "repo/"+key)
+	backend.mu.Unlock()
+	spy := &repairTrafficS3{a.cloud.(*cloud.S3), make(chan *cloud.Traffic, 2)}
+	a.cloud = spy
+	stat, err := a.SyncUpload(nil)
+	if err != nil || stat.UploadChunkCount != 1 {
+		t.Fatalf("repair: %+v %v", stat, err)
+	}
+	select {
+	case got := <-spy.recorded:
+		if got.UploadBytes != stat.UploadBytes || got.APIPut != stat.APIPut || got.APIGet != stat.APIGet || got.DownloadBytes != stat.DownloadBytes || got.APIGet == 0 {
+			t.Fatalf("reported %+v for %+v", got, stat)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing repair traffic")
+	}
+}
+
+func TestPurgeRejectsUntaggedS3Metadata(t *testing.T) {
+	s := &purgeS3{syncUploadS3: &syncUploadS3{objects: map[string][]byte{}, puts: map[string]int{}}}
+	var ready, served atomic.Bool
+	var stale string
+	const tag = "refs/tags/reserved"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if ready.Load() && req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/"+tag) {
+			served.Store(true)
+			_, _ = io.WriteString(w, stale)
+			return
+		}
+		s.ServeHTTP(w, req)
+	}))
+	defer server.Close()
+	r := newSyncUploadS3Repo(t, t.TempDir(), "a", server, false)
+	syncAssetTestRepo(t, r)
+	first := requireSyncBaseline(t, r)
+	writeAssetTestFile(t, r, "/seed.txt", "new", 4)
+	syncAssetTestRepo(t, r)
+	stale = requireSyncBaseline(t, r).ID
+	if _, err := r.cloud.UploadBytes(tag, []byte(first.ID), true); err != nil {
+		t.Fatal(err)
+	}
+	ready.Store(true)
+	if stat, err := r.PurgeCloud(); !served.Load() || !errors.Is(err, ErrCloudSyncChanged) {
+		t.Fatalf("stale S3 tag: %+v %v", stat, err)
+	}
+	if _, err := r.cloud.DownloadObject("indexes/" + first.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPurgeRejectsStaleWebDAVResponse(t *testing.T) {
+	for _, etag := range []string{`"stale"`, ""} {
+		t.Run("etag="+etag, func(t *testing.T) {
+			var ready atomic.Bool
+			var old string
+			r, remote := newInterceptedWebDAVRepo(t, func(w http.ResponseWriter, req *http.Request) bool {
+				if ready.Load() && req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/refs/latest") {
+					if etag != "" {
+						w.Header().Set("ETag", etag)
+					}
+					_, _ = w.Write([]byte(old))
+					return true
+				}
+				return false
+			})
+			writeAssetTestFile(t, r, "/old.txt", "old", 1)
+			syncAssetTestRepo(t, r)
+			old = requireSyncBaseline(t, r).ID
+			writeAssetTestFile(t, r, "/next.txt", "new", 4)
+			syncAssetTestRepo(t, r)
+			head := requireSyncBaseline(t, r).ID
+			ready.Store(true)
+			if etag != "" {
+				if _, _, _, err := r.cloud.(*cloud.WebDAV).DownloadObjectIfChanged("refs/latest", ""); !errors.Is(err, cloud.ErrCloudObjectChanged) {
+					t.Fatalf("conditional read accepted stale version: %v", err)
+				}
+			}
+			if stat, err := r.PurgeCloud(); err == nil {
+				t.Fatalf("accepted stale latest: %+v", stat)
+			}
+			if _, err := os.Stat(filepath.Join(remote, "indexes", head)); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestSyncLegacyVersionProofRequestCounts(t *testing.T) {
 	_, a, b := newSyncUploadS3Repos(t)
 	if err := b.ConfigureSyncSource("one"); err != nil {
@@ -427,9 +598,11 @@ func TestSyncLegacyVersionProofRequestCounts(t *testing.T) {
 	if b.readLegacySyncFiles().Head != initial {
 		t.Fatal("rewrote unchanged legacy file cache on a verified snapshot")
 	}
-	// 旧客户端上传的索引没有摘要，或摘要属于另一个快照，都必须向存储端确认。
+	// 属于另一个快照的摘要不能作为恢复依据。旧客户端没有摘要时仍向存储端确认。
 	head.ID = util.RandHash()
-	fetch(1)
+	if _, err = b.fetchSyncFiles(head, &TrafficStat{}, nil, nil); !errors.Is(err, ErrCloudHistoryMismatch) {
+		t.Fatalf("accepted proof for another snapshot: %v", err)
+	}
 	head.ID = util.RandHash()
 	head.FileVersionsMAC = nil
 	fetch(1)

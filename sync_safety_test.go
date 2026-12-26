@@ -363,7 +363,9 @@ func TestWebDAVPurgeRetainsTaggedSnapshotAndColdRecovery(t *testing.T) {
 	defer server.Close()
 	open := func(device string) *Repo {
 		r := newAssetTestRepo(t, root, filepath.Join(root, "local"), device, false)
-		r.cloud = cloud.NewWebDAV(&cloud.BaseCloud{Conf: &cloud.Conf{Dir: "main", RepoPath: r.Path, AvailableSize: 1 << 30, WebDAV: &cloud.ConfWebDAV{ConcurrentReqs: 3}}}, gowebdav.NewClient(server.URL, "", ""))
+		client := gowebdav.NewClient(server.URL, "", "")
+		client.SetTransport(webDAVTestTransport{})
+		r.cloud = cloud.NewWebDAV(&cloud.BaseCloud{Conf: &cloud.Conf{Dir: "main", RepoPath: r.Path, AvailableSize: 1 << 30, WebDAV: &cloud.ConfWebDAV{ConcurrentReqs: 3}}}, client)
 		return r
 	}
 	a := open("a")
@@ -952,8 +954,9 @@ func TestPublishedSameSecondEditsReachLegacyDownloaders(t *testing.T) {
 
 type stalePurgeMetadata struct {
 	cloud.Cloud
-	key   string
-	stale []byte
+	key        string
+	stale      []byte
+	missingTag bool
 }
 
 func (c *stalePurgeMetadata) ListObjects(prefix string) (map[string]*entity.ObjectInfo, error) {
@@ -973,11 +976,14 @@ func (c *stalePurgeMetadata) DownloadObject(key string) ([]byte, error) {
 
 func (c *stalePurgeMetadata) DownloadObjectIfChanged(key, _ string) ([]byte, string, bool, error) {
 	data, err := c.DownloadObject(key)
+	if c.missingTag {
+		return data, "", false, err
+	}
 	return data, "\"previous\"", false, err
 }
 
 func TestPurgeRejectsStaleMetadataBehindNewerListing(t *testing.T) {
-	for _, key := range []string{"tag", "index"} {
+	for _, key := range []string{"tag", "index", "untagged"} {
 		t.Run(key, func(t *testing.T) {
 			root := t.TempDir()
 			repo := newAssetTestRepo(t, root, filepath.Join(root, "remote"), "writer", false)
@@ -992,6 +998,7 @@ func TestPurgeRejectsStaleMetadataBehindNewerListing(t *testing.T) {
 				t.Fatal(err)
 			}
 			backend := &stalePurgeMetadata{Cloud: repo.cloud, key: tag, stale: []byte(current.ID)}
+			backend.missingTag = key == "untagged"
 			if key == "index" {
 				previous := *current
 				previous.ID = first.ID

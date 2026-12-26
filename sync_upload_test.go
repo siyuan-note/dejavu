@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -31,6 +32,7 @@ type syncUploadS3 struct {
 	puts           map[string]int
 	rejectSnapshot bool
 	objectChecks   int
+	objectReads    int
 }
 
 func (s *syncUploadS3) ServeHTTP(w http.ResponseWriter, req *http.Request) {
@@ -72,6 +74,9 @@ func (s *syncUploadS3) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 
 	key := strings.TrimPrefix(req.URL.Path, "/bucket/")
+	if req.Method == http.MethodGet && strings.HasPrefix(key, "repo/objects/") {
+		s.objectReads++
+	}
 	data, exists := s.objects[key]
 	etag := fmt.Sprintf("\"%x\"", sha256.Sum256(data))
 	switch req.Method {
@@ -624,6 +629,87 @@ func TestSyncResolvedSnapshotRestoresOnFreshS3Client(t *testing.T) {
 		if strings.HasPrefix(key, "repo/objects/") && puts != 0 {
 			t.Errorf("unchanged synchronization reuploaded %s %d times", key, puts)
 		}
+	}
+}
+
+func uploadIndexWithoutVersionsProof(t *testing.T, repo *Repo, index *entity.Index) *entity.Index {
+	t.Helper()
+	legacy := *index
+	legacy.FileVersionsMAC = nil
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = repo.cloud.UploadBytes("indexes/"+legacy.ID, repo.store.compressEncoder.EncodeAll(raw, nil), true); err != nil {
+		t.Fatal(err)
+	}
+	return &legacy
+}
+
+func TestSyncRecoversSameHeadLegacyCollision(t *testing.T) {
+	for _, mode := range []string{"legacy", "with-proof", "unchanged"} {
+		t.Run(mode, func(t *testing.T) {
+			backend, a, b := newSyncUploadS3Repos(t)
+			for _, r := range []*Repo{a, b} {
+				if err := r.ConfigureSyncSource("source"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const name = "/legacy.txt"
+			useLegacySyncUploadFile(t, a, indexSyncUploadFile(t, a, name, "remote", 2))
+			syncAssetTestRepo(t, a)
+			text := "edited"
+			if mode == "unchanged" {
+				text = "remote"
+			}
+			useLegacySyncUploadFile(t, b, indexSyncUploadFile(t, b, name, text, 2))
+			head := requireSyncBaseline(t, a)
+			if mode != "with-proof" {
+				// 模拟 3.9.0 没有版本摘要的云端索引与本地同步点。
+				head = uploadIndexWithoutVersionsProof(t, a, head)
+			}
+			if err := b.UpdateLatest(head); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.updateLatestSyncSource(head); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := b.Index("normal scan", false, nil); err != nil || got.ID != head.ID {
+				t.Fatalf("expected unchanged head: %v %v", got, err)
+			}
+			if ok, err := b.SyncHeadVerified(head.ID); ok || err != nil {
+				t.Fatalf("old baseline marked as verified: %v %v", ok, err)
+			}
+			if mode == "unchanged" {
+				if _, _, err := b.Sync(nil); err != nil {
+					t.Fatal(err)
+				}
+				backend.mu.Lock()
+				reads, locks := backend.objectReads, backend.puts["repo/"+lockSyncKey]
+				backend.mu.Unlock()
+				if _, _, err := b.Sync(nil); err != nil {
+					t.Fatal(err)
+				}
+				backend.mu.Lock()
+				defer backend.mu.Unlock()
+				if reads == 0 || locks == 0 || backend.objectReads != reads || backend.puts["repo/"+lockSyncKey] != locks {
+					t.Fatalf("legacy reads %d -> %d, locks %d -> %d", reads, backend.objectReads, locks, backend.puts["repo/"+lockSyncKey])
+				}
+				return
+			}
+			if _, _, err := b.SyncDownload(nil); !errors.Is(err, ErrCloudHistoryMismatch) {
+				t.Fatalf("one-way download accepted conflict: %v", err)
+			}
+			result, _, err := b.Sync(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireLegacyHistory(t, b, result, name, "edited")
+			requireSyncText(t, b, name, "remote")
+			if ok, err := b.SyncHeadVerified(requireSyncBaseline(t, b).ID); !ok || err != nil {
+				t.Fatalf("new baseline unverified: %v %v", ok, err)
+			}
+		})
 	}
 }
 

@@ -66,6 +66,7 @@ type Repo struct {
 	onCloudIndexList func(error)
 	checkoutHooks    CheckoutHooks
 	syncSource       string
+	verifiedSyncHead string
 	fileStateMu      sync.Mutex
 	fileState        *localFileState
 
@@ -289,6 +290,7 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 	indexDigests := map[string]string{}
 	referencedChecks := map[string]bool{}
 	referencedFileIDs := map[string]bool{}
+	var protectedIndexes []*entity.Index
 	referencedObjIDs := map[string]bool{}
 	for refID := range refIndexIDs {
 		_, index, getErr := repo.readPurgeIndex(refID, indexIDs[refID], context)
@@ -304,6 +306,10 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 		if index.CheckIndexID != "" {
 			referencedChecks[index.CheckIndexID] = true
 		}
+		verify := len(index.FileVersionsMAC) != 0
+		if verify {
+			protectedIndexes = append(protectedIndexes, index)
+		}
 		seen := make(map[string]bool, len(index.Files))
 		for _, fileID := range index.Files {
 			if seen[fileID] {
@@ -314,7 +320,7 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 				return nil, fmt.Errorf("%w: missing cloud file %s", cloud.ErrCloudCheckFailed, fileID)
 			}
 			referencedObjIDs[fileID] = true
-			referencedFileIDs[fileID] = true
+			referencedFileIDs[fileID] = referencedFileIDs[fileID] || verify
 		}
 	}
 
@@ -378,7 +384,7 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 	group, groupCtx := errgroup.WithContext(purgeContext)
 	group.SetLimit(max(1, repo.cloud.GetConcurrentReqs()))
 	var retainedMu sync.Mutex
-	for fileID := range referencedFileIDs {
+	for fileID, needProof := range referencedFileIDs {
 		if groupCtx.Err() != nil {
 			break
 		}
@@ -387,7 +393,7 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 				return err
 			}
 			key := fileID[:2] + "/" + fileID[2:]
-			file, err := repo.purgeFileChunks(fileID, len(referencedFileIDs), objInfos[key], versions[key], saved.Files[fileID], lockCtx)
+			file, err := repo.purgeFileChunks(fileID, len(referencedFileIDs), objInfos[key], versions[key], saved.Files[fileID], needProof, lockCtx)
 			if err != nil {
 				return err
 			}
@@ -397,7 +403,7 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 				}
 			}
 			retainedMu.Lock()
-			if file.Version != "" {
+			if file.Version != "" || needProof {
 				next.Files[fileID] = file
 			}
 			if file.recheck {
@@ -415,6 +421,23 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 	}
 	if err = purgeContext.Err(); err != nil {
 		return nil, err
+	}
+
+	// 文件并发读取，按各快照原有顺序校验。没有可靠版本号的记录仅在本次清理中使用。
+	for _, index := range protectedIndexes {
+		digest := repo.store.newFileVersionsDigest(index.ID)
+		if digest.mac != nil {
+			for _, id := range index.Files {
+				f := next.Files[id]
+				digest.add(&entity.File{ID: id, Path: f.Path, Size: f.Size, Updated: f.Updated, Chunks: f.Chunks})
+			}
+		}
+		if err = digest.check(index); err != nil {
+			return nil, err
+		}
+	}
+	if len(protectedIndexes) > 0 {
+		maps.DeleteFunc(next.Files, func(_ string, file purgeFile) bool { return file.Version == "" })
 	}
 
 	ret = &entity.PurgeStat{Indexes: len(unreferencedIndexIDs), Size: probeSize}
@@ -599,11 +622,20 @@ func (repo *Repo) readPurgeMetadata(key string, listed *entity.ObjectInfo) ([]by
 	if !ok || listed == nil || listed.ETag == "" || strings.HasPrefix(listed.ETag, "W/") {
 		return repo.cloud.DownloadObject(key)
 	}
-	data, tag, unchanged, err := reader.DownloadObjectIfChanged(key, "")
+	var data []byte
+	var tag string
+	var unchanged bool
+	var err error
+	if dav, ok := repo.cloud.(*cloud.WebDAV); ok {
+		// 清理已经取得目录版本，只接受 GET 自身的版本，不能用前后两次 PROPFIND 替代。
+		data, tag, err = dav.DownloadFileRecord(key)
+	} else {
+		data, tag, unchanged, err = reader.DownloadObjectIfChanged(key, "")
+	}
 	if err != nil {
 		return nil, err
 	}
-	if unchanged || repo.cloudVersionMismatch(listed.ETag, tag) {
+	if unchanged || tag == "" || strings.HasPrefix(tag, "W/") || repo.cloudVersionMismatch(listed.ETag, tag) {
 		return nil, ErrCloudSyncChanged
 	}
 	return data, nil

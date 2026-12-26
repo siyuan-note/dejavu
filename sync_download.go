@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"maps"
 	"os"
 	"path/filepath"
@@ -152,9 +153,24 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 	if cache {
 		saved = repo.readLegacySyncFiles()
 	}
-	// 同一快照续传不重算摘要。新快照必须匹配完整有序文件列表，不能拿旧摘要证明被替换的文件。
-	reusable := saved.Head == head || (cache && len(saved.Versions) > 0 && len(index.FileVersionsMAC) == sha256.Size &&
-		!repo.isCloudSiYuan() && hmac.Equal(index.FileVersionsMAC, repo.fileVersionsMAC(head, files)))
+	// 摘要不匹配可能是本地同 ID 的旧文件有分歧。核实后按云端原始记录再次校验，不能用续传缓存绕过摘要。
+	hasProof := index != nil && len(index.FileVersionsMAC) != 0
+	matched := hasProof && hmac.Equal(index.FileVersionsMAC, repo.fileVersionsMAC(head, files))
+	reusable := (!hasProof && saved.Head == head) || matched
+	// 不能把本轮与摘要不符的记录写成该快照的续传依据。
+	cache = cache && (!hasProof || matched)
+	finish := func() error {
+		if err := repo.checkoutCanceled(); err != nil {
+			return err
+		}
+		if hasProof && len(conflicts) > 0 {
+			return repo.checkFileVersions(index, files, conflicts)
+		}
+		if hasProof && !matched {
+			return fmt.Errorf("%w: file versions disagree with snapshot %s", ErrCloudHistoryMismatch, index.ID)
+		}
+		return nil
+	}
 	current := make(map[string]legacyFileVersion)
 	var pending []*entity.File
 	var tagged []string
@@ -214,7 +230,7 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 		}
 	}()
 	if len(pending) == 0 {
-		return repo.checkoutCanceled()
+		return finish()
 	}
 
 	total := len(current) + len(pending)
@@ -265,31 +281,71 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 	if err := checks.Wait(); err != nil {
 		return err
 	}
-	return repo.checkoutCanceled()
+	return finish()
 }
 
 // 将版本摘要绑定到快照 ID、文件顺序和实际内容。只在索引中携带摘要，不额外暴露文件路径和分块列表。
 // 复用每条记录的编码缓冲区，避免为每个文件生成独立的 JSON 或分块清单。
+type fileVersionsDigest struct {
+	mac hash.Hash
+	buf []byte
+}
+
+func (store *Store) newFileVersionsDigest(head string) fileVersionsDigest {
+	if len(store.AesKey) == 0 {
+		return fileVersionsDigest{}
+	}
+	mac := hmac.New(sha256.New, store.AesKey)
+	mac.Write([]byte("siyuan-sync-file-versions-v1\x00" + head))
+	return fileVersionsDigest{mac: mac, buf: make([]byte, 0, 256)}
+}
+
+func (d *fileVersionsDigest) add(file *entity.File) {
+	buf := append(d.buf[:0], file.ID...)
+	buf = binary.LittleEndian.AppendUint64(buf, uint64(len(file.Path)))
+	buf = append(buf, file.Path...)
+	buf = binary.LittleEndian.AppendUint64(buf, uint64(file.Updated))
+	buf = binary.LittleEndian.AppendUint64(buf, uint64(file.Size))
+	buf = binary.LittleEndian.AppendUint64(buf, uint64(len(file.Chunks)))
+	for _, chunk := range file.Chunks {
+		buf = append(buf, chunk...)
+	}
+	d.mac.Write(buf)
+	d.buf = buf
+}
+
+func (d *fileVersionsDigest) check(index *entity.Index) error {
+	if len(index.FileVersionsMAC) != 0 && (d.mac == nil || !hmac.Equal(index.FileVersionsMAC, d.mac.Sum(nil))) {
+		return fmt.Errorf("%w: file versions disagree with snapshot %s", ErrCloudHistoryMismatch, index.ID)
+	}
+	return nil
+}
+
 func (repo *Repo) fileVersionsMAC(head string, files []*entity.File) []byte {
-	if len(repo.store.AesKey) == 0 {
+	d := repo.store.newFileVersionsDigest(head)
+	if d.mac == nil {
 		return nil
 	}
-	mac := hmac.New(sha256.New, repo.store.AesKey)
-	mac.Write([]byte("siyuan-sync-file-versions-v1\x00" + head))
-	buf := make([]byte, 0, 256)
 	for _, file := range files {
-		buf = append(buf[:0], file.ID...)
-		buf = binary.LittleEndian.AppendUint64(buf, uint64(len(file.Path)))
-		buf = append(buf, file.Path...)
-		buf = binary.LittleEndian.AppendUint64(buf, uint64(file.Updated))
-		buf = binary.LittleEndian.AppendUint64(buf, uint64(file.Size))
-		buf = binary.LittleEndian.AppendUint64(buf, uint64(len(file.Chunks)))
-		for _, chunk := range file.Chunks {
-			buf = append(buf, chunk...)
-		}
-		mac.Write(buf)
+		d.add(file)
 	}
-	return mac.Sum(nil)
+	return d.mac.Sum(nil)
+}
+
+func (repo *Repo) checkFileVersions(index *entity.Index, files []*entity.File, conflicts legacySyncConflicts) error {
+	if len(index.FileVersionsMAC) == 0 {
+		return nil
+	}
+	d := repo.store.newFileVersionsDigest(index.ID)
+	if d.mac != nil {
+		for _, file := range files {
+			if remote := conflicts[file.Path]; remote != nil && remote.ID == file.ID {
+				file = remote
+			}
+			d.add(file)
+		}
+	}
+	return d.check(index)
 }
 
 const legacySyncFilesName = "sync-legacy-files.json"

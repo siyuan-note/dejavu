@@ -203,6 +203,12 @@ func TestPurgeS3VersionAndLegacyColdRecovery(t *testing.T) {
 				}
 			}
 			s.garbage(2, "")
+			if stat, err := a.PurgeCloud(); !errors.Is(err, ErrCloudHistoryMismatch) || stat != nil || s.batches.Load() != 0 || s.singles.Load() != 0 {
+				t.Fatalf("conflicting snapshot: %+v %v", stat, err)
+			}
+			// 3.9.0 的快照没有摘要，仍按核实后的云端文件保留分块。
+			uploadIndexWithoutVersionsProof(t, a, tag)
+			s.garbage(2, "")
 			stat, err := a.PurgeCloud()
 			if err != nil || stat.Objects != 3 || s.batches.Load() != 1 {
 				t.Fatalf("changed: %+v %v batches=%d", stat, err, s.batches.Load())

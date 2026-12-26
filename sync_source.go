@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/88250/gulu"
 	"github.com/siyuan-note/dejavu/entity"
@@ -25,6 +26,7 @@ type syncSourceBinding struct {
 	Version  int    `json:"version"`
 	Source   string `json:"source"`
 	Baseline string `json:"baseline"`
+	Verified string `json:"verified,omitempty"`
 }
 
 // ConfigureSyncSource 绑定调用方提供的来源摘要，不包含密钥或连接选项。
@@ -94,7 +96,12 @@ func readSyncSourceBindingFile(path string) (*syncSourceBinding, []byte, error) 
 }
 
 func (repo *Repo) writeSyncSource() error {
+	return repo.writeSyncSourceBinding("")
+}
+
+func (repo *Repo) writeSyncSourceBinding(verified string) error {
 	if repo.syncSource == "" {
+		repo.verifiedSyncHead = verified
 		return nil
 	}
 	baseline, err := os.ReadFile(filepath.Join(repo.Path, "refs", "latest-sync"))
@@ -107,7 +114,7 @@ func (repo *Repo) writeSyncSource() error {
 	if !validSyncBaseline(string(baseline)) {
 		return errors.New("invalid sync baseline")
 	}
-	data, err := json.Marshal(syncSourceBinding{Version: 1, Source: repo.syncSource, Baseline: string(baseline)})
+	data, err := json.Marshal(syncSourceBinding{Version: 1, Source: repo.syncSource, Baseline: string(baseline), Verified: verified})
 	if err != nil {
 		return err
 	}
@@ -120,8 +127,20 @@ func (repo *Repo) writeSyncSource() error {
 
 // 调用方确认同步来源后一起推进基点与绑定，后续资源补齐失败不会使已提交基点失配。
 func (repo *Repo) updateLatestSyncSource(index *entity.Index) error {
+	return repo.updateVerifiedSyncSource(index, nil)
+}
+
+// 旧客户端只记录了快照 ID。已核对的云端版本与来源、基点一起保存，换源或更换清单后重新核对。
+func syncHeadKey(index *entity.Index) string {
+	return index.ID + ":" + index.CheckIndexID + ":" + hex.EncodeToString(index.FileVersionsMAC)
+}
+
+func (repo *Repo) updateVerifiedSyncSource(index, remote *entity.Index) error {
 	if err := repo.UpdateLatestSync(index); err != nil {
 		return err
+	}
+	if remote != nil && index.ID == remote.ID {
+		return repo.writeSyncSourceBinding(syncHeadKey(remote))
 	}
 	return repo.writeSyncSource()
 }
@@ -146,24 +165,32 @@ func (repo *Repo) BindLegacySyncSource() error {
 }
 
 func (repo *Repo) syncSourceChanged() (bool, error) {
+	_, changed, err := repo.syncSourceStatus()
+	return changed, err
+}
+
+func (repo *Repo) syncSourceStatus() (verified string, changed bool, err error) {
 	if repo.syncSource == "" {
-		return false, nil
+		return repo.verifiedSyncHead, false, nil
 	}
 	binding, err := repo.readSyncSource()
 	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
+		return "", false, nil
 	}
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 	baseline, err := os.ReadFile(filepath.Join(repo.Path, "refs", "latest-sync"))
 	if errors.Is(err, os.ErrNotExist) {
-		return true, nil
+		return "", true, nil
 	}
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
-	return binding.Source != repo.syncSource || binding.Baseline != string(baseline), nil
+	if binding.Source != repo.syncSource || binding.Baseline != string(baseline) {
+		return "", true, nil
+	}
+	return binding.Verified, false, nil
 }
 
 // SyncSourceChanged 同时检查来源和基点，写入中断造成的失配也需要显式选择方向。
@@ -173,15 +200,30 @@ func (repo *Repo) SyncSourceChanged() (bool, error) {
 	return repo.syncSourceChanged()
 }
 
-func (repo *Repo) checkSyncSource(cloudID string) error {
-	changed, err := repo.syncSourceChanged()
+// SyncHeadVerified 供启动预取判断同 ID 的快照能否跳过后台同步。预取可能还没有读取云端清单。
+func (repo *Repo) SyncHeadVerified(id string) (bool, error) {
+	lock.Lock()
+	defer lock.Unlock()
+	key, changed, err := repo.syncSourceStatus()
+	if err != nil || changed || !strings.HasPrefix(key, id+":") {
+		return false, err
+	}
+	if pending, err := repo.readPendingSiYuanPublication(); err != nil || pending != nil {
+		return false, err
+	}
+	history, err := repo.pendingHistory()
+	return history == "" && err == nil, err
+}
+
+func (repo *Repo) checkSyncSource(index *entity.Index) (bool, error) {
+	key, changed, err := repo.syncSourceStatus()
 	if err != nil {
-		return err
+		return false, err
 	}
-	if changed && cloudID != "" {
-		return ErrSyncSourceChanged
+	if changed && index.ID != "" {
+		return false, ErrSyncSourceChanged
 	}
-	return nil
+	return key != "" && key == syncHeadKey(index), nil
 }
 
 func checkSyncSourcePreview(context map[string]interface{}, localID, cloudID string) error {

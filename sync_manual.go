@@ -67,14 +67,23 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 	if err = checkSyncSourcePreview(context, latest.ID, cloudLatest.ID); err != nil {
 		return
 	}
-	if err = repo.reconcilePendingSiYuanPublication(base, cloudLatest.ID, context); err != nil {
+	if mergeResult.RecoveredPublication, err = repo.recoverCloudPublication(&base, cloudLatest, trafficStat, "", context); err != nil {
 		return
 	}
 
 	if cloudLatest.ID == latest.ID || "" == cloudLatest.ID {
 		// 空目录没有可下载的快照，保留原来源和基点，避免下次将新来源中缺少的文件误判为删除。
-		if (repo.assetDownloads != nil || repo.syncSource != "") && cloudLatest.ID == latest.ID {
-			err = repo.updateLatestSyncSource(latest)
+		if cloudLatest.ID == latest.ID {
+			key, changed, sourceErr := repo.syncSourceStatus()
+			if sourceErr != nil {
+				return mergeResult, trafficStat, sourceErr
+			}
+			if changed || key != syncHeadKey(cloudLatest) {
+				if _, err = repo.fetchSyncFiles(cloudLatest, trafficStat, context, nil); err != nil {
+					return
+				}
+				err = repo.updateVerifiedSyncSource(latest, cloudLatest)
+			}
 			if err == nil && repo.assetDownloads != nil && !repo.assetDownloads.onDemand {
 				err = repo.ensureAllAssets(context)
 			}
@@ -263,6 +272,15 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 
 	trafficStat = &TrafficStat{m: &sync.Mutex{}}
 
+	defer func() {
+		if err == nil {
+			go repo.cloud.AddTraffic(&cloud.Traffic{
+				UploadBytes: trafficStat.UploadBytes, APIPut: trafficStat.APIPut,
+				DownloadBytes: trafficStat.DownloadBytes, APIGet: trafficStat.APIGet,
+			})
+		}
+	}()
+
 	latest, err := repo.Latest()
 	if nil != err {
 		logging.LogErrorf("get latest failed: %s", err)
@@ -282,7 +300,8 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 	if err = checkSyncSourcePreview(context, latest.ID, cloudLatest.ID); err != nil {
 		return
 	}
-	if err = repo.reconcilePendingSiYuanPublication(base, cloudLatest.ID, context); err != nil {
+	recovered, err := repo.recoverCloudPublication(&base, cloudLatest, trafficStat, "", context)
+	if err != nil {
 		return
 	}
 
@@ -296,6 +315,9 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 			if readErr != nil {
 				return trafficStat, readErr
 			}
+			if err = repo.checkFileVersions(cloudLatest, files, nil); err != nil {
+				return
+			}
 			if err = repo.uploadSyncObjects(files, trafficStat, context, syncUploadOptions{checkAll: true, existing: cloudLatest}); err != nil {
 				return
 			}
@@ -303,10 +325,12 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 				return
 			}
 		}
-		if repo.syncSource != "" {
+		if verifyAll {
+			err = repo.updateVerifiedSyncSource(latest, cloudLatest)
+		} else if repo.syncSource != "" {
 			err = repo.updateLatestSyncSource(latest)
 		}
-		if err == nil && verifyAll && base.ref.exists && base.ref.id == cloudLatest.ID {
+		if err == nil && verifyAll && !recovered && base.ref.exists && base.ref.id == cloudLatest.ID {
 			// 主引用发布成功后，历史清单仍可能写入失败。手动核验通过后补回缺失的条目，不重复发布主引用。
 			err = repo.updateCloudIndexesV2(cloudLatest, trafficStat, context)
 		}
@@ -372,10 +396,5 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 		return
 	}
 
-	// 统计流量
-	go repo.cloud.AddTraffic(&cloud.Traffic{
-		UploadBytes: trafficStat.UploadBytes,
-		APIPut:      trafficStat.APIPut,
-	})
 	return
 }
