@@ -531,7 +531,7 @@ func TestPurgeRejectsUntaggedS3Metadata(t *testing.T) {
 }
 
 func TestWebDAVSyncRefVerification(t *testing.T) {
-	for _, mode := range []string{"tag", "range", "conditional", "stale first", "stale all", "unsupported If-Match", "unsupported range", "stale missing"} {
+	for _, mode := range []string{"tag", "range", "conditional", "stale first", "stale all", "unsupported If-Match", "unsupported range", "stale missing", "stale range"} {
 		t.Run(mode, func(t *testing.T) {
 			var requests atomic.Int32
 			id := strings.Repeat("a", 40)
@@ -543,7 +543,7 @@ func TestWebDAVSyncRefVerification(t *testing.T) {
 				if q.Method != http.MethodGet || mode == "tag" {
 					return false
 				}
-				if tag := q.Header.Get("If-None-Match"); tag != "" && mode != "stale all" {
+				if tag := q.Header.Get("If-None-Match"); tag != "" && mode != "stale all" && mode != "stale range" {
 					w.WriteHeader(http.StatusNotModified)
 					return true
 				}
@@ -564,7 +564,7 @@ func TestWebDAVSyncRefVerification(t *testing.T) {
 					_, _ = io.WriteString(w, strings.Repeat("b", 40))
 					return true
 				}
-				if q.Header.Get("If-Range") != "" && q.Header.Get("Range") != "" && mode == "range" {
+				if q.Header.Get("If-Range") != "" && q.Header.Get("Range") != "" && (mode == "range" || mode == "stale range") {
 					w.Header().Set("Content-Range", "bytes 0-39/40")
 					w.WriteHeader(http.StatusPartialContent)
 				}
@@ -585,7 +585,7 @@ func TestWebDAVSyncRefVerification(t *testing.T) {
 			} else if err != nil || ref.id != id || ref.etag == "" {
 				t.Fatalf("ref: %+v %v", ref, err)
 			}
-			if mode == "tag" || mode == "range" {
+			if mode == "tag" {
 				// 首次请求包含客户端的认证协商。复用连接时和原来的普通条件读取对比。
 				first := requests.Swap(0)
 				if _, _, _, err = r.cloud.(*cloud.WebDAV).DownloadObjectIfChanged(cloudLatestRef, ""); err != nil {
@@ -604,41 +604,139 @@ func TestWebDAVSyncRefVerification(t *testing.T) {
 }
 
 func TestWebDAVSyncRejectsUntaggedStaleRef(t *testing.T) {
-	var ready, seen atomic.Bool
-	var old string
-	r, remote := newInterceptedWebDAVRepo(t, func(w http.ResponseWriter, q *http.Request) bool {
-		if ready.Load() && q.Method == http.MethodGet && strings.HasSuffix(q.URL.Path, "/refs/latest") {
-			if q.Header.Get("If-Match") != "" {
-				seen.Store(true)
+	for _, mode := range []string{"stale", "range", "failed stat"} {
+		t.Run(mode, func(t *testing.T) {
+			var ready, seen atomic.Bool
+			var old string
+			r, remote := newInterceptedWebDAVRepo(t, func(w http.ResponseWriter, q *http.Request) bool {
+				if ready.Load() && mode == "failed stat" && q.Method == "PROPFIND" && strings.HasSuffix(q.URL.Path, "/refs/latest") {
+					seen.Store(true)
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return true
+				}
+				if ready.Load() && q.Method == http.MethodGet && strings.HasSuffix(q.URL.Path, "/refs/latest") {
+					if q.Header.Get("If-Match") != "" {
+						seen.Store(true)
+					}
+					if mode == "range" && q.Header.Get("Range") != "" {
+						w.Header().Set("Content-Range", "bytes 0-39/40")
+						w.WriteHeader(http.StatusPartialContent)
+					}
+					_, _ = io.WriteString(w, old)
+					return true
+				}
+				return false
+			})
+			if err := r.ConfigureSyncSource("same"); err != nil {
+				t.Fatal(err)
 			}
-			_, _ = io.WriteString(w, old)
+			syncAssetTestRepo(t, r)
+			old = requireSyncBaseline(t, r).ID
+			const p = "/live.txt"
+			writeAssetTestFile(t, r, p, "keep", 3)
+			syncAssetTestRepo(t, r)
+			now := requireSyncBaseline(t, r).ID
+			if old == now {
+				t.Fatal("expected different heads")
+			}
+			ready.Store(true)
+			_, _, err := r.Sync(nil)
+			ready.Store(false)
+			want := cloud.ErrCloudObjectChanged
+			if mode == "failed stat" {
+				want = cloud.ErrCloudServiceUnavailable
+			}
+			if !seen.Load() || !errors.Is(err, want) && !errors.Is(err, ErrCloudSyncChanged) {
+				t.Errorf("unguarded ref: %v", err)
+			}
+			actual, err := os.ReadFile(filepath.Join(remote, "refs", "latest"))
+			if err != nil || string(actual) != now || requireSyncBaseline(t, r).ID != now {
+				t.Errorf("reference changed: %q %v", actual, err)
+			}
+			requireSyncText(t, r, p, "keep")
+		})
+	}
+}
+
+func TestWebDAVSyncStatOnlyServer(t *testing.T) {
+	var ready atomic.Bool
+	var dir string
+	var historyReads atomic.Int32
+	r, remote := newInterceptedWebDAVRepo(t, func(w http.ResponseWriter, q *http.Request) bool {
+		if !ready.Load() || q.Method != http.MethodGet {
+			return false
+		}
+		if strings.HasSuffix(q.URL.Path, "/indexes-v2.json") {
+			historyReads.Add(1)
+		}
+		if !strings.HasSuffix(q.URL.Path, "/refs/latest") {
+			return false
+		}
+		got, err := os.ReadFile(filepath.Join(dir, "refs", "latest"))
+		if err != nil {
+			t.Error(err)
+			http.NotFound(w, q)
+			return true
+		}
+		_, _ = w.Write(got)
+		return true
+	})
+	dir = remote
+	syncAssetTestRepo(t, r)
+	old := requireSyncBaseline(t, r).ID
+	// 模拟重启，不使用本次上传返回的版本。
+	dav := r.cloud.(*cloud.WebDAV)
+	r.cloud = cloud.NewWebDAV(dav.BaseCloud, dav.Client)
+	ready.Store(true)
+	for range 2 {
+		if ref, err := r.readCloudSyncRef(nil, true); err != nil || ref.id != old {
+			t.Fatalf("unexpected ref %+v err=%v", ref, err)
+		}
+	}
+	if reads := historyReads.Load(); reads != 1 {
+		t.Fatalf("repeated history reads: %d", reads)
+	}
+	writeAssetTestFile(t, r, "/live.txt", "keep", 3)
+	syncAssetTestRepo(t, r)
+	ready.Store(false)
+	actual, err := os.ReadFile(filepath.Join(dir, "refs", "latest"))
+	if err != nil || string(actual) == old || string(actual) != requireSyncBaseline(t, r).ID {
+		t.Fatalf("publish failed: %q %v", actual, err)
+	}
+}
+
+func TestWebDAVSyncUntaggedHistoryRetry(t *testing.T) {
+	var reject, untagged atomic.Bool
+	var dir string
+	r, remote := newInterceptedWebDAVRepo(t, func(w http.ResponseWriter, q *http.Request) bool {
+		if reject.Load() && q.Method == http.MethodPut && strings.HasSuffix(q.URL.Path, "/indexes-v2.json") {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return true
+		}
+		if untagged.Load() && q.Method == http.MethodGet && strings.HasSuffix(q.URL.Path, "/refs/latest") {
+			got, err := os.ReadFile(filepath.Join(dir, "refs", "latest"))
+			if err != nil {
+				t.Error(err)
+				http.NotFound(w, q)
+				return true
+			}
+			_, _ = w.Write(got)
 			return true
 		}
 		return false
 	})
-	if err := r.ConfigureSyncSource("same"); err != nil {
-		t.Fatal(err)
-	}
+	dir = remote
 	syncAssetTestRepo(t, r)
-	old = requireSyncBaseline(t, r).ID
-	const p = "/live.txt"
-	writeAssetTestFile(t, r, p, "keep", 3)
-	syncAssetTestRepo(t, r)
-	now := requireSyncBaseline(t, r).ID
-	if old == now {
-		t.Fatal("expected different heads")
+	indexSyncUploadFile(t, r, "/doc.txt", "current", 3)
+	reject.Store(true)
+	untagged.Store(true)
+	if _, _, err := r.Sync(nil); err == nil {
+		t.Fatal("expected interrupted history write")
 	}
-	ready.Store(true)
-	_, _, err := r.Sync(nil)
-	ready.Store(false)
-	if !seen.Load() || !errors.Is(err, cloud.ErrCloudObjectChanged) && !errors.Is(err, ErrCloudSyncChanged) {
-		t.Errorf("unguarded ref: %v", err)
+	reject.Store(false)
+	if result, _, err := r.Sync(nil); err != nil || !result.RecoveredPublication {
+		t.Fatalf("retry failed: %+v %v", result, err)
 	}
-	actual, err := os.ReadFile(filepath.Join(remote, "refs", "latest"))
-	if err != nil || string(actual) != now || requireSyncBaseline(t, r).ID != now {
-		t.Errorf("reference changed: %q %v", actual, err)
-	}
-	requireSyncText(t, r, p, "keep")
 }
 
 func TestPurgeRejectsStaleWebDAVResponse(t *testing.T) {

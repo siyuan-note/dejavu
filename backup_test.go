@@ -19,6 +19,8 @@ package dejavu
 import (
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -68,13 +70,13 @@ func TestUploadTagIndexUsesCloudLatestFastPath(t *testing.T) {
 	if nil != err {
 		t.Fatal(err)
 	}
-	if 2 != uploadFileCount || 0 != uploadChunkCount || 1 > uploadBytes {
+	if 1 != uploadFileCount || 0 != uploadChunkCount || 1 > uploadBytes {
 		t.Fatalf("unexpected upload result [files=%d, chunks=%d, bytes=%d]", uploadFileCount, uploadChunkCount, uploadBytes)
 	}
 	if 0 != tracking.getRefsFilesCalls.Load() {
 		t.Fatalf("cloud latest fast path called GetRefsFiles [%d] times", tracking.getRefsFilesCalls.Load())
 	}
-	if 1 != tracking.indexUploads.Load() || 1 != tracking.tagUploads.Load() {
+	if 0 != tracking.indexUploads.Load() || 1 != tracking.tagUploads.Load() {
 		t.Fatalf("unexpected uploads [indexes=%d, tags=%d]", tracking.indexUploads.Load(), tracking.tagUploads.Load())
 	}
 }
@@ -180,12 +182,17 @@ func TestTagRejectsDivergentLegacyRecord(t *testing.T) {
 
 func TestUploadTagIndexDoesNotUpdateRefAfterIndexUploadFailure(t *testing.T) {
 	repo, index, tracking := newUploadTagIndexTestRepo(t)
+	writeAssetTestFile(t, repo, "/new.txt", "not synced", 35)
+	index, err := repo.Index("new", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := repo.AddTag(index.ID, "tag-fail"); nil != err {
 		t.Fatal(err)
 	}
 	tracking.failIndexUpload.Store(true)
 
-	_, _, _, err := repo.UploadTagIndex("tag-fail", index.ID, map[string]interface{}{})
+	_, _, _, err = repo.UploadTagIndex("tag-fail", index.ID, map[string]interface{}{})
 	if !errors.Is(err, errTestIndexUpload) {
 		t.Fatalf("unexpected upload error [%v]", err)
 	}
@@ -340,16 +347,50 @@ func TestPurgeChecksLocallyUploadedBackupBeforeFirstCleanup(t *testing.T) {
 }
 
 func TestNewBackupPreservesLegacyVersion(t *testing.T) {
+	for _, mode := range []string{"local", "existing", "s3", "webdav"} {
+		t.Run(mode, func(t *testing.T) { checkLegacyBackup(t, mode) })
+	}
+}
+
+func checkLegacyBackup(t *testing.T, mode string) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "cloud")
-	a, b, c := newAssetTestRepo(t, root, dir, "a", false), newAssetTestRepo(t, root, dir, "b", false), newAssetTestRepo(t, root, dir, "c", false)
+	var a, b, c *Repo
+	switch mode {
+	case "s3":
+		server := httptest.NewServer(&syncUploadS3{objects: map[string][]byte{}, puts: map[string]int{}})
+		t.Cleanup(server.Close)
+		a, b, c = newSyncUploadS3Repo(t, root, "a", server, false), newSyncUploadS3Repo(t, root, "b", server, false), newSyncUploadS3Repo(t, root, "c", server, false)
+	case "webdav":
+		a, _ = newInterceptedWebDAVRepo(t, func(http.ResponseWriter, *http.Request) bool { return false })
+	default:
+		a, b, c = newAssetTestRepo(t, root, dir, "a", false), newAssetTestRepo(t, root, dir, "b", false), newAssetTestRepo(t, root, dir, "c", false)
+	}
 	first := useLegacySyncUploadFile(t, a, indexSyncUploadFile(t, a, "/doc.txt", "before", 2))
 	h, err := a.Latest()
 	if err != nil {
 		t.Fatal(err)
 	}
+	if mode == "existing" {
+		syncAssetTestRepo(t, a)
+		h = uploadIndexWithoutVersionsProof(t, a, requireSyncBaseline(t, a))
+		if err = a.UpdateLatest(h); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err = a.AddTag(h.ID, "keep"); err != nil {
 		t.Fatal(err)
+	}
+	if mode == "existing" {
+		original := a.cloud
+		a.cloud = droppedBackupWrite{&trackingLocalCloud{Local: original.(*cloud.Local)}, "indexes/" + h.ID}
+		if _, _, _, err = a.UploadTagIndex("keep", h.ID, nil); !errors.Is(err, cloud.ErrCloudCheckFailed) {
+			t.Fatalf("unconfirmed upgrade: %v", err)
+		}
+		if _, err = original.DownloadObject("refs/tags/keep"); !errors.Is(err, cloud.ErrCloudObjectNotFound) {
+			t.Fatalf("published before upgrade: %v", err)
+		}
+		a.cloud = original
 	}
 	for range 2 {
 		if _, _, _, err = a.UploadTagIndex("keep", h.ID, nil); err != nil {
@@ -365,6 +406,9 @@ func TestNewBackupPreservesLegacyVersion(t *testing.T) {
 	}
 	if local, err := a.Latest(); err != nil || len(local.FileVersionsMAC) != 0 {
 		t.Fatalf("changed local snapshot: %v %v", local, err)
+	}
+	if mode == "webdav" {
+		return
 	}
 	other := useLegacySyncUploadFile(t, b, indexSyncUploadFile(t, b, "/doc.txt", "second", 2))
 	if first.ID != other.ID || first.Chunks[0] == other.Chunks[0] {

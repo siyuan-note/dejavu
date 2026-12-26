@@ -42,7 +42,9 @@ func timedLegacyFile(t *testing.T, r *Repo, path, body string, updated int64) *e
 }
 
 func TestLegacySyncAdvancedHead(t *testing.T) {
-	for _, mode := range []string{"delete", "replace", "proof", "unchanged", "verified", "matching proof", "purged"} {
+	for _, mode := range []string{"delete", "replace", "proof", "unchanged", "verified", "matching proof", "purged",
+		"manual-delete", "manual-replace", "different-size", "manual-size", "manual-verified", "manual-proof",
+		"invalid-size", "manual-invalid-size"} {
 		t.Run(mode, func(t *testing.T) {
 			backend, a, b := newSyncUploadS3Repos(t)
 			for _, r := range []*Repo{a, b} {
@@ -54,7 +56,10 @@ func TestLegacySyncAdvancedHead(t *testing.T) {
 			first := useLegacySyncUploadFile(t, a, indexSyncUploadFile(t, a, p, "remote", 2))
 			syncAssetTestRepo(t, a)
 			body := "edited"
-			unchanged := mode == "unchanged" || mode == "verified" || mode == "matching proof"
+			unchanged := mode == "unchanged" || strings.HasSuffix(mode, "verified") || mode == "matching proof"
+			if strings.HasSuffix(mode, "-size") {
+				body = "longer edit"
+			}
 			if unchanged {
 				body = "remote"
 			}
@@ -63,23 +68,26 @@ func TestLegacySyncAdvancedHead(t *testing.T) {
 				t.Fatal("unexpected legacy fixture")
 			}
 			head := requireSyncBaseline(t, a)
-			if mode != "proof" && mode != "matching proof" {
+			if !strings.HasSuffix(mode, "proof") {
 				head = uploadIndexWithoutVersionsProof(t, a, head)
 			} else if len(head.FileVersionsMAC) == 0 {
 				t.Fatal("missing proof")
 			}
 			// 旧客户端只留下同步点，基点对象和本地对象共用同一旧 ID。
+			if strings.HasSuffix(mode, "invalid-size") {
+				head.Size++
+			}
 			if err := b.UpdateLatest(head); err != nil {
 				t.Fatal(err)
 			}
 			var verified *entity.Index
-			if mode == "verified" {
+			if strings.HasSuffix(mode, "verified") {
 				verified = head
 			}
 			if err := b.updateVerifiedSyncSource(head, verified); err != nil {
 				t.Fatal(err)
 			}
-			if mode == "replace" {
+			if strings.HasSuffix(mode, "replace") {
 				writeAssetTestFile(t, a, p, "later", 5)
 			} else if err := os.Remove(a.absPath(p)); err != nil {
 				t.Fatal(err)
@@ -95,7 +103,21 @@ func TestLegacySyncAdvancedHead(t *testing.T) {
 			}
 			before := backend.objectReads
 			backend.mu.Unlock()
-			result, _, err := b.Sync(nil)
+			syncOp := b.Sync
+			if strings.HasPrefix(mode, "manual-") {
+				syncOp = b.SyncDownload
+			}
+			result, _, err := syncOp(nil)
+			if strings.HasSuffix(mode, "invalid-size") {
+				if !errors.Is(err, cloud.ErrCloudCheckFailed) {
+					t.Fatalf("unexplained size mismatch: %v", err)
+				}
+				requireSyncText(t, b, p, body)
+				if requireSyncBaseline(t, b).ID != head.ID {
+					t.Fatal("invalid baseline advanced")
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -110,7 +132,7 @@ func TestLegacySyncAdvancedHead(t *testing.T) {
 			} else if len(result.HistoryPaths) > 0 || result.ConflictCount() != 0 {
 				t.Fatalf("false conflict: %+v", result)
 			}
-			if mode == "replace" {
+			if strings.HasSuffix(mode, "replace") {
 				requireSyncText(t, b, p, "later")
 			} else if _, err = os.Stat(b.absPath(p)); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("deletion not applied: %v", err)

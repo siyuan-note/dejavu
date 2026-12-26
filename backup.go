@@ -249,15 +249,23 @@ func (repo *Repo) uploadTagIndex(tag, id string, context map[string]interface{})
 		return
 	}
 	uploadFileCount, uploadChunkCount, uploadBytes = traffic.UploadFileCount, traffic.UploadChunkCount, traffic.UploadBytes
-	// 新备份和普通同步一样需要绑定旧文件版本。已上传的旧索引仍按原格式复用。
-	if readErr != nil && repo.isCloudSiYuan() {
+	// 复用已核实的云端索引。部分后端即使指定不覆盖也会写入，重传本地副本会抹掉摘要或校验清单。
+	switch {
+	case readErr != nil && repo.isCloudSiYuan():
 		err = repo.uploadNewSiYuanBackup(index, files, traffic, context)
-	} else if readErr != nil && traffic.hasLegacyFiles && len(index.FileVersionsMAC) == 0 {
+	case !repo.isCloudSiYuan() && traffic.hasLegacyFiles && (readErr != nil || len(stored.FileVersionsMAC) == 0):
 		snapshot := *index
+		if readErr == nil {
+			// 旧快照首次用于独立备份。只补充版本摘要，保留云端备注和原有清单引用。
+			if err = repo.checkCloudLease("before-backup-index-upgrade"); err != nil {
+				return
+			}
+			snapshot = *stored
+		}
 		snapshot.FileVersionsMAC = repo.fileVersionsMAC(index.ID, files)
 		eventbus.Publish(eventbus.EvtCloudBeforeUploadIndex, context, index.ID)
-		err = repo.uploadBackupMetadata("indexes/"+index.ID, &snapshot, traffic)
-	} else {
+		err = repo.uploadBackupMetadata("indexes/"+index.ID, &snapshot, traffic, readErr == nil)
+	case readErr != nil:
 		err = repo.uploadIndex(index, encoded, traffic, context)
 	}
 	if err != nil {
@@ -291,14 +299,14 @@ func (repo *Repo) uploadTagIndex(tag, id string, context map[string]interface{})
 	return
 }
 
-// 只为新备份生成云端副本，不改写本机快照或已有云端索引。同名对象必须与本次准备发布的内容一致。
-func (repo *Repo) uploadBackupMetadata(key string, value any, traffic *TrafficStat) error {
+// 只写入云端副本，不改写本机快照。同名对象必须与本次准备发布的内容一致。
+func (repo *Repo) uploadBackupMetadata(key string, value any, traffic *TrafficStat, overwrite bool) error {
 	raw, err := gulu.JSON.MarshalJSON(value)
 	if err != nil {
 		return err
 	}
 	data := repo.store.compressEncoder.EncodeAll(raw, nil)
-	return repo.uploadMetadata(key, data, traffic, nil)
+	return repo.writeMetadata(key, data, traffic, nil, overwrite)
 }
 
 // 官方云按索引里的校验清单保留仍在使用的分块。
@@ -307,11 +315,11 @@ func (repo *Repo) uploadNewSiYuanBackup(index *entity.Index, files []*entity.Fil
 	snapshot := *index
 	snapshot.CheckIndexID = check.ID
 	eventbus.Publish(eventbus.EvtCloudBeforeUploadCheckIndex, context)
-	if err := repo.uploadBackupMetadata("check/indexes/"+check.ID, check, traffic); err != nil {
+	if err := repo.uploadBackupMetadata("check/indexes/"+check.ID, check, traffic, false); err != nil {
 		return err
 	}
 	eventbus.Publish(eventbus.EvtCloudBeforeUploadIndex, context, index.ID)
-	return repo.uploadBackupMetadata("indexes/"+index.ID, &snapshot, traffic)
+	return repo.uploadBackupMetadata("indexes/"+index.ID, &snapshot, traffic, false)
 }
 
 func (repo *Repo) getCloudRepoStat() (repoSize int64, backupCount int, err error) {

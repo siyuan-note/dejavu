@@ -349,13 +349,14 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 		return
 	}
 	latestSyncFiles := cloudLatestFiles
+	var baselineSizeErr error
 	if latestSync.ID != cloudLatest.ID {
 		latestSyncFiles, err = repo.readSyncIndexFiles(latestSync)
-		err = conflicts.checkSize(latestSync, latestSyncFiles, err)
-		if err != nil {
+		if err != nil && latestSyncFiles == nil {
 			logging.LogErrorf("get latest sync files failed: %s", err)
 			return
 		}
+		baselineSizeErr = conflicts.checkSize(latestSync, latestSyncFiles, err)
 	} else if !sameSyncManifest(latestSync, cloudLatest) {
 		return cloud.ErrCloudCheckFailed
 	}
@@ -391,8 +392,16 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 	}
 	versionsList := classifySyncFileVersions(baseDownloadPaths.files, latestFiles, cloudMergeFiles)
 	var inherited map[string]bool
-	if latestSync.ID != "" && latestSync.ID != cloudLatest.ID && base.verifiedHead != syncHeadKey(latestSync) {
-		inherited, err = repo.legacyBaselineConflicts(latestSync, latestSyncFiles, versionsList, links, conflicts, trafficStat, context)
+	if baselineSizeErr != nil || latestSync.ID != "" && latestSync.ID != cloudLatest.ID && base.verifiedHead != syncHeadKey(latestSync) {
+		var pending []*entity.File
+		for _, v := range versionsList {
+			if v.Base == nil || v.Local == nil || v.LocalDelta.contentChanged() || !v.CloudDelta.contentChanged() ||
+				links.paths[v.Path] || conflicts[v.Path] != nil || v.Base.ID == v.Base.ContentID() {
+				continue
+			}
+			pending = append(pending, v.Base)
+		}
+		inherited, err = repo.legacyBaselineConflicts(latestSync, latestSyncFiles, pending, conflicts, baselineSizeErr, trafficStat, context)
 		if err != nil {
 			return err
 		}
@@ -1726,14 +1735,18 @@ type versionedIndexWriter interface {
 // 新索引和分块清单必须可读后才能发布引用。只有本次写入返回的强版本可用于条件回读。
 // 若存储不支持条件回读或没有返回版本，直接比对字节。零字节表示同名对象已存在，此时不能使用上传版本。
 func (repo *Repo) uploadMetadata(key string, encoded []byte, traffic *TrafficStat, existingIndex *entity.Index) error {
+	return repo.writeMetadata(key, encoded, traffic, existingIndex, false)
+}
+
+func (repo *Repo) writeMetadata(key string, encoded []byte, traffic *TrafficStat, existingIndex *entity.Index, overwrite bool) error {
 	writer, versioned := repo.cloud.(versionedIndexWriter)
 	var length int64
 	var tag string
 	var err error
 	if versioned {
-		length, tag, err = writer.UploadBytesWithVersion(key, encoded, false)
+		length, tag, err = writer.UploadBytesWithVersion(key, encoded, overwrite)
 	} else {
-		length, err = repo.cloud.UploadBytes(key, encoded, false)
+		length, err = repo.cloud.UploadBytes(key, encoded, overwrite)
 	}
 	if err != nil {
 		return err

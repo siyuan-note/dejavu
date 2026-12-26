@@ -134,10 +134,9 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 	if err != nil {
 		return
 	}
-	latestSyncFiles, err := repo.syncIndexFiles(latestSync)
-	if nil != err {
-		logging.LogErrorf("get latest sync files failed: %s", err)
-		return
+	latestSyncFiles, sizeErr := repo.readSyncIndexFiles(latestSync)
+	if sizeErr != nil && latestSyncFiles == nil {
+		return mergeResult, trafficStat, sizeErr
 	}
 	linked, err := repo.syncLinkedPaths(latestFiles, cloudLatestFiles, latestSyncFiles)
 	if err != nil {
@@ -198,6 +197,39 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 			mergeRemovesByID[localUpsert.ID] || mergeRemovesByPath[localUpsert.Path] {
 			mergeResult.Conflicts = append(mergeResult.Conflicts, localUpsert)
 			logging.LogInfof("sync download conflict [%s, %s, %s]", localUpsert.ID, localUpsert.Path, time.UnixMilli(localUpsert.Updated).Format("2006-01-02 15:04:05"))
+		}
+	}
+	// 旧同步点和本地快照共用的同名对象不会出现在 localUpserts 中。单向下载也要在覆盖前归档分歧。
+	if sizeErr != nil || latestSync.ID != "" && latestSync.ID != cloudLatest.ID && mergeResult.DataChanged() {
+		key, changed, sourceErr := repo.syncSourceStatus()
+		if sourceErr != nil {
+			return mergeResult, trafficStat, sourceErr
+		}
+		if sizeErr != nil || changed || key != syncHeadKey(latestSync) {
+			known := filesByPath(mergeResult.Conflicts)
+			var pending []*entity.File
+			for _, file := range latestFiles {
+				if (mergeUpsertsByPath[file.Path] || mergeRemovesByPath[file.Path]) && known[file.Path] == nil && file.ID != file.ContentID() {
+					pending = append(pending, file)
+				}
+			}
+			// 切换来源时不能用新仓库的对象证明旧基点，保守归档。
+			if changed {
+				if sizeErr != nil {
+					return mergeResult, trafficStat, sizeErr
+				}
+				mergeResult.Conflicts = append(mergeResult.Conflicts, pending...)
+			} else {
+				inherited, checkErr := repo.legacyBaselineConflicts(latestSync, latestSyncFiles, pending, nil, sizeErr, trafficStat, context)
+				if checkErr != nil {
+					return mergeResult, trafficStat, checkErr
+				}
+				for _, file := range pending {
+					if inherited[file.Path] {
+						mergeResult.Conflicts = append(mergeResult.Conflicts, file)
+					}
+				}
+			}
 		}
 	}
 	if len(localPathConflicts) > 0 {

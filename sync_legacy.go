@@ -4,6 +4,7 @@ import (
 	stdcontext "context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 
@@ -12,7 +13,7 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-// 仅双向同步能合并和归档分歧。按路径暂存云端原始记录，不能用相同的 ID 覆盖本地历史。
+// 按路径暂存云端原始记录，不能用相同的 ID 覆盖本地历史。
 type legacySyncConflicts map[string]*entity.File
 
 func isLegacySyncConflict(local, remote *entity.File) bool {
@@ -97,21 +98,13 @@ func (repo *Repo) putRecoveredFile(file *entity.File) error {
 
 // 旧客户端的同步点与本地快照可能指向同一份有分歧的旧对象。云端已改用其他 ID 或删除文件后，
 // 核对当前快照无法再发现这类分歧。只检查未经核实且合并时将丢弃本地内容的旧记录。
-func (repo *Repo) legacyBaselineConflicts(index *entity.Index, files []*entity.File, versions []*syncFileVersions, links syncLinkView,
-	current legacySyncConflicts, traffic *TrafficStat, context map[string]interface{}) (map[string]bool, error) {
-	var pending []*entity.File
-	for _, v := range versions {
-		if v.Base == nil || v.Local == nil || v.LocalDelta.contentChanged() || !v.CloudDelta.contentChanged() ||
-			links.paths[v.Path] || current[v.Path] != nil || v.Base.ID == v.Base.ContentID() {
-			continue
-		}
-		pending = append(pending, v.Base)
-	}
-	if len(pending) == 0 {
+func (repo *Repo) legacyBaselineConflicts(index *entity.Index, files, pending []*entity.File,
+	current legacySyncConflicts, sizeErr error, traffic *TrafficStat, context map[string]interface{}) (map[string]bool, error) {
+	if len(pending) == 0 && sizeErr == nil {
 		return nil, nil
 	}
 	conflicts := map[string]bool{}
-	if len(index.FileVersionsMAC) != 0 {
+	if sizeErr == nil && len(index.FileVersionsMAC) != 0 {
 		// 摘要不符时同名对象可能也已被替换，不能用它证明本地没有修改。
 		if repo.checkFileVersions(index, files, current) != nil {
 			for _, file := range pending {
@@ -124,7 +117,7 @@ func (repo *Repo) legacyBaselineConflicts(index *entity.Index, files []*entity.F
 	if check != nil && index.CheckIndexID != "" {
 		defer check.addTraffic(traffic)
 		chunks, err := check.load()
-		if err == nil {
+		if err == nil && sizeErr == nil {
 			for _, file := range pending {
 				if !slices.Equal(chunks[file.ID], file.Chunks) {
 					conflicts[file.Path] = true
@@ -133,8 +126,26 @@ func (repo *Repo) legacyBaselineConflicts(index *entity.Index, files []*entity.F
 			return conflicts, nil
 		}
 		// 旧同步点可能已被清理。缺少历史清单时继续核对仍在云端的旧对象。
-		if !errors.Is(err, cloud.ErrCloudObjectNotFound) {
+		if err != nil && !errors.Is(err, cloud.ErrCloudObjectNotFound) {
 			return nil, err
+		}
+	}
+	// 同秒旧 ID 不包含大小。仅在基点总大小不符时，额外核对所有未核实的旧对象，
+	// 且必须由原始云端版本完整解释差额，不能直接放宽索引校验。
+	var originals legacySyncConflicts
+	var atRisk map[string]*entity.File
+	if sizeErr != nil {
+		originals = legacySyncConflicts{}
+		maps.Copy(originals, current)
+		atRisk = filesByPath(pending)
+		pending = nil
+		for _, file := range files {
+			if remote := originals[file.Path]; remote != nil && remote.ID == file.ID {
+				continue
+			}
+			if file.ID != file.ContentID() {
+				pending = append(pending, file)
+			}
 		}
 	}
 	var mu sync.Mutex
@@ -152,6 +163,16 @@ func (repo *Repo) legacyBaselineConflicts(index *entity.Index, files []*entity.F
 			if err != nil && !errors.Is(err, cloud.ErrCloudObjectNotFound) {
 				return err
 			}
+			if sizeErr != nil {
+				if remote == nil || !equalSyncFileVersion(file, remote) && !isLegacySyncConflict(file, remote) {
+					return sizeErr
+				}
+				if check.hasManifest() {
+					if err = check.verify(remote, false); err != nil {
+						return err
+					}
+				}
+			}
 			mu.Lock()
 			defer mu.Unlock()
 			traffic.APIGet++
@@ -159,13 +180,27 @@ func (repo *Repo) legacyBaselineConflicts(index *entity.Index, files []*entity.F
 			if remote != nil {
 				traffic.DownloadFileCount++
 			}
-			if !equalFileContent(file, remote) {
+			if (sizeErr == nil || atRisk[file.Path] != nil) && !equalFileContent(file, remote) {
 				conflicts[file.Path] = true
+			}
+			if sizeErr != nil {
+				originals[file.Path] = remote
 			}
 			return nil
 		})
 	}
-	return conflicts, group.Wait()
+	if err := group.Wait(); err != nil {
+		return nil, err
+	}
+	if sizeErr != nil {
+		if err := originals.checkSize(index, files, sizeErr); err != nil {
+			return nil, err
+		}
+		if err := repo.checkFileVersions(index, files, originals); err != nil {
+			return nil, err
+		}
+	}
+	return conflicts, nil
 }
 
 func decideLegacySyncFile(v *syncFileVersions, original *entity.File) syncFileDecision {
