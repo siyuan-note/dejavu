@@ -403,7 +403,13 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 	byPath := filesByPath(cloudFiles)
 	legacyTimes := map[string]int64{}
 	for _, local := range links.unlinked(localFiles) {
-		recordLegacyDownloadTime(legacyTimes, local, byPath[local.Path])
+		remote := byPath[local.Path]
+		if remote != nil && local.ID == remote.ID && local.Updated != remote.Updated && equalSyncFileVersion(local, remote) {
+			// 保留本地时间，仅将即将上传的文件换用内容 ID，不改写其他快照引用的旧记录。
+			legacyTimes[local.ID] = local.Updated
+		} else {
+			recordLegacyDownloadTime(legacyTimes, local, remote)
+		}
 	}
 	if len(legacyTimes) != 0 {
 		latest, _, err = repo.adjustLegacyDownloadTimes(latest, localFiles, legacyTimes)
@@ -429,8 +435,15 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 
 	// 单向上传需要补齐目标分块；即使最新快照引用了分块，也以对象是否存在为准。
 	options.cloudFiles = cloudFiles
+	options.replacements = map[string]*entity.File{}
 	if err = repo.uploadSyncObjects(uploadFiles, trafficStat, context, options); err != nil {
 		return
+	}
+	if len(options.replacements) != 0 {
+		latest = reuseCloudFileVersions(latest, cloudLatest, options.replacements)
+		if err = repo.UpdateLatest(latest); err != nil {
+			return
+		}
 	}
 
 	// 更新云端索引信息

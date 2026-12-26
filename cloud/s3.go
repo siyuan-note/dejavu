@@ -31,6 +31,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/88250/gulu"
@@ -224,25 +225,60 @@ func (s3 *S3) GetSyncObjectSizes(ids []string) (map[string]int64, int) {
 }
 
 func (s3 *S3) GetSyncObjects(ids []string) (map[string]SyncObjectStat, int) {
-	return s3.lookupSyncObjects(ids, true)
+	return s3.lookupSyncObjects(ids, nil)
 }
 
 // ListSyncObjectVersions 只批量预取能确认的版本，未命中的键由调用方直接读取正文。
 // 零散记录不逐一发送 HEAD，也不能把列表中缺少的键当成不存在。
 func (s3 *S3) ListSyncObjectVersions(ids []string) (map[string]SyncObjectStat, int) {
+	stats, requests, _ := s3.LookupLegacyObjectVersions(ids, false, false)
+	return stats, requests
+}
+
+type s3VersionLookup struct {
+	root       map[string]SyncObjectStat
+	validators bool
+	fillGaps   bool
+	changed    atomic.Bool
+}
+
+// LookupLegacyObjectVersions 检查旧文件列表的一致性。仅核对整组摘要时为少数遗漏的键补查 HEAD。
+// 只有已从同一来源校验过正文时，才允许用不透明的强 ETag 确认版本未变。
+func (s3 *S3) LookupLegacyObjectVersions(ids []string, validators, fillGaps bool) (map[string]SyncObjectStat, int, error) {
 	if len(ids) < minimumRootListKeys {
-		return nil, 0
+		return nil, 0, nil
 	}
-	return s3.lookupSyncObjects(ids, false)
+	lookup := &s3VersionLookup{validators: validators, fillGaps: fillGaps}
+	stats, requests := s3.lookupSyncObjects(ids, lookup)
+	if lookup.changed.Load() {
+		return nil, requests, ErrCloudObjectChanged
+	}
+	// 列表仍有少量缺项时才补查。列举被拒绝或大量缺项时不批量追加 HEAD。
+	if gap := len(ids) - len(stats); fillGaps && gap > 0 && gap <= min(256, len(ids)/16) {
+		missing := make([]string, 0, gap)
+		for _, id := range ids {
+			if _, ok := stats[id]; !ok {
+				missing = append(missing, id)
+			}
+		}
+		keys, byKey := objectKeysByID(missing, "repo/objects/")
+		for key, stat := range s3.statObjects(keys) {
+			if stat.Size > 0 {
+				stats[byKey[key]] = stat
+			}
+		}
+		requests += len(keys)
+	}
+	return stats, requests, nil
 }
 
 const minimumRootListKeys = 16
 
-func (s3 *S3) lookupSyncObjects(ids []string, statMissing bool) (map[string]SyncObjectStat, int) {
+func (s3 *S3) lookupSyncObjects(ids []string, lookup *s3VersionLookup) (map[string]SyncObjectStat, int) {
 	const root = "repo/objects/"
 	keys, idsByKey := objectKeysByID(ids, root)
 	list := func(prefix string, count int) (map[string]SyncObjectStat, bool, int) {
-		return s3.listSyncObjects(prefix, idsByKey, count, prefix == root, !statMissing)
+		return s3.listSyncObjects(prefix, idsByKey, count, prefix == root, lookup)
 	}
 	found := make(map[string]SyncObjectStat)
 	requests := 0
@@ -250,14 +286,22 @@ func (s3 *S3) lookupSyncObjects(ids []string, statMissing bool) (map[string]Sync
 		var complete bool
 		found, complete, requests = list(root, len(keys))
 		// 预取失败直接由调用方读取记录，避免对不允许列举的服务再发起整批分片请求。
-		if complete || (!statMissing && len(found) == 0) {
+		if complete || (lookup != nil && len(found) == 0) {
 			return statsByObjectID(found, idsByKey), requests
+		}
+		if lookup != nil {
+			lookup.root = found
 		}
 		keys = slices.DeleteFunc(keys, func(key string) bool { return found[key].Size > 0 })
 	}
-	listed, unchecked, lists := statsByObjectListing(keys, s3.GetConcurrentReqs(), minimumListKeys, list)
+	minimum := minimumListKeys
+	if lookup != nil && lookup.fillGaps && len(keys) >= 256*minimumListKeys {
+		// 大批量通常已覆盖所有分片。根目录分页恰好停在分片末尾时也列完该分片，避免漏掉尾部几个键。
+		minimum = 1
+	}
+	listed, unchecked, lists := statsByObjectListing(keys, s3.GetConcurrentReqs(), minimum, list)
 	maps.Copy(found, listed)
-	if statMissing {
+	if lookup == nil {
 		maps.Copy(found, s3.statObjects(unchecked))
 		requests += len(unchecked)
 	}
@@ -450,8 +494,9 @@ func (s3 *S3) statFile(key string) (info *objectInfo, err error) {
 }
 
 // 目标密集时顺序翻页，避免按分片重复列举。稀疏请求或分页失败时，只对未核实的对象继续查询。
-func (s3 *S3) listSyncObjects(prefix string, idsByKey map[string]string, count int, root, versionsOnly bool) (stats map[string]SyncObjectStat, complete bool, requests int) {
+func (s3 *S3) listSyncObjects(prefix string, idsByKey map[string]string, count int, root bool, lookup *s3VersionLookup) (stats map[string]SyncObjectStat, complete bool, requests int) {
 	const pageSize = 1000
+	versionsOnly := lookup != nil
 	limit := int32(pageSize)
 	if root {
 		limit = int32(min(pageSize, max(64, count*4)))
@@ -460,6 +505,9 @@ func (s3 *S3) listSyncObjects(prefix string, idsByKey map[string]string, count i
 	input := &as3.ListObjectsInput{Bucket: &s3.Conf.S3.Bucket, Prefix: &prefix, MaxKeys: &limit}
 	svc := s3.getService()
 	for {
+		if versionsOnly && lookup.changed.Load() {
+			return
+		}
 		ctx, cancel := context.WithTimeout(s3.Context(), time.Duration(s3.S3.Timeout)*time.Second)
 		start := time.Now()
 		out, err := svc.ListObjects(ctx, input)
@@ -471,7 +519,14 @@ func (s3 *S3) listSyncObjects(prefix string, idsByKey map[string]string, count i
 		before := len(stats)
 		for _, item := range out.Contents {
 			key := aws.ToString(item.Key)
-			if _, duplicate := stats[key]; duplicate {
+			previous, duplicate := stats[key]
+			stat := SyncObjectStat{Size: aws.ToInt64(item.Size), ETag: aws.ToString(item.ETag)}
+			if versionsOnly && ((!root && stat.ConflictsWith(lookup.root[key])) || (duplicate && stat.ConflictsWith(previous))) {
+				// 分片会重复列到根目录已经命中的键，出现冲突就不能再使用这一轮的任何版本。
+				lookup.changed.Store(true)
+				return
+			}
+			if duplicate {
 				// 重复条目的版本可能不同，保留已确认的其他条目，对该键和未确认的键单独查询。
 				delete(stats, key)
 				return
@@ -480,14 +535,14 @@ func (s3 *S3) listSyncObjects(prefix string, idsByKey map[string]string, count i
 				return
 			}
 			if _, ok := idsByKey[key]; ok {
-				stats[key] = SyncObjectStat{Size: aws.ToInt64(item.Size), ETag: aws.ToString(item.ETag)}
+				stats[key] = stat
 			}
 		}
 		// 分片内可能再次列到根目录已确认的键，不能仅凭命中数判断已收齐整组旧文件。
 		if !*out.IsTruncated || (len(stats) == count && (root || !versionsOnly)) {
 			return stats, !*out.IsTruncated, requests
 		}
-		if versionsOnly && root && requests == 1 {
+		if versionsOnly && !lookup.validators && root && requests == 1 {
 			// 首屏没有可供核对的摘要时直接读正文，避免为不支持的服务额外扫描整个仓库。
 			usable := false
 			for _, stat := range stats {

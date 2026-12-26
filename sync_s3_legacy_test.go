@@ -97,6 +97,28 @@ func TestSyncLegacyS3ManualRoundTrip(t *testing.T) {
 	requireSyncText(t, b, "/change.txt", "one new file")
 	requireSyncText(t, b, "/doc000.txt", "old000")
 
+	// 自动同步复用本来源已核验的旧版本时，仍应为新快照生成可由其他设备独立核对的摘要。
+	indexSyncUploadFile(t, a, "/change.txt", "next edit", 5)
+	before = reads()
+	if _, _, err := a.Sync(nil); err != nil {
+		t.Fatal(err)
+	}
+	next, err := a.cloud.GetIndex(requireSyncBaseline(t, a).ID)
+	if err != nil || next.ID == head.ID || len(next.LegacyObjectsMAC) != sha256.Size || reads() != before {
+		t.Fatalf("lost proof or reread old records after automatic sync: %v %v", next, err)
+	}
+	head = next
+
+	// 同一轮补写不能重复 GET 已经确认缺失的记录。
+	record, _ := objectKey(files[0].ID)
+	backend.mu.Lock()
+	delete(backend.objects, "repo/"+record)
+	backend.mu.Unlock()
+	upload()
+	if n := reads() - before; n != 1 {
+		t.Fatalf("missing legacy file read %d times", n)
+	}
+
 	// 摘要和续传记录不能替代分块验证，也不能容许同一旧 ID 被其他内容替换。
 	chunk, _ := objectKey(files[0].Chunks[0])
 	backend.mu.Lock()
@@ -137,6 +159,63 @@ func encodeS3LegacyFile(t *testing.T, r *Repo, file *entity.File) []byte {
 	return data
 }
 
+func TestSyncLegacyS3MillisecondPrecision(t *testing.T) {
+	for _, tc := range []struct{ manual, proof bool }{{true, false}, {false, false}, {true, true}, {false, true}} {
+		t.Run(fmt.Sprintf("manual=%t/proof=%t", tc.manual, tc.proof), func(t *testing.T) {
+			backend, writer, reader := newSyncUploadS3Repos(t)
+			old := useLegacySyncUploadFile(t, writer, indexSyncUploadFile(t, writer, "/doc.txt", "same content", 2))
+			if _, err := writer.SyncUpload(nil); err != nil {
+				t.Fatal(err)
+			}
+			// 云端文件和本机内容完全相同，同一个旧 ID 的时间只差 123 毫秒。分别覆盖有无版本摘要的快照。
+			cloudFile := *old
+			cloudFile.Updated += 123
+			head := *requireSyncBaseline(t, writer)
+			head.FileVersionsMAC, head.LegacyObjectsMAC = nil, nil
+			if tc.proof {
+				all, err := writer.syncIndexFiles(&head)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i, file := range all {
+					if file.ID == old.ID {
+						all[i] = &cloudFile
+					}
+				}
+				head.FileVersionsMAC = writer.fileVersionsMAC(head.ID, all)
+			}
+			raw, err := json.Marshal(&head)
+			if err != nil {
+				t.Fatal(err)
+			}
+			key, _ := objectKey(old.ID)
+			encoded := encodeS3LegacyFile(t, writer, &cloudFile)
+			backend.mu.Lock()
+			backend.objects["repo/indexes/"+head.ID] = writer.store.compressEncoder.EncodeAll(raw, nil)
+			backend.objects["repo/"+key] = encoded
+			backend.mu.Unlock()
+			indexSyncUploadFile(t, writer, "/added.txt", "new", 5)
+			if tc.manual {
+				_, err = writer.SyncUpload(nil)
+			} else {
+				_, _, err = writer.Sync(nil)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			stored, err := writer.readLegacySyncFile(old.ID)
+			if err != nil || stored == nil || stored.ContentID() != cloudFile.ContentID() {
+				t.Fatalf("overwrote historical record: %v %v", stored, err)
+			}
+			if _, _, err = reader.SyncDownload(nil); err != nil {
+				t.Fatal(err)
+			}
+			requireSyncText(t, reader, "/doc.txt", "same content")
+			requireSyncText(t, reader, "/added.txt", "new")
+		})
+	}
+}
+
 func TestSyncLegacyS3Providers(t *testing.T) {
 	const count = 16
 	_, r, _ := newSyncUploadS3Repos(t)
@@ -156,12 +235,16 @@ func TestSyncLegacyS3Providers(t *testing.T) {
 	if len(proof) != sha256.Size {
 		t.Fatal("no proof for verified MD5 objects")
 	}
-	for _, mode := range []string{"md5", "weak", "multipart", "opaque", "unquoted", "absent", "constant", "partial", "denied", "old", "mismatch"} {
+	for _, mode := range []string{"md5", "weak", "multipart", "opaque", "opaque-distinct", "unquoted", "absent", "constant", "partial", "gap", "denied", "old", "mismatch", "changed"} {
 		t.Run(mode, func(t *testing.T) {
 			if err := r.ConfigureSyncSource(mode); err != nil {
 				t.Fatal(err)
 			}
+			var fixed atomic.Bool
 			tag := func(data []byte) string {
+				if fixed.Load() {
+					return "\"revision-" + verified[files[0].ID].ETag[1:]
+				}
 				sum := fmt.Sprintf("%x", md5.Sum(data))
 				switch mode {
 				case "weak":
@@ -170,6 +253,8 @@ func TestSyncLegacyS3Providers(t *testing.T) {
 					return "\"" + sum + "-2\""
 				case "opaque":
 					return "\"revision\""
+				case "opaque-distinct":
+					return "\"revision-" + sum + "\""
 				case "unquoted":
 					return sum
 				case "absent":
@@ -189,8 +274,17 @@ func TestSyncLegacyS3Providers(t *testing.T) {
 					}
 					w.Header().Set("Content-Type", "application/xml")
 					fmt.Fprint(w, "<ListBucketResult><IsTruncated>false</IsTruncated>")
+					listed := 0
 					for key, data := range objects {
-						fmt.Fprintf(w, "<Contents><Key>%s</Key><Size>%d</Size><ETag>%s</ETag></Contents>", key, len(data), tag(data))
+						etag := tag(data)
+						if mode == "changed" {
+							etag = "\"" + strings.Repeat("e", 32) + "\""
+						}
+						fmt.Fprintf(w, "<Contents><Key>%s</Key><Size>%d</Size><ETag>%s</ETag></Contents>", key, len(data), etag)
+						listed++
+						if mode == "gap" && listed == count-1 {
+							break
+						}
 						if mode == "partial" {
 							break
 						}
@@ -205,6 +299,7 @@ func TestSyncLegacyS3Providers(t *testing.T) {
 				}
 				data := objects[strings.TrimPrefix(req.URL.Path, "/bucket/")]
 				w.Header().Set("ETag", tag(data))
+				w.Header().Set("Content-Length", fmt.Sprint(len(data)))
 				_, _ = w.Write(data)
 			}))
 			defer server.Close()
@@ -217,20 +312,52 @@ func TestSyncLegacyS3Providers(t *testing.T) {
 				index.LegacyObjectsMAC = make([]byte, sha256.Size)
 			}
 			stat := &TrafficStat{s3Legacy: &s3LegacyVerification{manual: true}}
-			if err := r.verifyLegacySyncFiles(files, nil, stat, nil, nil, &index, nil); err != nil {
+			err := r.verifyLegacySyncFiles(files, nil, stat, nil, nil, &index, nil)
+			if mode == "changed" {
+				if !errors.Is(err, ErrCloudSyncChanged) {
+					t.Fatalf("accepted changed GET tag: %v", err)
+				}
+				return
+			}
+			if err != nil {
 				t.Fatal(err)
 			}
 			want := int32(count)
-			if mode == "md5" {
+			var wantHeads int32
+			if mode == "md5" || mode == "gap" {
 				want = 0
 			}
-			if gets.Load() != want || heads.Load() != 0 || stat.APIGet != int(want)+1 || (want > 0 && stat.DownloadBytes == 0) {
+			if mode == "gap" {
+				wantHeads = 1
+			}
+			if gets.Load() != want || heads.Load() != wantHeads || stat.APIGet != int(want+wantHeads)+1 || (want > 0 && stat.DownloadBytes == 0) {
 				t.Fatalf("GET=%d HEAD=%d traffic=%+v", gets.Load(), heads.Load(), stat)
 			}
 			switch mode {
-			case "weak", "multipart", "opaque", "unquoted", "absent", "constant":
+			case "weak", "multipart", "opaque", "opaque-distinct", "unquoted", "absent", "constant":
 				if len(r.legacyObjectsMAC(&index, files, stat.s3Legacy.versions, nil)) != 0 {
 					t.Fatal("published an unverified version")
+				}
+				// 旧客户端发布新快照。分段和不透明强版本可以按来源复验，弱标记、固定值不能复用。
+				gets.Store(0)
+				next := &entity.Index{ID: util.RandHash()}
+				stats := &TrafficStat{}
+				if err = r.verifyLegacySyncFiles(files, nil, stats, nil, nil, next, nil); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "multipart" || mode == "opaque-distinct" {
+					if gets.Load() != 0 || stats.APIGet != 1 {
+						t.Fatalf("reread unchanged versions: GET=%d requests=%d", gets.Load(), stats.APIGet)
+					}
+					if mode == "opaque-distinct" {
+						fixed.Store(true)
+						next.ID = util.RandHash()
+						if err = r.verifyLegacySyncFiles(files, nil, stats, nil, nil, next, nil); err != nil || gets.Load() != count {
+							t.Fatalf("reused a newly constant tag: GET=%d err=%v", gets.Load(), err)
+						}
+					}
+				} else if gets.Load() != count {
+					t.Fatalf("reused unreliable versions: GET=%d", gets.Load())
 				}
 			}
 		})

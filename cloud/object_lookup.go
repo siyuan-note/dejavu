@@ -16,6 +16,17 @@ type SyncObjectStat struct {
 	ETag string
 }
 
+// ConflictsWith 比较同一对象两次查询得到的长度和强版本。缺少信息和弱标记不能证明对象已改变。
+func (s SyncObjectStat) ConflictsWith(other SyncObjectStat) bool {
+	if s.Size > 0 && other.Size > 0 && s.Size != other.Size {
+		return true
+	}
+	strong := func(tag string) bool {
+		return len(tag) > 2 && tag[0] == '"' && tag[len(tag)-1] == '"'
+	}
+	return s.ETag != other.ETag && strong(s.ETag) && strong(other.ETag)
+}
+
 // MayHaveSyncChecksum 只用于筛选可能携带摘要的 ETag，不能代替密文校验。
 func MayHaveSyncChecksum(tag string) bool {
 	return (len(tag) == md5.Size*2+2 || len(tag) == sha256.Size*2+2) && tag[0] == '"' && tag[len(tag)-1] == '"'

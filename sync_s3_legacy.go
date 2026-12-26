@@ -9,10 +9,12 @@ import (
 	"github.com/siyuan-note/dejavu/entity"
 )
 
-// 仅在本轮持锁期间传递校验结果，不能用它证明旧文件引用的分块仍可恢复。
+// 仅在本轮持锁期间传递校验结果。自动同步可以把已认证的密文摘要绑定到新快照，
+// 但不能据此跳过上传核验，也不能用它证明旧文件引用的分块仍可恢复。
 type s3LegacyVerification struct {
 	manual, repairMissing bool
 	versions              map[string]legacyFileVersion
+	missing               map[string]bool
 }
 
 func (v *s3LegacyVerification) remember(id string, version legacyFileVersion) {
@@ -25,14 +27,41 @@ func (v *s3LegacyVerification) remember(id string, version legacyFileVersion) {
 func (repo *Repo) legacyVersion(content string, data downloadedObject) legacyFileVersion {
 	v := legacyFileVersion{Content: content, ETag: strongFileETag(data.etag)}
 	if repo.isCloudS3() {
-		// 不假设服务商的 ETag 是内容摘要。只有和实际密文一致的标记才能作为后续批量核对依据。
-		if matchesSyncChecksum(v.ETag, data.encoded) {
+		if v.ETag != "" {
 			v.Size = int64(len(data.encoded))
-		} else {
-			v.ETag = ""
+			// 分段上传和服务端加密的强 ETag 只能作为本机的版本标记，不能参与跨设备摘要。
+			if !matchesSyncChecksum(v.ETag, data.encoded) {
+				v.Validator, v.ETag = v.ETag, ""
+			}
 		}
 	}
 	return v
+}
+
+func (v legacyFileVersion) tag() string {
+	if v.ETag != "" {
+		return v.ETag
+	}
+	return v.Validator
+}
+
+// 一些服务会给不同对象返回同一个固定标记。只有观察到可区分的版本才复用不透明标记。
+func uniqueLegacyValidators(versions map[string]legacyFileVersion) map[string]bool {
+	var unique map[string]bool
+	for _, v := range versions {
+		if v.Validator == "" {
+			continue
+		}
+		if unique == nil {
+			unique = make(map[string]bool)
+		}
+		_, duplicate := unique[v.Validator]
+		unique[v.Validator] = !duplicate
+	}
+	if len(unique) < 2 {
+		return nil
+	}
+	return unique
 }
 
 // 用快照中的文件顺序将明文版本和 S3 密文摘要绑定。不同设备的相同记录可能使用不同的加密随机数。

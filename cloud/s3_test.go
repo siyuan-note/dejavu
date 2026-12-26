@@ -319,6 +319,7 @@ func TestS3LegacyObjectVersionsShortPages(t *testing.T) {
 	var calls atomic.Int32
 	var denied atomic.Bool
 	var opaque atomic.Bool
+	var inconsistent atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		calls.Add(1)
 		if req.Method != http.MethodGet {
@@ -338,6 +339,9 @@ func TestS3LegacyObjectVersionsShortPages(t *testing.T) {
 		fmt.Fprintf(w, "<ListBucketResult><IsTruncated>%t</IsTruncated>", end < len(ids))
 		for _, id := range ids[start:end] {
 			tag := id[8:]
+			if inconsistent.Load() && id == ids[0] && req.URL.Query().Get("prefix") == "repo/objects/00/" {
+				tag = strings.Repeat("f", 32)
+			}
 			if opaque.Load() {
 				tag = "opaque"
 			}
@@ -356,6 +360,11 @@ func TestS3LegacyObjectVersionsShortPages(t *testing.T) {
 	if versions, requests := s3.ListSyncObjectVersions(ids); len(versions) != len(ids) || requests != 4 || calls.Load() != 4 {
 		t.Fatalf("versions=%d requests=%d calls=%d", len(versions), requests, calls.Load())
 	}
+	inconsistent.Store(true)
+	if versions, _, err := s3.LookupLegacyObjectVersions(ids, false, true); !errors.Is(err, ErrCloudObjectChanged) || len(versions) != 0 {
+		t.Fatalf("accepted inconsistent root and shard: versions=%d err=%v", len(versions), err)
+	}
+	inconsistent.Store(false)
 	opaque.Store(true)
 	calls.Store(0)
 	if versions, requests := s3.ListSyncObjectVersions(ids); len(versions) != 0 || requests != 1 || calls.Load() != 1 {

@@ -643,6 +643,7 @@ func (repo *Repo) adjustLegacyDownloadTimes(index *entity.Index, files []*entity
 	}
 	next := *index
 	next.ID, next.CheckIndexID = util.RandHash(), ""
+	next.FileVersionsMAC, next.LegacyObjectsMAC = nil, nil
 	next.Files = append([]string(nil), index.Files...)
 	for i, id := range next.Files {
 		if replacement, ok := adjusted[id]; ok {
@@ -832,6 +833,7 @@ func reuseCloudFileVersions(index, cloudLatest *entity.Index, cloudFileVersions 
 	// 生成新索引以保留既有快照的文件引用。
 	next := *index
 	next.ID, next.CheckIndexID = util.RandHash(), ""
+	next.FileVersionsMAC, next.LegacyObjectsMAC = nil, nil
 	next.Files = ids
 	return &next
 }
@@ -2144,6 +2146,7 @@ func (repo *Repo) uploadSyncObjects(upserts []*entity.File, trafficStat *Traffic
 	var legacy s3LegacyVerification
 	var creates map[string][]string
 	official := repo.isCloudSiYuan()
+	bindTimestamp := !official && (options.existing == nil || options.backup)
 	checks.SetLimit(max(1, repo.cloud.GetConcurrentReqs()))
 	check := repo.newLegacyFileCheck(options.existing, false)
 	defer check.addTraffic(trafficStat)
@@ -2163,6 +2166,11 @@ func (repo *Repo) uploadSyncObjects(upserts []*entity.File, trafficStat *Traffic
 				}
 			}
 			if proof.versions[file.ID].Content == version {
+				continue
+			}
+			if proof.missing[file.ID] {
+				// 同一快照刚刚 GET 确认缺失，仍须通过下方的列表复核和条件创建。
+				files[i] = file
 				continue
 			}
 		}
@@ -2188,8 +2196,9 @@ func (repo *Repo) uploadSyncObjects(upserts []*entity.File, trafficStat *Traffic
 					creates[file.ID] = file.Chunks
 					mu.Unlock()
 				}
-			} else if !equalSyncFileVersion(file, remote) {
-				if replacements == nil || !isLegacySyncConflict(file, remote) || repo.deferredVersion(file) {
+			} else if same := equalSyncFileVersion(file, remote); !same || (bindTimestamp && file.Updated != remote.Updated) {
+				// 旧 ID 只区分秒，快照摘要包含毫秒。单向上传仅允许为内容完全相同的时间差异换用内容 ID。
+				if replacements == nil || (options.checkAll && !same) || !isLegacySyncConflict(file, remote) || repo.deferredVersion(file) {
 					return fmt.Errorf("%w [%s]", ErrCloudHistoryMismatch, file.ID)
 				}
 				mu.Lock()
@@ -2222,7 +2231,7 @@ func (repo *Repo) uploadSyncObjects(upserts []*entity.File, trafficStat *Traffic
 			return fmt.Errorf("%w: inconsistent retained snapshot for file %s", ErrCloudHistoryMismatch, id)
 		}
 	}
-	// 云端最新快照已不引用此 ID，只有旧快照仍需原对象。沿用合并结果，仅为新上传版本换用内容 ID。
+	// 保留当前和历史快照的原对象，仅为新上传版本换用内容 ID。
 	for i, remote := range historical {
 		if remote == nil {
 			continue
