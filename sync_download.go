@@ -195,7 +195,7 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 				return err
 			}
 			if remote == nil {
-				return fmt.Errorf("%w: missing cloud file %s", cloud.ErrCloudCheckFailed, file.ID)
+				return fmt.Errorf("%w: missing cloud file %s: %w", cloud.ErrCloudCheckFailed, file.ID, cloud.ErrCloudObjectNotFound)
 			}
 			if err = check.verify(remote, false); err != nil {
 				return err

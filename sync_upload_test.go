@@ -789,8 +789,9 @@ func TestSyncLegacyResumeAfterCancellation(t *testing.T) {
 	if err = b.cloud.RemoveObject(key); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = b.fetchSyncFiles(head, &TrafficStat{}, nil, nil); !errors.Is(err, cloud.ErrCloudCheckFailed) {
-		t.Fatal(err)
+	_, err = b.fetchSyncFiles(head, &TrafficStat{}, nil, nil)
+	if !errors.Is(err, cloud.ErrCloudCheckFailed) || !errors.Is(err, cloud.ErrCloudObjectNotFound) {
+		t.Fatalf("expected a missing cloud object during legacy verification, got %v", err)
 	}
 	if len(backend.reads) != 1 || backend.reads[0] != key || len(b.readLegacySyncFiles()) != 1 {
 		t.Fatalf("retry reused missing file or reread completed files: %v", backend.reads)
