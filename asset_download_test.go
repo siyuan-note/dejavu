@@ -537,14 +537,14 @@ func TestAssetDownloadsEmptyFile(t *testing.T) {
 }
 
 func TestAssetDownloadsSyncIgnore(t *testing.T) {
-	for _, scenario := range []string{"local", "cloud", "manual", "already-materialized", "missing-content"} {
+	for _, scenario := range []string{"local", "cloud", "manual", "cloud-full", "manual-full", "already-materialized", "missing-content"} {
 		t.Run(scenario, func(t *testing.T) {
 			base := t.TempDir()
 			remote := filepath.Join(base, "cloud")
 			full := newAssetTestRepo(t, base, remote, "full", false)
 			writeAssetTestFile(t, full, "/assets/ignored.bin", "ignored resource content", 80)
 			syncAssetTestRepo(t, full)
-			partial := newAssetTestRepo(t, base, remote, "partial", true)
+			partial := newAssetTestRepo(t, base, remote, "partial", !strings.HasSuffix(scenario, "-full"))
 			syncAssetTestRepo(t, partial)
 			file := assetTestFile(t, partial, "/assets/ignored.bin")
 			before, err := partial.Latest()
@@ -591,13 +591,32 @@ func TestAssetDownloadsSyncIgnore(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				if scenario == "manual" {
+				if strings.HasPrefix(scenario, "manual") {
+					head, readErr := partial.GetCloudLatest(nil)
+					if readErr != nil {
+						t.Fatal(readErr)
+					}
+					if preview, previewErr := partial.PreviewSyncSource(head, nil); previewErr != nil || preview.RemoveFiles != 1 {
+						t.Errorf("only the local document should be removed: %+v %v", preview, previewErr)
+					}
 					_, _, err = partial.SyncDownload(nil)
+					if _, statErr := os.Stat(partial.absPath("/local.txt")); !os.IsNotExist(statErr) {
+						t.Fatalf("manual download kept an unignored local document: %v", statErr)
+					}
 				} else {
 					_, _, err = partial.Sync(nil)
 				}
 				if err != nil {
 					t.Fatal(err)
+				}
+				applied, readErr := partial.Latest()
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				for _, id := range applied.Files {
+					if id == file.ID {
+						t.Error("ignored resource included in the applied snapshot")
+					}
 				}
 				partial.IgnoreLines = []string{"/assets/ignored.bin"}
 			}

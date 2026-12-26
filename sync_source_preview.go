@@ -49,7 +49,7 @@ func (repo *Repo) PreviewSyncSource(remote *entity.Index, context map[string]int
 		}
 	}
 	ret.RemoveFiles = len(removes)
-	if repo.usesAssetDownloads() {
+	if len(removes) > 0 {
 		matcher, matcherErr := repo.cloudAssetIgnoreMatcher(remoteFiles, context)
 		if matcherErr != nil {
 			return ret, matcherErr

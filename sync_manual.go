@@ -157,7 +157,8 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 		return
 	}
 	var ignoredAssets map[string]bool
-	if repo.usesAssetDownloads() {
+	// 全量和按需下载都保留云端新忽略的本地文件。预览与实际删除使用同一份规则。
+	if repo.usesAssetDownloads() || len(mergeResult.Removes) > 0 {
 		matcher, matcherErr := repo.cloudAssetIgnoreMatcher(cloudLatestFiles, context)
 		if matcherErr != nil {
 			return mergeResult, trafficStat, matcherErr
@@ -165,7 +166,11 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 		if ignoredAssets, err = repo.materializeIgnoredAssets(matcher, context); err != nil {
 			return
 		}
-		for _, file := range latestFiles {
+		candidates := mergeResult.Removes
+		if repo.usesAssetDownloads() {
+			candidates = latestFiles
+		}
+		for _, file := range candidates {
 			if matcher.MatchesPath(file.Path) {
 				ignoredAssets[file.Path] = true
 			}
@@ -276,7 +281,7 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 	}
 
 	// 处理合并
-	applied := repo.downloadPathIndex(downloadPaths, latestFiles, mergeResult)
+	applied := repo.appliedSyncIndex(downloadPaths, latestFiles, mergeResult, ignoredAssets, nil)
 	err = repo.mergeSync(mergeResult, localChanged, false, latest, cloudLatest, applied, nil, trafficStat, context, links, base, nil)
 	if nil != err {
 		logging.LogErrorf("merge sync failed: %s", err)

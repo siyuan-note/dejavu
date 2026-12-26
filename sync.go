@@ -598,11 +598,7 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 	}
 
 	// 处理合并
-	applied := repo.downloadPathIndex(downloadPaths, latestFiles, mergeResult)
-	if len(conflicts) != 0 {
-		// 同秒同大小时重新扫描可能复用旧记录，按本轮实际采用的文件生成独立快照。
-		applied = repo.newSyncMergeIndex(appliedSyncFiles(latestFiles, mergeResult))
-	}
+	applied := repo.appliedSyncIndex(downloadPaths, latestFiles, mergeResult, ignoredAssets, conflicts)
 	err = repo.mergeSync(mergeResult, localChanged, true, latest, cloudLatest, applied, originalCloudFiles, trafficStat, context, links, base, cloudFileVersions)
 	if nil != err {
 		logging.LogErrorf("merge sync failed: %s", err)
@@ -865,9 +861,6 @@ func reuseCloudFileVersions(index, cloudLatest *entity.Index, cloudFileVersions 
 func (repo *Repo) mergeSync(mergeResult *MergeResult, localChanged, needSyncCloud bool, latest, cloudLatest, applied *entity.Index, cloudFiles []*entity.File, trafficStat *TrafficStat, context map[string]interface{}, links syncLinkView, base cloudSyncBase, cloudFileVersions map[string]*entity.File) (err error) {
 	if applied != nil {
 		latest = applied
-		if err = repo.store.PutIndex(latest); err != nil {
-			return
-		}
 	} else if mergeResult.DataChanged() {
 		if localChanged || len(links.cloud) > 0 {
 			logging.LogInfof("creating merge index [%s]", latest.ID)

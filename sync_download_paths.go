@@ -247,12 +247,18 @@ func (plan downloadPathPlan) applyDownloadDiff(merge *MergeResult, localFiles []
 	return conflicts, nil
 }
 
-func (repo *Repo) downloadPathIndex(plan downloadPathPlan, localFiles []*entity.File, merge *MergeResult) *entity.Index {
-	if len(plan.targets) == 0 || !merge.DataChanged() {
+func (repo *Repo) appliedSyncIndex(plan downloadPathPlan, localFiles []*entity.File, merge *MergeResult,
+	ignored map[string]bool, conflicts legacySyncConflicts) *entity.Index {
+	if len(ignored) == 0 && len(conflicts) == 0 && (len(plan.targets) == 0 || !merge.DataChanged()) {
 		return nil
 	}
-	// 使用已落盘的对象固定本地索引，避免同大小、同时间的旧文件命中索引缓存。
-	return repo.newSyncMergeIndex(appliedSyncFiles(localFiles, merge))
+	// 使用实际采用的对象，避免同大小、同时间的旧文件命中索引缓存。
+	// 工作区仍保留刚被忽略的文件，按合并前的忽略规则重新扫描会将它们重新上传。
+	files := appliedSyncFiles(localFiles, merge)
+	for p := range ignored {
+		delete(files, p)
+	}
+	return repo.newSyncMergeIndex(files)
 }
 
 func (repo *Repo) archiveDiscardedDownloadPaths(files []*entity.File, merge *MergeResult, context map[string]interface{}) error {
