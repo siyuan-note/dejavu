@@ -173,6 +173,9 @@ func (repo *Repo) Sync(context map[string]interface{}) (mergeResult *MergeResult
 	defer repo.normalizeCheckoutError(&err)
 	lock.Lock()
 	defer lock.Unlock()
+	if prefetch, _ := context[syncPrefetchKey].(*syncPrefetch); prefetch != nil {
+		defer func() { prefetch.versions = nil }()
+	}
 	if read, _ := context[syncIndexReadKey].(*syncIndexRead); read != nil && read.repo == repo {
 		// 即使取消、换源或提前失败，后续调用也必须重新验证云端对象。
 		defer func() { read.repo = nil }()
@@ -556,7 +559,7 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 			return indexErr
 		}
 		if fresh.ID != latest.ID {
-			next := &MergeResult{Time: mergeResult.Time}
+			next := &MergeResult{Time: mergeResult.Time, RecoveredPublication: mergeResult.RecoveredPublication}
 			err = repo.sync0(context, base, cloudLatest, fresh, originalCloudFiles, conflicts, next, trafficStat, true)
 			*mergeResult = *next
 			return
@@ -802,34 +805,54 @@ func (repo *Repo) newSyncMergeIndex(files map[string]*entity.File) *entity.Index
 	return index
 }
 
+// 独立建库或单向下载后，文件版本完全相同时直接沿用已核对的云端快照。清单顺序可以不同。
+func sameSyncFileSet(local, remote []string) bool {
+	if len(local) != len(remote) || len(local) == 0 {
+		return false
+	}
+	for len(local) > 0 && local[0] == remote[0] {
+		local, remote = local[1:], remote[1:]
+	}
+	if len(local) == 0 {
+		return true
+	}
+	// 常见的单文件修改无需为整份清单分配映射。
+	if !slices.Contains(remote, local[0]) {
+		return false
+	}
+	ids := make(map[string]struct{}, len(local))
+	for _, id := range local {
+		ids[id] = struct{}{}
+	}
+	for _, id := range remote {
+		if _, ok := ids[id]; !ok {
+			return false
+		}
+		delete(ids, id)
+	}
+	return true
+}
+
 // 沿用云端等价文件的引用，避免重新上传对象，也无需改写工作区文件。
 func reuseCloudFileVersions(index, cloudLatest *entity.Index, cloudFileVersions map[string]*entity.File) *entity.Index {
-	if len(cloudFileVersions) == 0 || index.ID == cloudLatest.ID {
-		return index
-	}
-	var ids []string
-	for i, id := range index.Files {
-		if cloudFile := cloudFileVersions[id]; cloudFile != nil {
-			if ids == nil {
-				ids = slices.Clone(index.Files)
+	ids := index.Files
+	replaced := false
+	if len(cloudFileVersions) != 0 {
+		for i, id := range index.Files {
+			if cloudFile := cloudFileVersions[id]; cloudFile != nil {
+				if !replaced {
+					ids = slices.Clone(index.Files)
+					replaced = true
+				}
+				ids[i] = cloudFile.ID
 			}
-			ids[i] = cloudFile.ID
 		}
 	}
-	if ids == nil {
+	if index.Size == cloudLatest.Size && (replaced || index.ID != cloudLatest.ID) && sameSyncFileSet(ids, cloudLatest.Files) {
+		return cloudLatest
+	}
+	if !replaced {
 		return index
-	}
-	if len(ids) == len(cloudLatest.Files) {
-		localIDs := make(map[string]bool, len(ids))
-		for _, id := range ids {
-			localIDs[id] = true
-		}
-		for _, id := range cloudLatest.Files {
-			delete(localIDs, id)
-		}
-		if len(localIDs) == 0 {
-			return cloudLatest
-		}
 	}
 	// 生成新索引以保留既有快照的文件引用。
 	next := *index
@@ -865,6 +888,18 @@ func (repo *Repo) mergeSync(mergeResult *MergeResult, localChanged, needSyncClou
 			logSyncFiles("merge index add", diff.AddsLeft)
 			logSyncFiles("merge index update", diff.UpdatesLeft)
 
+			// 全量下载模式会重新扫描已落盘的云端文件，为旧记录生成内容 ID。
+			// 只有路径、毫秒时间、大小和分块全部吻合时才沿用已核对的云端版本，避免重复上传。
+			if trafficStat.hasLegacyFiles && len(trafficStat.legacyTimes) == 0 {
+				for _, file := range mergeResult.Upserts {
+					if id := file.ContentID(); id != file.ID {
+						if cloudFileVersions == nil {
+							cloudFileVersions = make(map[string]*entity.File)
+						}
+						cloudFileVersions[id] = file
+					}
+				}
+			}
 			latest = mergedLatest
 			mergeElapsed := time.Since(mergeStart)
 			mergeMemo := fmt.Sprintf("[Sync] Cloud sync merge, completed in %.2fs", mergeElapsed.Seconds())
@@ -880,7 +915,9 @@ func (repo *Repo) mergeSync(mergeResult *MergeResult, localChanged, needSyncClou
 			latest = cloudLatest
 		}
 	}
-	latest = reuseCloudFileVersions(latest, cloudLatest, cloudFileVersions)
+	if len(trafficStat.legacyTimes) == 0 {
+		latest = reuseCloudFileVersions(latest, cloudLatest, cloudFileVersions)
+	}
 	publish := cloudLatest.ID == "" || (localChanged && needSyncCloud && latest.ID != cloudLatest.ID)
 
 	// 合并索引必须在编辑保护内固定，上传期间的新输入留给下一轮快照。
@@ -889,6 +926,10 @@ func (repo *Repo) mergeSync(mergeResult *MergeResult, localChanged, needSyncClou
 	}
 	if mergeResult.DataChanged() && publish && cloudLatest.ID != "" {
 		// 保留已应用的云端合并基点，使发布被拒绝后的重试能区分同步结果和本地编辑。
+		// 其他设备可能在重试前推进并清理旧快照，先持久化索引再更新引用。
+		if err = repo.store.PutIndex(cloudLatest); err != nil {
+			return
+		}
 		if err = repo.updateLatestSyncSource(cloudLatest); err != nil {
 			return
 		}
@@ -1067,9 +1108,13 @@ func (repo *Repo) getSyncCloudFiles(cloudLatest *entity.Index, preview bool, con
 		if availableSize <= cloudLatest.Size || availableSize <= latest.Size {
 			return nil, trafficStat, ErrCloudStorageSizeExceeded
 		}
-		files, _, err = repo.downloadMissingSyncFiles(cloudLatest, traffic, check, context)
+		var downloaded map[string]legacyFileVersion
+		files, downloaded, err = repo.downloadMissingSyncFiles(cloudLatest, traffic, check, context)
 		if err != nil {
 			return
+		}
+		if !preview && context != nil && repo.syncSource != "" && len(downloaded) > 0 {
+			context[syncPrefetchKey] = &syncPrefetch{repo.Path, repo.syncSource, cloudLatest, downloaded}
 		}
 	} else if !preview {
 		return

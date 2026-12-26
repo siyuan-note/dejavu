@@ -155,6 +155,82 @@ func TestSyncReusesEquivalentCloudFileVersions(t *testing.T) {
 	}
 }
 
+func TestSyncConvergesWithoutRepublishing(t *testing.T) {
+	for _, mode := range []string{"identical", "on-demand", "download", "legacy"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			remote := filepath.Join(root, "cloud")
+			writer := newAssetTestRepo(t, root, remote, "writer", false)
+			reader := newAssetTestRepo(t, root, remote, "reader", mode == "on-demand")
+			if err := reader.ConfigureSyncSource("same-source"); err != nil {
+				t.Fatal(err)
+			}
+			counter := &countingLocalCloud{Local: reader.cloud.(*cloud.Local)}
+			reader.cloud = counter
+			if mode == "on-demand" {
+				syncAssetTestRepo(t, reader)
+			}
+			if mode != "identical" {
+				writeAssetTestFile(t, writer, "/assets/test.bin", "remote", 2)
+			}
+			if mode == "legacy" {
+				useLegacySyncUploadFile(t, writer, indexSyncUploadFile(t, writer, "/old.txt", "legacy", 3))
+			}
+			syncAssetTestRepo(t, writer)
+			head := requireSyncBaseline(t, writer)
+			syncOp := reader.Sync
+			if mode == "download" {
+				syncOp = reader.SyncDownload
+			}
+			_, traffic, err := syncOp(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if traffic.APIPut != 0 || requireSyncBaseline(t, reader).ID != head.ID {
+				t.Errorf("failed to adopt matching cloud snapshot: puts=%d", traffic.APIPut)
+			}
+			if verified, err := reader.SyncHeadVerified(head.ID); err != nil || !verified {
+				t.Errorf("synchronized head not verified: %v", err)
+			}
+			counter.lockUploads.Store(0)
+			counter.indexDownloads.Store(0)
+			syncAssetTestRepo(t, reader)
+			if locks, reads := counter.lockUploads.Load(), counter.indexDownloads.Load(); locks != 0 || reads != 1 {
+				t.Errorf("unchanged sync: lock writes=%d index reads=%d", locks, reads)
+			}
+			if mode == "on-demand" {
+				if _, err := reader.EnsureAsset("/assets/test.bin", nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode != "identical" {
+				requireSyncText(t, reader, "/assets/test.bin", "remote")
+			}
+			if mode == "legacy" {
+				requireSyncText(t, reader, "/old.txt", "legacy")
+			}
+		})
+	}
+}
+
+func TestSyncPreservesDownloadedLegacyIDsDuringMerge(t *testing.T) {
+	backend, writer, reader := newSyncUploadS3Repos(t)
+	syncAssetTestRepo(t, writer)
+	syncAssetTestRepo(t, reader)
+	legacy := useLegacySyncUploadFile(t, writer, indexSyncUploadFile(t, writer, "/old.txt", "legacy", 2))
+	syncAssetTestRepo(t, writer)
+	backend.requireUploads(t, legacy, 1, 1)
+	local := indexSyncUploadFile(t, reader, "/local.txt", "local", 3)
+	syncAssetTestRepo(t, reader)
+	if got := assetTestFile(t, reader, legacy.Path); got.ID != legacy.ID {
+		t.Fatalf("downloaded file reindexed as %s, expected %s", got.ID, legacy.ID)
+	}
+	backend.requireUploads(t, local, 1, 1)
+	syncAssetTestRepo(t, writer)
+	requireSyncText(t, writer, local.Path, "local")
+	requireSyncText(t, reader, legacy.Path, "legacy")
+}
+
 func TestSyncKeepsNewerMetadataForMatchingContent(t *testing.T) {
 	for _, onDemand := range []bool{false, true} {
 		t.Run(fmt.Sprintf("onDemand=%t", onDemand), func(t *testing.T) {

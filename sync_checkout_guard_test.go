@@ -63,6 +63,9 @@ func TestSyncCheckoutGuardRechecksEditsSavedDuringPreparation(t *testing.T) {
 	syncAssetTestRepo(t, target)
 	writeAssetTestFile(t, source, "/remote.txt", "remote update", 3)
 	syncAssetTestRepo(t, source)
+	if err := target.savePendingHistory(requireSyncBaseline(t, source).ID); err != nil {
+		t.Fatal(err)
+	}
 	prepared, completed := false, 0
 	target.SetCheckoutHooks(CheckoutHooks{Apply: func() error {
 		if !prepared {
@@ -71,8 +74,12 @@ func TestSyncCheckoutGuardRechecksEditsSavedDuringPreparation(t *testing.T) {
 		}
 		return nil
 	}, Applied: func() { completed++ }})
-	if _, _, err := target.Sync(nil); err != nil {
+	result, _, err := target.Sync(nil)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if !result.RecoveredPublication {
+		t.Fatal("rechecking saved edits lost the recovered publication notification")
 	}
 	if !prepared || completed == 0 {
 		t.Fatal("missing guarded application")

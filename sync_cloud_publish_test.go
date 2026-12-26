@@ -101,6 +101,10 @@ func TestSyncRejectsStaleSnapshotAndKeepsBothEdits(t *testing.T) {
 				if _, _, err := phone.Sync(nil); !errors.Is(err, ErrCloudSyncChanged) {
 					t.Fatalf("want retryable snapshot conflict, got %v", err)
 				}
+				// 其他设备已推进并清理云端旧快照。重试不能依赖从云端下载已应用的基点。
+				if err := backend.RemoveObject("indexes/" + string(oldRef)); err != nil {
+					t.Fatal(err)
+				}
 				if !advanced || !bytes.Equal(readRef(), desktopRef) || requireSyncBaseline(t, phone).ID != string(oldRef) {
 					t.Fatal("stale sync replaced the cloud head or lost the applied cloud sync point")
 				}

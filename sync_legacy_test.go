@@ -44,7 +44,7 @@ func timedLegacyFile(t *testing.T, r *Repo, path, body string, updated int64) *e
 func TestLegacySyncAdvancedHead(t *testing.T) {
 	for _, mode := range []string{"delete", "replace", "proof", "unchanged", "verified", "matching proof", "purged",
 		"manual-delete", "manual-replace", "different-size", "manual-size", "manual-verified", "manual-proof",
-		"invalid-size", "manual-invalid-size"} {
+		"manual-reindexed-delete", "manual-reindexed-replace", "invalid-size", "manual-invalid-size"} {
 		t.Run(mode, func(t *testing.T) {
 			backend, a, b := newSyncUploadS3Repos(t)
 			for _, r := range []*Repo{a, b} {
@@ -63,7 +63,12 @@ func TestLegacySyncAdvancedHead(t *testing.T) {
 			if unchanged {
 				body = "remote"
 			}
-			local := useLegacySyncUploadFile(t, b, indexSyncUploadFile(t, b, p, body, 2))
+			indexSyncUploadFile(t, b, p, body, 2)
+			modern, err := b.Latest()
+			if err != nil {
+				t.Fatal(err)
+			}
+			local := useLegacySyncUploadFile(t, b, assetTestFile(t, b, p))
 			if first.ID != local.ID || (first.Chunks[0] == local.Chunks[0]) != unchanged {
 				t.Fatal("unexpected legacy fixture")
 			}
@@ -95,6 +100,12 @@ func TestLegacySyncAdvancedHead(t *testing.T) {
 			syncAssetTestRepo(t, a)
 			if got, err := b.Index("normal scan", false, nil); err != nil || got.ID != head.ID {
 				t.Fatalf("unexpected rescan: %v %v", got, err)
+			}
+			if strings.Contains(mode, "reindexed") {
+				// 新版重建了相同正文和时间的内容 ID，旧同步点仍引用有分歧的旧 ID。
+				if err := b.UpdateLatest(modern); err != nil {
+					t.Fatal(err)
+				}
 			}
 			backend.mu.Lock()
 			if mode == "purged" {

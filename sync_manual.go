@@ -208,9 +208,16 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 		}
 		if sizeErr != nil || changed || key != syncHeadKey(latestSync) {
 			known := filesByPath(mergeResult.Conflicts)
-			var pending []*entity.File
+			atRisk := map[string]*entity.File{}
 			for _, file := range latestFiles {
-				if (mergeUpsertsByPath[file.Path] || mergeRemovesByPath[file.Path]) && known[file.Path] == nil && file.ID != file.ContentID() {
+				if (mergeUpsertsByPath[file.Path] || mergeRemovesByPath[file.Path]) && known[file.Path] == nil {
+					atRisk[file.Path] = file
+				}
+			}
+			// 本机可能已为相同内容重建内容 ID。核对旧同步点引用的对象，归档时仍使用当前本地文件。
+			var pending []*entity.File
+			for _, file := range latestSyncFiles {
+				if atRisk[file.Path] != nil && file.ID != file.ContentID() {
 					pending = append(pending, file)
 				}
 			}
@@ -219,7 +226,9 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 				if sizeErr != nil {
 					return mergeResult, trafficStat, sizeErr
 				}
-				mergeResult.Conflicts = append(mergeResult.Conflicts, pending...)
+				for _, file := range pending {
+					mergeResult.Conflicts = append(mergeResult.Conflicts, atRisk[file.Path])
+				}
 			} else {
 				inherited, checkErr := repo.legacyBaselineConflicts(latestSync, latestSyncFiles, pending, nil, sizeErr, trafficStat, context)
 				if checkErr != nil {
@@ -227,7 +236,7 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 				}
 				for _, file := range pending {
 					if inherited[file.Path] {
-						mergeResult.Conflicts = append(mergeResult.Conflicts, file)
+						mergeResult.Conflicts = append(mergeResult.Conflicts, atRisk[file.Path])
 					}
 				}
 			}
@@ -333,7 +342,12 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 	if err = checkSyncSourcePreview(context, latest.ID, cloudLatest.ID); err != nil {
 		return
 	}
-	recovered, err := repo.recoverCloudPublication(&base, cloudLatest, trafficStat, "", context)
+	// 上传新快照前补齐上次已发布但未写入历史的快照，否则主引用推进后将无法重试。
+	history, err := repo.pendingHistory()
+	if err != nil {
+		return
+	}
+	recovered, err := repo.recoverCloudPublication(&base, cloudLatest, trafficStat, history, context)
 	if err != nil {
 		return
 	}

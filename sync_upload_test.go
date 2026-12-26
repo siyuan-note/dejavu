@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/klauspost/compress/zstd"
@@ -828,6 +829,60 @@ func (c *interruptLegacyCloud) DownloadObject(key string) ([]byte, error) {
 		c.cancel()
 	}
 	return c.Cloud.DownloadObject(key)
+}
+
+type prefetchReadCounter struct {
+	cloud.Cloud
+	key   string
+	reads atomic.Int32
+}
+
+func (c *prefetchReadCounter) DownloadObject(key string) ([]byte, error) {
+	if key == c.key {
+		c.reads.Add(1)
+	}
+	return c.Cloud.DownloadObject(key)
+}
+
+func TestSyncReusesBootPrefetchOnlyForSameSourceAndHead(t *testing.T) {
+	for _, mode := range []string{"same", "advanced", "switched"} {
+		t.Run(mode, func(t *testing.T) {
+			_, writer, reader := newSyncUploadS3Repos(t)
+			if err := reader.ConfigureSyncSource("source"); err != nil {
+				t.Fatal(err)
+			}
+			legacy := useLegacySyncUploadFile(t, writer, indexSyncUploadFile(t, writer, "/old.txt", "old", 2))
+			syncAssetTestRepo(t, writer)
+			head := requireSyncBaseline(t, writer)
+			key, _ := objectKey(legacy.ID)
+			counter := &prefetchReadCounter{Cloud: reader.cloud, key: key}
+			reader.cloud = counter
+			ctx := map[string]interface{}{}
+			if _, _, err := reader.GetSyncCloudFilesWithTraffic(head, ctx); err != nil {
+				t.Fatal(err)
+			}
+			if counter.reads.Load() != 1 {
+				t.Fatal("missing legacy prefetch")
+			}
+			switch mode {
+			case "advanced":
+				indexSyncUploadFile(t, writer, "/other.txt", "other", 3)
+				syncAssetTestRepo(t, writer)
+			case "switched":
+				if err := reader.ConfigureSyncSource("other"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			counter.reads.Store(0)
+			if _, _, err := reader.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got := counter.reads.Load(); (got > 0) != (mode != "same") {
+				t.Fatalf("unexpected legacy record reads after prefetch: %d", got)
+			}
+			requireSyncText(t, reader, legacy.Path, "old")
+		})
+	}
 }
 
 func TestSyncLegacyResumeAfterCancellation(t *testing.T) {

@@ -155,6 +155,38 @@ func TestSyncRetriesUnpublishedHistory(t *testing.T) {
 	}
 }
 
+func TestSyncUploadRecoversHistoryBeforePublishingNextEdit(t *testing.T) {
+	var reject atomic.Bool
+	reject.Store(true)
+	r, _ := newInterceptedWebDAVRepo(t, func(w http.ResponseWriter, req *http.Request) bool {
+		if req.Method == http.MethodPut && strings.HasSuffix(req.URL.Path, "/indexes-v2.json") && reject.Load() {
+			http.Error(w, "transient", http.StatusServiceUnavailable)
+			return true
+		}
+		return false
+	})
+	indexSyncUploadFile(t, r, "/doc.txt", "first", 2)
+	if _, err := r.SyncUpload(nil); err == nil {
+		t.Fatal("expected transient history write error")
+	}
+	first, err := r.pendingHistory()
+	if err != nil || first == "" {
+		t.Fatalf("missing history retry: %v", err)
+	}
+	reject.Store(false)
+	indexSyncUploadFile(t, r, "/doc.txt", "second", 3)
+	if _, err = r.SyncUpload(nil); err != nil {
+		t.Fatal(err)
+	}
+	logs, _, total, err := r.GetCloudRepoLogs(1)
+	if err != nil || total != 2 || len(logs) != 2 || logs[1].ID != first {
+		t.Fatalf("previously published snapshot missing from history: total=%d err=%v", total, err)
+	}
+	if pending, err := r.pendingHistory(); err != nil || pending != "" {
+		t.Fatalf("uncleared retry: %s %v", pending, err)
+	}
+}
+
 func TestSyncSkipsSupersededHistoryRetry(t *testing.T) {
 	var puts atomic.Int32
 	repo, _ := newInterceptedWebDAVRepo(t, func(_ http.ResponseWriter, req *http.Request) bool {

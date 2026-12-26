@@ -103,6 +103,15 @@ func (repo *Repo) downloadMissingSyncFiles(index *entity.Index, traffic *Traffic
 	return files, stat.CloudFileVersions, nil
 }
 
+const syncPrefetchKey = "dejavuSyncPrefetch"
+
+// 启动预取与后台同步之间会重新打开仓库。只在紧接着的一轮同步中复用直接从云端读取的旧文件记录。
+type syncPrefetch struct {
+	path, source string
+	head         *entity.Index
+	versions     map[string]legacyFileVersion
+}
+
 func (repo *Repo) fetchSyncFiles(index *entity.Index, traffic *TrafficStat, context map[string]interface{}, conflicts legacySyncConflicts) ([]*entity.File, error) {
 	check := repo.newLegacyFileCheck(index, false)
 	defer check.addTraffic(traffic)
@@ -123,6 +132,13 @@ func (repo *Repo) fetchSyncFiles(index *entity.Index, traffic *TrafficStat, cont
 		return nil, cloud.ErrCloudCheckFailed
 	}
 
+	// 锁内重新读取的来源、快照及清单必须仍然一致。以本轮新下载的记录为准，后续仍核对内容和云端摘要。
+	if prefetch, _ := context[syncPrefetchKey].(*syncPrefetch); prefetch != nil && len(prefetch.versions) > 0 &&
+		prefetch.path == repo.Path && prefetch.source == repo.syncSource &&
+		syncHeadKey(prefetch.head) == syncHeadKey(index) && sameSyncManifest(prefetch.head, index) {
+		maps.Copy(prefetch.versions, downloaded)
+		downloaded = prefetch.versions
+	}
 	if err = repo.verifyLegacySyncFiles(files, downloaded, traffic, context, conflicts, index, check); err != nil {
 		return nil, err
 	}

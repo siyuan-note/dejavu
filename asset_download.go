@@ -883,7 +883,9 @@ func (repo *Repo) finishAssetSync(merge *MergeResult, localChanged, publish bool
 			target = repo.newSyncMergeIndex(logical)
 		}
 	}
-	target = reuseCloudFileVersions(target, cloudLatest, cloudFileVersions)
+	if len(traffic.legacyTimes) == 0 {
+		target = reuseCloudFileVersions(target, cloudLatest, cloudFileVersions)
+	}
 	pending := &assetApply{Source: repo.syncSource, Index: target, Base: cloudLatest,
 		Deferred: map[string]*entity.File{}, Before: map[string]*entity.File{}}
 	for p, f := range logical {
@@ -934,7 +936,7 @@ func (repo *Repo) finishAssetSync(merge *MergeResult, localChanged, publish bool
 		if err = repo.updateCloudIndexes(target, traffic, context, links, base); err != nil {
 			return err
 		}
-	} else if err = repo.updateLatestSyncSource(target); err != nil {
+	} else if err = repo.updateVerifiedSyncSource(target, cloudLatest); err != nil {
 		return err
 	}
 	if !repo.assetDownloads.onDemand {
