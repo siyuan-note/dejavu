@@ -339,6 +339,55 @@ func TestPurgeChecksLocallyUploadedBackupBeforeFirstCleanup(t *testing.T) {
 	}
 }
 
+func TestNewBackupPreservesLegacyVersion(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "cloud")
+	a, b, c := newAssetTestRepo(t, root, dir, "a", false), newAssetTestRepo(t, root, dir, "b", false), newAssetTestRepo(t, root, dir, "c", false)
+	first := useLegacySyncUploadFile(t, a, indexSyncUploadFile(t, a, "/doc.txt", "before", 2))
+	h, err := a.Latest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = a.AddTag(h.ID, "keep"); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, _, _, err = a.UploadTagIndex("keep", h.ID, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, saved, err := a.downloadCloudIndex(h.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(saved.FileVersionsMAC) == 0 {
+		t.Error("missing backup proof")
+	}
+	if local, err := a.Latest(); err != nil || len(local.FileVersionsMAC) != 0 {
+		t.Fatalf("changed local snapshot: %v %v", local, err)
+	}
+	other := useLegacySyncUploadFile(t, b, indexSyncUploadFile(t, b, "/doc.txt", "second", 2))
+	if first.ID != other.ID || first.Chunks[0] == other.Chunks[0] {
+		t.Fatal("unexpected legacy fixture")
+	}
+	for _, id := range []string{other.Chunks[0], other.ID} {
+		key, _ := objectKey(id)
+		if _, err = b.cloud.UploadObject(key, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, _, err = c.DownloadIndex(h.ID, nil); !errors.Is(err, ErrCloudHistoryMismatch) {
+		t.Errorf("unexpected restore result: %v", err)
+	}
+	if _, err = c.PurgeCloud(); !errors.Is(err, ErrCloudHistoryMismatch) {
+		t.Errorf("unexpected purge result: %v", err)
+	}
+	key, _ := objectKey(first.Chunks[0])
+	if _, err = c.cloud.DownloadObject(key); err != nil {
+		t.Fatalf("original chunk lost: %v", err)
+	}
+}
+
 func TestNewSiYuanBackupIncludesCheckIndex(t *testing.T) {
 	repo, _, backend := newUploadTagIndexTestRepo(t)
 	writeAssetTestFile(t, repo, "/added.txt", "unsynced", 32)

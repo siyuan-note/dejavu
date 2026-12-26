@@ -211,12 +211,12 @@ func (repo *Repo) Sync(context map[string]interface{}) (mergeResult *MergeResult
 		trafficStat.DownloadFileCount++
 		trafficStat.DownloadBytes += length
 		trafficStat.APIGet++
-		var verified bool
-		verified, err = repo.checkSyncSource(cloudLatest)
+		var verified string
+		verified, err = repo.checkedSyncSourceKey(cloudLatest)
 		if err != nil {
 			return
 		}
-		if cloudLatest.ID == latest.ID && verified {
+		if cloudLatest.ID == latest.ID && verified == syncHeadKey(cloudLatest) {
 			// 数据一致时不获取云端锁，减少无变更同步的远程请求。
 			if repo.assetDownloads != nil && !repo.assetDownloads.onDemand {
 				err = repo.ensureAllAssets(context)
@@ -267,7 +267,7 @@ func (repo *Repo) sync(context map[string]interface{}, pendingHistory string) (m
 	trafficStat.DownloadFileCount++
 	trafficStat.DownloadBytes += length
 	trafficStat.APIGet++
-	verified, err := repo.checkSyncSource(cloudLatest)
+	base.verifiedHead, err = repo.checkedSyncSourceKey(cloudLatest)
 	if err != nil {
 		return
 	}
@@ -276,7 +276,7 @@ func (repo *Repo) sync(context map[string]interface{}, pendingHistory string) (m
 	}
 
 	if cloudLatest.ID == latest.ID {
-		if !verified {
+		if base.verifiedHead != syncHeadKey(cloudLatest) {
 			conflicts := legacySyncConflicts{}
 			files, fetchErr := repo.fetchSyncFiles(cloudLatest, trafficStat, context, conflicts)
 			if fetchErr != nil {
@@ -382,14 +382,21 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 	if err = baseDownloadPaths.checkLocalTargets(latestFiles, links); err != nil {
 		return err
 	}
-	cloudLatestFiles, latestSyncFiles = downloadPaths.files, baseDownloadPaths.files
+	cloudLatestFiles = downloadPaths.files
 
 	cloudMergeFiles := cloudLatestFiles
 	if "" == cloudLatest.ID {
 		// 云端仓库尚未初始化时使用当前本地版本，避免将缺失的云端 latest 误判为云端删除。
 		cloudMergeFiles = latestFiles
 	}
-	versionsList := classifySyncFileVersions(latestSyncFiles, latestFiles, cloudMergeFiles)
+	versionsList := classifySyncFileVersions(baseDownloadPaths.files, latestFiles, cloudMergeFiles)
+	var inherited map[string]bool
+	if latestSync.ID != "" && latestSync.ID != cloudLatest.ID && base.verifiedHead != syncHeadKey(latestSync) {
+		inherited, err = repo.legacyBaselineConflicts(latestSync, latestSyncFiles, versionsList, links, conflicts, trafficStat, context)
+		if err != nil {
+			return err
+		}
+	}
 	logSyncDiff(versionsList)
 	localChanged := len(conflicts) != 0
 	var historyFiles []*entity.File
@@ -411,6 +418,12 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 		decision := decideSyncFile(versions)
 		if original := conflicts[versions.Path]; original != nil {
 			decision = decideLegacySyncFile(versions, original)
+		} else if inherited[versions.Path] {
+			// 沿用云端已推进的版本，在覆盖或删除前归档本机分歧，避免把碰撞的旧 ID 再发布到云端。
+			decision = syncFileDecision{Winner: syncFileWinnerCloud, HistoryFile: versions.Local, ConflictType: ConflictTypeLocalUpsertCloudUpsert}
+			if versions.Cloud == nil {
+				decision.ConflictType = ConflictTypeLocalUpsertCloudRemove
+			}
 		} else if ConflictTypeLocalUpsertCloudUpsert == decision.ConflictType &&
 			repo.onlyLocalFoldChanged(versions.Local, versions.Base) {
 			// 本地仅变更了折叠属性，使用云端内容进行合并

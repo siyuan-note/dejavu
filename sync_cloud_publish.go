@@ -37,8 +37,9 @@ type cloudSyncSequence struct {
 }
 
 type cloudSyncBase struct {
-	ref      cloudSyncRef
-	sequence cloudSyncSequence
+	ref          cloudSyncRef
+	sequence     cloudSyncSequence
+	verifiedHead string
 }
 
 type conditionalCloudRef interface {
@@ -61,7 +62,9 @@ func (repo *Repo) readCloudSyncRef(context map[string]interface{}, versioned boo
 	}
 	eventbus.Publish(eventbus.EvtCloudBeforeDownloadRef, context, cloudLatestRef)
 	var data []byte
-	if backend, ok := repo.cloud.(conditionalCloudReader); versioned && ok {
+	if dav, ok := repo.cloud.(*cloud.WebDAV); versioned && ok {
+		data, ref.etag, err = dav.DownloadSyncRef(cloudLatestRef)
+	} else if backend, ok := repo.cloud.(conditionalCloudReader); versioned && ok {
 		data, ref.etag, _, err = backend.DownloadObjectIfChanged(cloudLatestRef, "")
 	} else {
 		data, err = repo.cloud.DownloadObject(cloudLatestRef)

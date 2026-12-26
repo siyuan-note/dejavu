@@ -249,9 +249,14 @@ func (repo *Repo) uploadTagIndex(tag, id string, context map[string]interface{})
 		return
 	}
 	uploadFileCount, uploadChunkCount, uploadBytes = traffic.UploadFileCount, traffic.UploadChunkCount, traffic.UploadBytes
-	// 直接备份尚未同步的快照时，官方云也需要对应的分块清单。已上传的旧索引仍按原格式复用。
+	// 新备份和普通同步一样需要绑定旧文件版本。已上传的旧索引仍按原格式复用。
 	if readErr != nil && repo.isCloudSiYuan() {
 		err = repo.uploadNewSiYuanBackup(index, files, traffic, context)
+	} else if readErr != nil && traffic.hasLegacyFiles && len(index.FileVersionsMAC) == 0 {
+		snapshot := *index
+		snapshot.FileVersionsMAC = repo.fileVersionsMAC(index.ID, files)
+		eventbus.Publish(eventbus.EvtCloudBeforeUploadIndex, context, index.ID)
+		err = repo.uploadBackupMetadata("indexes/"+index.ID, &snapshot, traffic)
 	} else {
 		err = repo.uploadIndex(index, encoded, traffic, context)
 	}
@@ -286,25 +291,27 @@ func (repo *Repo) uploadTagIndex(tag, id string, context map[string]interface{})
 	return
 }
 
-// 官方云按索引里的校验清单保留仍在使用的分块。只为新备份生成云端副本，不改写本机快照或已有云端索引。
+// 只为新备份生成云端副本，不改写本机快照或已有云端索引。同名对象必须与本次准备发布的内容一致。
+func (repo *Repo) uploadBackupMetadata(key string, value any, traffic *TrafficStat) error {
+	raw, err := gulu.JSON.MarshalJSON(value)
+	if err != nil {
+		return err
+	}
+	data := repo.store.compressEncoder.EncodeAll(raw, nil)
+	return repo.uploadMetadata(key, data, traffic, nil)
+}
+
+// 官方云按索引里的校验清单保留仍在使用的分块。
 func (repo *Repo) uploadNewSiYuanBackup(index *entity.Index, files []*entity.File, traffic *TrafficStat, context map[string]interface{}) error {
 	check := newCloudCheckIndex(index.ID, files)
 	snapshot := *index
 	snapshot.CheckIndexID = check.ID
-	put := func(key string, value any) error {
-		raw, err := gulu.JSON.MarshalJSON(value)
-		if err != nil {
-			return err
-		}
-		data := repo.store.compressEncoder.EncodeAll(raw, nil)
-		return repo.uploadMetadata(key, data, traffic, nil)
-	}
 	eventbus.Publish(eventbus.EvtCloudBeforeUploadCheckIndex, context)
-	if err := put("check/indexes/"+check.ID, check); err != nil {
+	if err := repo.uploadBackupMetadata("check/indexes/"+check.ID, check, traffic); err != nil {
 		return err
 	}
 	eventbus.Publish(eventbus.EvtCloudBeforeUploadIndex, context, index.ID)
-	return put("indexes/"+index.ID, &snapshot)
+	return repo.uploadBackupMetadata("indexes/"+index.ID, &snapshot, traffic)
 }
 
 func (repo *Repo) getCloudRepoStat() (repoSize int64, backupCount int, err error) {

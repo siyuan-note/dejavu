@@ -215,15 +215,15 @@ func (repo *Repo) SyncHeadVerified(id string) (bool, error) {
 	return history == "" && err == nil, err
 }
 
-func (repo *Repo) checkSyncSource(index *entity.Index) (bool, error) {
+func (repo *Repo) checkedSyncSourceKey(index *entity.Index) (string, error) {
 	key, changed, err := repo.syncSourceStatus()
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	if changed && index.ID != "" {
-		return false, ErrSyncSourceChanged
+		return "", ErrSyncSourceChanged
 	}
-	return key != "" && key == syncHeadKey(index), nil
+	return key, nil
 }
 
 func checkSyncSourcePreview(context map[string]interface{}, localID, cloudID string) error {

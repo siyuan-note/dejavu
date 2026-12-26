@@ -530,6 +530,117 @@ func TestPurgeRejectsUntaggedS3Metadata(t *testing.T) {
 	}
 }
 
+func TestWebDAVSyncRefVerification(t *testing.T) {
+	for _, mode := range []string{"tag", "range", "conditional", "stale first", "stale all", "unsupported If-Match", "unsupported range", "stale missing"} {
+		t.Run(mode, func(t *testing.T) {
+			var requests atomic.Int32
+			id := strings.Repeat("a", 40)
+			r, remote := newInterceptedWebDAVRepo(t, func(w http.ResponseWriter, q *http.Request) bool {
+				if !strings.HasSuffix(q.URL.Path, "/refs/latest") {
+					return false
+				}
+				requests.Add(1)
+				if q.Method != http.MethodGet || mode == "tag" {
+					return false
+				}
+				if tag := q.Header.Get("If-None-Match"); tag != "" && mode != "stale all" {
+					w.WriteHeader(http.StatusNotModified)
+					return true
+				}
+				match := q.Header.Get("If-Match") != ""
+				if mode == "stale missing" {
+					w.WriteHeader(http.StatusNotFound)
+					return true
+				}
+				if mode == "unsupported range" && q.Header.Get("Range") != "" {
+					w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+					return true
+				}
+				if mode == "unsupported If-Match" && match {
+					w.WriteHeader(http.StatusNotImplemented)
+					return true
+				}
+				if mode == "stale all" || mode == "stale first" && match {
+					_, _ = io.WriteString(w, strings.Repeat("b", 40))
+					return true
+				}
+				if q.Header.Get("If-Range") != "" && q.Header.Get("Range") != "" && mode == "range" {
+					w.Header().Set("Content-Range", "bytes 0-39/40")
+					w.WriteHeader(http.StatusPartialContent)
+				}
+				_, _ = io.WriteString(w, id)
+				return true
+			})
+			if err := os.MkdirAll(filepath.Join(remote, "refs"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(remote, "refs", "latest"), []byte(id), 0644); err != nil {
+				t.Fatal(err)
+			}
+			ref, err := r.readCloudSyncRef(nil, true)
+			if strings.HasPrefix(mode, "stale") {
+				if !errors.Is(err, cloud.ErrCloudObjectChanged) {
+					t.Fatalf("stale ref: %+v %v", ref, err)
+				}
+			} else if err != nil || ref.id != id || ref.etag == "" {
+				t.Fatalf("ref: %+v %v", ref, err)
+			}
+			if mode == "tag" || mode == "range" {
+				// 首次请求包含客户端的认证协商。复用连接时和原来的普通条件读取对比。
+				first := requests.Swap(0)
+				if _, _, _, err = r.cloud.(*cloud.WebDAV).DownloadObjectIfChanged(cloudLatestRef, ""); err != nil {
+					t.Fatal(err)
+				}
+				regular := requests.Swap(0)
+				if _, err = r.readCloudSyncRef(nil, true); err != nil {
+					t.Fatal(err)
+				}
+				if regular != 3 || requests.Load() != regular || first > regular+1 {
+					t.Fatalf("requests: cold %d regular %d verified %d", first, regular, requests.Load())
+				}
+			}
+		})
+	}
+}
+
+func TestWebDAVSyncRejectsUntaggedStaleRef(t *testing.T) {
+	var ready, seen atomic.Bool
+	var old string
+	r, remote := newInterceptedWebDAVRepo(t, func(w http.ResponseWriter, q *http.Request) bool {
+		if ready.Load() && q.Method == http.MethodGet && strings.HasSuffix(q.URL.Path, "/refs/latest") {
+			if q.Header.Get("If-Match") != "" {
+				seen.Store(true)
+			}
+			_, _ = io.WriteString(w, old)
+			return true
+		}
+		return false
+	})
+	if err := r.ConfigureSyncSource("same"); err != nil {
+		t.Fatal(err)
+	}
+	syncAssetTestRepo(t, r)
+	old = requireSyncBaseline(t, r).ID
+	const p = "/live.txt"
+	writeAssetTestFile(t, r, p, "keep", 3)
+	syncAssetTestRepo(t, r)
+	now := requireSyncBaseline(t, r).ID
+	if old == now {
+		t.Fatal("expected different heads")
+	}
+	ready.Store(true)
+	_, _, err := r.Sync(nil)
+	ready.Store(false)
+	if !seen.Load() || !errors.Is(err, cloud.ErrCloudObjectChanged) && !errors.Is(err, ErrCloudSyncChanged) {
+		t.Errorf("unguarded ref: %v", err)
+	}
+	actual, err := os.ReadFile(filepath.Join(remote, "refs", "latest"))
+	if err != nil || string(actual) != now || requireSyncBaseline(t, r).ID != now {
+		t.Errorf("reference changed: %q %v", actual, err)
+	}
+	requireSyncText(t, r, p, "keep")
+}
+
 func TestPurgeRejectsStaleWebDAVResponse(t *testing.T) {
 	for _, etag := range []string{`"stale"`, ""} {
 		t.Run("etag="+etag, func(t *testing.T) {

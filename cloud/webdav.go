@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"net/http"
@@ -126,7 +127,8 @@ func (webdav *WebDAV) UploadObject(filePath string, overwrite bool) (length int6
 type webDAVResponseKey struct{}
 
 type webDAVResponse struct {
-	etag string
+	etag   string
+	status int
 }
 
 // ObserveWebDAVResponse 由 WebDAV 的 HTTP 传输层在返回响应前调用。不支持观察响应头时仍能通过回读核验。
@@ -136,6 +138,7 @@ func ObserveWebDAVResponse(req *http.Request, resp *http.Response) {
 	}
 	if result, ok := req.Context().Value(webDAVResponseKey{}).(*webDAVResponse); ok {
 		result.etag = resp.Header.Get("ETag")
+		result.status = resp.StatusCode
 	}
 }
 
@@ -267,6 +270,20 @@ func webDAVObjectStat(info os.FileInfo) SyncObjectStat {
 }
 
 func (webdav *WebDAV) DownloadObjectIfChanged(filePath, previous string) ([]byte, string, bool, error) {
+	return webdav.downloadObjectIfChanged(filePath, previous, false)
+}
+
+// DownloadSyncRef 用于锁内合并与发布。不能把目录的版本直接赋给代理返回的无版本旧引用。
+func (webdav *WebDAV) DownloadSyncRef(filePath string) ([]byte, string, error) {
+	data, tag, _, err := webdav.downloadObjectIfChanged(filePath, "", true)
+	return data, tag, err
+}
+
+func webDAVConditionUnsupported(err error) bool {
+	return gowebdav.IsErrCode(err, http.StatusBadRequest) || gowebdav.IsErrCode(err, http.StatusMethodNotAllowed) || gowebdav.IsErrCode(err, http.StatusNotImplemented)
+}
+
+func (webdav *WebDAV) downloadObjectIfChanged(filePath, previous string, syncRef bool) ([]byte, string, bool, error) {
 	key := path.Join(webdav.Dir, "siyuan", "repo", filePath)
 	etag := webdav.objectETag(key)
 	if etag == "" {
@@ -281,9 +298,15 @@ func (webdav *WebDAV) DownloadObjectIfChanged(filePath, previous string) ([]byte
 	if gowebdav.IsErrCode(err, http.StatusPreconditionFailed) {
 		return nil, "", false, ErrCloudObjectChanged
 	}
-	if gowebdav.IsErrCode(err, http.StatusBadRequest) || gowebdav.IsErrCode(err, http.StatusMethodNotAllowed) || gowebdav.IsErrCode(err, http.StatusNotImplemented) {
-		data, err = webdav.DownloadObject(filePath)
-		return data, "", false, err
+	if webDAVConditionUnsupported(err) {
+		if !syncRef {
+			data, err = webdav.DownloadObject(filePath)
+			return data, "", false, err
+		}
+		data, err = webdav.requestClient(http.MethodGet, "", "", &result).Read(key)
+	}
+	if syncRef && gowebdav.IsErrCode(err, http.StatusNotFound) {
+		return nil, "", false, ErrCloudObjectChanged
 	}
 	if err != nil {
 		return nil, "", false, webdav.parseErr(err)
@@ -294,11 +317,44 @@ func (webdav *WebDAV) DownloadObjectIfChanged(filePath, previous string) ([]byte
 	if result.etag != "" && result.etag != etag {
 		return nil, "", false, ErrCloudObjectChanged
 	}
-	if current := webdav.objectETag(key); current != etag {
+	if syncRef && result.etag == "" {
+		if err = webdav.verifyUntaggedRef(key, etag, data, result.status != 0); err != nil {
+			return nil, "", false, err
+		}
+	} else if current := webdav.objectETag(key); current != etag {
 		return nil, "", false, ErrCloudObjectChanged
 	}
-	// 普通读取兼容只在 PROPFIND 中给出版本的服务。清理另行要求 GET 自身携带可核对的版本。
 	return data, etag, false, nil
+}
+
+// 有些服务只在 PROPFIND 中提供版本。用带版本的范围读取替代第二次 PROPFIND，核对实际字节，
+// 不能仅凭目录版本未变就接受缓存内容。无法观察响应头的旧传输层仍需核对反向条件。
+func (webdav *WebDAV) verifyUntaggedRef(key, etag string, data []byte, observed bool) error {
+	if observed {
+		var result webDAVResponse
+		stream, err := webdav.requestClient(http.MethodGet, "If-Range", etag, &result).ReadStreamRange(key, 0, int64(len(data)+1))
+		if err == nil {
+			got, readErr := io.ReadAll(io.LimitReader(stream, int64(len(data)+1)))
+			stream.Close()
+			if readErr != nil {
+				return readErr
+			}
+			if !bytes.Equal(data, got) || result.etag != "" && result.etag != etag {
+				return ErrCloudObjectChanged
+			}
+			if result.etag == etag || result.status == http.StatusPartialContent {
+				return nil
+			}
+		} else if !webDAVConditionUnsupported(err) && !gowebdav.IsErrCode(err, http.StatusRequestedRangeNotSatisfiable) {
+			return fmt.Errorf("%w: cannot verify WebDAV reference: %v", ErrCloudObjectChanged, err)
+		}
+	}
+	// 不支持范围读取时，拒绝忽略条件头而始终返回相同内容的代理。
+	_, err := webdav.requestClient(http.MethodGet, "If-None-Match", etag, nil).Read(key)
+	if !gowebdav.IsErrCode(err, http.StatusNotModified) {
+		return ErrCloudObjectChanged
+	}
+	return nil
 }
 
 func (webdav *WebDAV) UploadBytesIfUnchanged(filePath string, data []byte, etag string, exists bool) (int64, error) {
@@ -319,7 +375,7 @@ func (webdav *WebDAV) UploadBytesIfUnchanged(filePath string, data []byte, etag 
 		switch {
 		case gowebdav.IsErrCode(err, http.StatusPreconditionFailed):
 			return 0, ErrCloudObjectChanged
-		case gowebdav.IsErrCode(err, http.StatusNotImplemented), gowebdav.IsErrCode(err, http.StatusMethodNotAllowed), gowebdav.IsErrCode(err, http.StatusBadRequest):
+		case webDAVConditionUnsupported(err):
 			return 0, ErrCloudConditionalWriteUnsupported
 		default:
 			return 0, webdav.parseErr(err)

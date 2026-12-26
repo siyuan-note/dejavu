@@ -41,6 +41,87 @@ func timedLegacyFile(t *testing.T, r *Repo, path, body string, updated int64) *e
 	return useLegacySyncUploadFile(t, r, assetTestFile(t, r, path))
 }
 
+func TestLegacySyncAdvancedHead(t *testing.T) {
+	for _, mode := range []string{"delete", "replace", "proof", "unchanged", "verified", "matching proof", "purged"} {
+		t.Run(mode, func(t *testing.T) {
+			backend, a, b := newSyncUploadS3Repos(t)
+			for _, r := range []*Repo{a, b} {
+				if err := r.ConfigureSyncSource("source"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const p = "/legacy.txt"
+			first := useLegacySyncUploadFile(t, a, indexSyncUploadFile(t, a, p, "remote", 2))
+			syncAssetTestRepo(t, a)
+			body := "edited"
+			unchanged := mode == "unchanged" || mode == "verified" || mode == "matching proof"
+			if unchanged {
+				body = "remote"
+			}
+			local := useLegacySyncUploadFile(t, b, indexSyncUploadFile(t, b, p, body, 2))
+			if first.ID != local.ID || (first.Chunks[0] == local.Chunks[0]) != unchanged {
+				t.Fatal("unexpected legacy fixture")
+			}
+			head := requireSyncBaseline(t, a)
+			if mode != "proof" && mode != "matching proof" {
+				head = uploadIndexWithoutVersionsProof(t, a, head)
+			} else if len(head.FileVersionsMAC) == 0 {
+				t.Fatal("missing proof")
+			}
+			// 旧客户端只留下同步点，基点对象和本地对象共用同一旧 ID。
+			if err := b.UpdateLatest(head); err != nil {
+				t.Fatal(err)
+			}
+			var verified *entity.Index
+			if mode == "verified" {
+				verified = head
+			}
+			if err := b.updateVerifiedSyncSource(head, verified); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "replace" {
+				writeAssetTestFile(t, a, p, "later", 5)
+			} else if err := os.Remove(a.absPath(p)); err != nil {
+				t.Fatal(err)
+			}
+			syncAssetTestRepo(t, a)
+			if got, err := b.Index("normal scan", false, nil); err != nil || got.ID != head.ID {
+				t.Fatalf("unexpected rescan: %v %v", got, err)
+			}
+			backend.mu.Lock()
+			if mode == "purged" {
+				key, _ := objectKey(first.ID)
+				delete(backend.objects, "repo/"+key)
+			}
+			before := backend.objectReads
+			backend.mu.Unlock()
+			result, _, err := b.Sync(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			backend.mu.Lock()
+			reads := backend.objectReads - before
+			backend.mu.Unlock()
+			if (verified != nil || len(head.FileVersionsMAC) != 0) && reads != 0 {
+				t.Errorf("unexpected object downloads: %d", reads)
+			}
+			if !unchanged {
+				requireLegacyHistory(t, b, result, p, body)
+			} else if len(result.HistoryPaths) > 0 || result.ConflictCount() != 0 {
+				t.Fatalf("false conflict: %+v", result)
+			}
+			if mode == "replace" {
+				requireSyncText(t, b, p, "later")
+			} else if _, err = os.Stat(b.absPath(p)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("deletion not applied: %v", err)
+			}
+			if requireSyncBaseline(t, b).ID != requireSyncBaseline(t, a).ID {
+				t.Fatal("did not converge")
+			}
+		})
+	}
+}
+
 func TestLegacySyncRecoveryVersions(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "cloud")
