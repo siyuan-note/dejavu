@@ -20,11 +20,7 @@ func (repo *Repo) PreviewSyncSource(remote *entity.Index, context map[string]int
 	if err != nil {
 		return ret, err
 	}
-	_, _, err = repo.getSyncCloudFiles(remote, context)
-	if err != nil {
-		return ret, err
-	}
-	remoteFiles, err := repo.syncIndexFiles(remote)
+	remoteFiles, _, err := repo.getSyncCloudFiles(remote, true, context)
 	if err != nil {
 		return ret, err
 	}

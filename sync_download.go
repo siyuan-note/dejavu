@@ -83,14 +83,14 @@ func (repo *Repo) readSyncIndexFiles(index *entity.Index) ([]*entity.File, error
 	return files, nil
 }
 
-func (repo *Repo) fetchSyncFiles(index *entity.Index, traffic *TrafficStat, context map[string]interface{}, conflicts legacySyncConflicts) ([]*entity.File, error) {
+func (repo *Repo) downloadMissingSyncFiles(index *entity.Index, traffic *TrafficStat, check *legacyFileCheck, context map[string]interface{}) ([]*entity.File, map[string]string, error) {
 	missing, err := repo.localNotFoundFiles(index.Files)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	stat, _, err := repo.downloadCloudFilesPut(missing, context)
+	stat, files, err := repo.downloadCloudFilesPut(missing, check, context)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	traffic.DownloadBytes += stat.CloudBytes
 	traffic.DownloadFileCount += len(missing)
@@ -98,6 +98,16 @@ func (repo *Repo) fetchSyncFiles(index *entity.Index, traffic *TrafficStat, cont
 	traffic.PeerDownloadBytes += stat.PeerBytes
 	traffic.PeerDownloadFileCount += stat.PeerCount
 	traffic.PeerFallbackCount += stat.PeerFallbackCount
+	return files, stat.CloudFileVersions, nil
+}
+
+func (repo *Repo) fetchSyncFiles(index *entity.Index, traffic *TrafficStat, context map[string]interface{}, conflicts legacySyncConflicts) ([]*entity.File, error) {
+	check := repo.newLegacyFileCheck(index, false)
+	defer check.addTraffic(traffic)
+	_, downloaded, err := repo.downloadMissingSyncFiles(index, traffic, check, context)
+	if err != nil {
+		return nil, err
+	}
 
 	files, sizeErr := repo.readSyncIndexFiles(index)
 	if sizeErr != nil && (files == nil || conflicts == nil) {
@@ -111,7 +121,7 @@ func (repo *Repo) fetchSyncFiles(index *entity.Index, traffic *TrafficStat, cont
 		return nil, cloud.ErrCloudCheckFailed
 	}
 
-	if err = repo.verifyLegacySyncFiles(files, stat.CloudFileVersions, traffic, context, conflicts, true); err != nil {
+	if err = repo.verifyLegacySyncFiles(files, downloaded, traffic, context, conflicts, true, check); err != nil {
 		return nil, err
 	}
 	if err = conflicts.checkSize(index, files, sizeErr); err != nil {
@@ -128,7 +138,7 @@ func (repo *Repo) fetchSyncFiles(index *entity.Index, traffic *TrafficStat, cont
 // EvtVerifyLegacySyncFiles 报告当前快照已核对的旧文件数和总数，包含从同一来源恢复的进度。
 const EvtVerifyLegacySyncFiles = "repo.verifyLegacySyncFiles"
 
-func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[string]string, traffic *TrafficStat, context map[string]interface{}, conflicts legacySyncConflicts, cache bool) error {
+func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[string]string, traffic *TrafficStat, context map[string]interface{}, conflicts legacySyncConflicts, cache bool, check *legacyFileCheck) error {
 	// 3.9.0 及更早版本的同步基点可能已经复用了同路径、同秒但分块不同的旧文件。
 	// 只有当前来源已核实的版本和本轮直接从云端获取的版本可以作为复用分块的依据。
 	// 历史快照独立核对，不能覆盖当前同步的断点进度。
@@ -143,11 +153,18 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 		if file.ID == version {
 			continue
 		}
+		// 缓存可能早于本次校验清单。版本冲突时复读云端，仍允许正常处理本机同 ID 的另一版本。
 		if verified[file.ID] == version || downloaded[file.ID] == version {
-			current[file.ID] = version
-		} else {
-			pending = append(pending, file)
+			err := check.verify(file, false)
+			if err != nil && !errors.Is(err, ErrCloudHistoryMismatch) {
+				return err
+			}
+			if err == nil {
+				current[file.ID] = version
+				continue
+			}
 		}
+		pending = append(pending, file)
 	}
 	// 中途取消或出错也保留已核实的版本。缓存不推进同步基点，未完成的记录下次仍要核对。
 	defer func() {
@@ -179,6 +196,9 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 			}
 			if remote == nil {
 				return fmt.Errorf("%w: missing cloud file %s", cloud.ErrCloudCheckFailed, file.ID)
+			}
+			if err = check.verify(remote, false); err != nil {
+				return err
 			}
 			mu.Lock()
 			defer mu.Unlock()

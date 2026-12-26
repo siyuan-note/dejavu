@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/siyuan-note/dejavu/cloud"
 	"github.com/siyuan-note/dejavu/entity"
@@ -235,6 +236,52 @@ func TestSyncRejectsReplacedUploadObjects(t *testing.T) {
 	}
 }
 
+func TestRepairCloudObjectsKeepsAmbiguousLegacyFilesPending(t *testing.T) {
+	root := t.TempDir()
+	a := newAssetTestRepo(t, root, filepath.Join(root, "cloud"), "checked", false)
+	b := newAssetTestRepo(t, root, filepath.Join(root, "cloud"), "repairing", false)
+	remote := useLegacySyncUploadFile(t, a, indexSyncUploadFile(t, a, "/missing.txt", "remote", 2))
+	local := useLegacySyncUploadFile(t, b, indexSyncUploadFile(t, b, "/missing.txt", "edited", 2))
+	if remote.ID != local.ID || equalFileContent(remote, local) {
+		t.Fatal("expected different contents with identical legacy IDs")
+	}
+	key, _ := objectKey(remote.ID)
+	name := strings.TrimPrefix(key, "objects/")
+	pending := map[string]bool{name: true}
+	traffic := &TrafficStat{m: &sync.Mutex{}}
+	chunkKey, _ := objectKey(local.Chunks[0])
+	chunkName := strings.TrimPrefix(chunkKey, "objects/")
+	pending[chunkName] = true
+	// 旧报告缺少分块信息时，仅跳过不能按内容 ID 核对的文件。其他分块可以正常修复。
+	err := b.repairCloudObjects([]string{name, chunkName}, pending, nil, traffic, nil)
+	if err != nil || pending[chunkName] || traffic.APIPut != 1 {
+		t.Fatalf("independent chunk not restored: %v", err)
+	}
+	for _, chunks := range [][]string{nil, remote.Chunks, {local.Chunks[0], local.Chunks[0]}} {
+		if chunks != nil {
+			if err = b.repairCloudObjects([]string{name}, pending, map[string][]string{remote.ID: chunks}, traffic, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, readErr := b.cloud.DownloadObject(key)
+		if !pending[name] || !errors.Is(readErr, cloud.ErrCloudObjectNotFound) || traffic.APIPut != 1 {
+			t.Fatalf("unverified version uploaded: pending=%t written=%t puts=%d", pending[name], readErr == nil, traffic.APIPut)
+		}
+	}
+	err = a.repairCloudObjects([]string{name}, pending, map[string][]string{remote.ID: remote.Chunks}, traffic, nil)
+	if err != nil || pending[name] || traffic.APIPut != 2 {
+		t.Fatalf("correct version not repaired: %v", err)
+	}
+	saved, err := a.downloadCloudObject(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := decodeCloudFile(remote.ID, saved.decoded)
+	if err != nil || !equalFileContent(remote, file) {
+		t.Fatalf("wrong version repaired: %v", err)
+	}
+}
+
 func TestRepairCloudObjectsKeepsInvalidChunkPending(t *testing.T) {
 	root := t.TempDir()
 	repo := newAssetTestRepo(t, root, filepath.Join(root, "cloud"), "repair", false)
@@ -245,7 +292,7 @@ func TestRepairCloudObjectsKeepsInvalidChunkPending(t *testing.T) {
 	key, _ := objectKey(id)
 	name := strings.TrimPrefix(key, "objects/")
 	pending := map[string]bool{name: true}
-	err := repo.repairCloudObjects([]string{name}, pending, &TrafficStat{m: &sync.Mutex{}}, nil)
+	err := repo.repairCloudObjects([]string{name}, pending, nil, &TrafficStat{m: &sync.Mutex{}}, nil)
 	if !errors.Is(err, ErrInconsistentIndexedFile) || !pending[name] {
 		t.Fatalf("lost pending repair: %v, %v", pending, err)
 	}
@@ -429,6 +476,83 @@ func TestRemoveCloudRepoLocksRequestedDirectory(t *testing.T) {
 	}
 	if b, err := os.ReadFile(current); err != nil || string(b) != "unchanged" || r.cloud.GetConf().Dir != "main" {
 		t.Fatal("affected current repository")
+	}
+}
+
+type repairReportCloud struct {
+	cloud.Cloud
+	lock            cloudLockRecord
+	report, version string
+	discard         bool
+	writes          int
+}
+
+func (c *repairReportCloud) DownloadObject(key string) ([]byte, error) {
+	if key == lockSyncKey {
+		return json.Marshal(c.lock)
+	}
+	if key != checkReportKey || c.report == "" {
+		return nil, cloud.ErrCloudObjectNotFound
+	}
+	return []byte(c.report), nil
+}
+
+func (c *repairReportCloud) DownloadObjectIfChanged(key, tag string) ([]byte, string, bool, error) {
+	data, err := c.DownloadObject(key)
+	if err != nil {
+		return nil, "", false, err
+	}
+	if tag == c.version {
+		return nil, c.version, true, nil
+	}
+	return data, c.version, false, nil
+}
+
+func (c *repairReportCloud) UploadBytesWithVersion(key string, data []byte, overwrite bool) (int64, string, error) {
+	if key != checkReportKey || !overwrite {
+		return 0, "", cloud.ErrCloudCheckFailed
+	}
+	c.writes++
+	if !c.discard {
+		c.report, c.version = string(data), `"written"`
+	}
+	return int64(len(data)), `"written"`, nil
+}
+
+func TestRepairCloudObjectsConfirmsReport(t *testing.T) {
+	for _, mode := range []string{"current", "no version", "changed", "deleted", "lost lock", "not stored"} {
+		t.Run(mode, func(t *testing.T) {
+			lease := cloudLockRecord{DeviceID: "test", LeaseID: "repair", Time: time.Now().UnixMilli()}
+			version := `"old"`
+			backend := &repairReportCloud{lock: lease, report: "prior", version: version}
+			repo := &Repo{cloud: backend, cloudLease: &cloudSyncLease{record: lease}}
+			switch mode {
+			case "no version":
+				version = ""
+			case "changed":
+				backend.report, backend.version = "newer", `"new"`
+			case "deleted":
+				backend.report = ""
+			case "lost lock":
+				backend.lock.LeaseID = "other"
+			case "not stored":
+				backend.discard = true
+			}
+			original := backend.report
+			traffic := &TrafficStat{}
+			err := repo.writeCloudCheckReport(backend, []byte("prior"), version, []byte("fixed"), traffic)
+			success := mode == "current" || mode == "no version"
+			writes := 0
+			if success || backend.discard {
+				writes = 1
+			}
+			if success {
+				original = "fixed"
+			}
+			if (err == nil) != success || backend.report != original || backend.writes != writes || traffic.APIPut != writes || traffic.APIGet != 1+writes {
+				t.Fatalf("report=%q writes=%d gets=%d puts=%d err=%v", backend.report, backend.writes, traffic.APIGet, traffic.APIPut, err)
+			}
+		})
 	}
 }
 

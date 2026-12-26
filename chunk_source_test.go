@@ -136,7 +136,7 @@ func TestDownloadFilesFromSource(t *testing.T) {
 	}
 	repo.SetChunkSource(&testChunkSource{chunks: map[string][]byte{file.ID: encoded}})
 
-	stat, files, err := repo.downloadCloudFilesPut([]string{file.ID}, map[string]interface{}{})
+	stat, files, err := repo.downloadCloudFilesPut([]string{file.ID}, nil, map[string]interface{}{})
 	if nil != err {
 		t.Fatal(err)
 	}
@@ -180,7 +180,7 @@ func TestDownloadFilesFallsBackToCloud(t *testing.T) {
 	}
 	repo.SetChunkSource(&testChunkSource{chunks: map[string][]byte{file.ID: invalidEncoded}})
 
-	stat, files, err := repo.downloadCloudFilesPut([]string{file.ID}, map[string]interface{}{})
+	stat, files, err := repo.downloadCloudFilesPut([]string{file.ID}, nil, map[string]interface{}{})
 	if nil != err {
 		t.Fatal(err)
 	}

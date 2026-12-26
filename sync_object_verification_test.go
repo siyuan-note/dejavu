@@ -154,7 +154,7 @@ func TestSyncDownloadRejectsDamagedRecordBeforeStore(t *testing.T) {
 	if _, err := writer.cloud.UploadBytes(key, encoded, true); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := reader.downloadCloudFilesPut([]string{file.ID}, nil); !errors.Is(err, ErrCloudFileMismatch) {
+	if _, _, err := reader.downloadCloudFilesPut([]string{file.ID}, nil, nil); !errors.Is(err, ErrCloudFileMismatch) {
 		t.Errorf("download accepted record with mismatched content ID: %v", err)
 	}
 	if _, err := reader.store.Stat(file.ID); !errors.Is(err, os.ErrNotExist) {

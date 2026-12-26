@@ -296,7 +296,7 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 			if readErr != nil {
 				return trafficStat, readErr
 			}
-			if err = repo.uploadSyncObjects(files, trafficStat, context, syncUploadOptions{checkAll: true}); err != nil {
+			if err = repo.uploadSyncObjects(files, trafficStat, context, syncUploadOptions{checkAll: true, existing: cloudLatest}); err != nil {
 				return
 			}
 			if err = repo.checkCloudSyncBase(base, context, "after-manual-verification"); err != nil {

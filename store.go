@@ -76,8 +76,10 @@ func isCancelled(ctx context.Context) bool {
 }
 
 func (store *Store) Purge(ctx context.Context, retentionIndexIDs ...string) (ret *entity.PurgeStat, err error) {
-	logging.LogInfof("purging data repo [%s], retention indexes [%d]", store.Path, len(retentionIndexIDs))
+	return store.purge(ctx, retentionIndexIDs, nil, nil)
+}
 
+func (store *Store) purge(ctx context.Context, retentionIndexIDs []string, policy *indexRetention, deferred func(*entity.File) bool) (ret *entity.PurgeStat, err error) {
 	objectsDir := filepath.Join(store.Path, "objects")
 	info, err := os.Stat(objectsDir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -90,76 +92,29 @@ func (store *Store) Purge(ctx context.Context, retentionIndexIDs ...string) (ret
 		return nil, fmt.Errorf("objects path [%s] is not a directory", objectsDir)
 	}
 
-	entries, err := os.ReadDir(objectsDir)
-	if nil != err {
-		logging.LogErrorf("read objects dir [%s] failed: %s", objectsDir, err)
-		return
-	}
-
-	// 收集所有数据对象
-	objIDs := map[string]bool{}
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-
-		dirName := entry.Name()
-		dir := filepath.Join(objectsDir, dirName)
-		objs, readErr := os.ReadDir(dir)
-		if nil != readErr {
-			err = readErr
-			logging.LogErrorf("read objects dir [%s] failed: %s", dir, err)
-			return
-		}
-
-		for _, obj := range objs {
-			id := dirName + obj.Name()
-			objIDs[id] = true
-		}
-	}
-
-	if isCancelled(ctx) {
-		logging.LogWarnf("purging data repo [%s] cancelled after collecting objects", store.Path)
-		return
-	}
-
-	// 收集所有索引对象
-	indexIDs := map[string]bool{}
-	indexesDir := filepath.Join(store.Path, "indexes")
-	if gulu.File.IsDir(indexesDir) {
-		entries, err = os.ReadDir(indexesDir)
-		if nil != err {
-			logging.LogErrorf("read indexes dir [%s] failed: %s", indexesDir, err)
-			return
-		}
-
-		for _, entry := range entries {
-			id := entry.Name()
-			if 40 != len(id) {
-				continue
-			}
-
-			indexIDs[id] = true
-		}
-	}
-
-	if isCancelled(ctx) {
-		logging.LogWarnf("purging data repo [%s] cancelled after collecting indexes", store.Path)
-		return
-	}
-
-	// 收集所有引用的索引
-	refIndexIDs, err := store.readRefs()
-	if nil != err {
-		logging.LogErrorf("read refs failed: %s", err)
-		return
-	}
-	pending, err := readSiYuanPublication(store.Path)
+	indexIDs, err := store.purgeIndexes()
 	if err != nil {
 		return nil, err
 	}
-	if pending != nil {
-		refIndexIDs[pending.Local] = true
+	if isCancelled(ctx) {
+		return nil, nil
+	}
+	versions := purgeVersions{}
+	if policy != nil {
+		retentionIndexIDs, err = policy.selectIndexes(ctx, store, indexIDs, time.Now(), versions)
+		if err != nil {
+			return nil, err
+		}
+		if len(retentionIndexIDs) < 3 {
+			return &entity.PurgeStat{}, nil
+		}
+	}
+	logging.LogInfof("purging data repo [%s], retention indexes [%d]", store.Path, len(retentionIndexIDs))
+	// 收集所有引用的索引
+	refIndexIDs, latest, err := store.readRefs()
+	if nil != err {
+		logging.LogErrorf("read refs failed: %s", err)
+		return
 	}
 	for _, retentionIndexID := range retentionIndexIDs { // 指定保留的索引算作被引用
 		refIndexIDs[retentionIndexID] = true
@@ -171,70 +126,68 @@ func (store *Store) Purge(ctx context.Context, retentionIndexIDs ...string) (ret
 		}
 	}
 
-	// 收集所有引用的数据对象
-	referencedObjIDs := map[string]bool{}
-	for refID := range refIndexIDs {
-		if isCancelled(ctx) {
-			logging.LogWarnf("purging data repo [%s] cancelled while collecting referenced objects", store.Path)
-			return
-		}
-
-		index, getErr := store.GetIndex(refID)
-		if nil != getErr {
-			logging.LogWarnf("get index [%s] failed: %s", refID, getErr)
-			return nil, getErr
-		}
-
-		for _, fileID := range index.Files {
-			if isCancelled(ctx) {
-				logging.LogWarnf("purging data repo [%s] cancelled while scanning files in a retained index", store.Path)
-				return
-			}
-			referencedObjIDs[fileID] = true
-			file, getFileErr := store.GetFile(fileID)
-			if nil != getFileErr {
-				logging.LogWarnf("get file [%s] failed: %s", fileID, getFileErr)
-				return nil, getFileErr
-			}
-
-			for _, chunkID := range file.Chunks {
-				referencedObjIDs[chunkID] = true
-			}
-		}
+	// 丢失最新引用时无法判断哪些历史快照应保留。纯备份仓库可以只有标签。
+	if len(unreferencedIndexIDs) > 0 && latest == "" {
+		return nil, ErrInvalidSnapshotRef
 	}
-
-	// 收集所有未引用的数据对象
-	unreferencedObjIDs := map[string]bool{}
-	for objID := range objIDs {
-		if !referencedObjIDs[objID] {
-			unreferencedObjIDs[objID] = true
-		}
+	if len(refIndexIDs) == 0 {
+		return &entity.PurgeStat{}, nil
 	}
-
-	ret = &entity.PurgeStat{}
-	ret.Indexes = len(unreferencedIndexIDs)
-
 	if isCancelled(ctx) {
-		logging.LogWarnf("purging data repo [%s] cancelled after collecting unreferenced objects", store.Path)
+		return nil, nil
+	}
+	refs := make([]string, 0, len(refIndexIDs))
+	if latest != "" {
+		refs = append(refs, latest)
+	}
+	for id := range refIndexIDs {
+		if !indexIDs[id] {
+			return nil, fmt.Errorf("%w: %s", ErrMissingSnapshotIndex, id)
+		}
+		if id != latest {
+			refs = append(refs, id)
+		}
+	}
+	plan, err := store.markPurgeObjects(ctx, refs, latest, deferred, versions)
+	if err != nil || plan == nil {
+		return nil, err
+	}
+	unused, err := plan.unreferencedObjects(ctx, objectsDir)
+	if err != nil || isCancelled(ctx) {
+		return nil, err
+	}
+	ret = &entity.PurgeStat{}
+	if len(unreferencedIndexIDs) == 0 && len(unused) == 0 {
 		return
+	}
+	if err = versions.check(ctx, store); err != nil || isCancelled(ctx) {
+		return nil, err
+	}
+	if err = store.checkLocalPurgeRoots(indexIDs, refIndexIDs, latest); err != nil {
+		return nil, err
 	}
 
 	// 清理未引用的索引对象
-	for unreferencedIndexID := range unreferencedIndexIDs {
-		indexPath := filepath.Join(store.Path, "indexes", unreferencedIndexID)
-		if err = os.RemoveAll(indexPath); nil != err {
-			logging.LogErrorf("remove unreferenced index [%s] failed: %s", unreferencedIndexID, err)
+	for id := range unreferencedIndexIDs {
+		if isCancelled(ctx) {
 			return
 		}
+		if err = os.Remove(filepath.Join(store.Path, "indexes", id)); err != nil {
+			logging.LogErrorf("remove unreferenced index [%s] failed: %s", id, err)
+			return
+		}
+		indexCache.Del(store.cachePrefix + id)
+		ret.Indexes++
 	}
 
 	// 清理校验索引
 	// Clear check index when purging data repo https://github.com/siyuan-note/siyuan/issues/9665
 	checkIndexesDir := filepath.Join(store.Path, "check", "indexes")
-	if gulu.File.IsDir(checkIndexesDir) {
-		entries, err = os.ReadDir(checkIndexesDir)
-		if nil != err {
-			logging.LogErrorf("read check indexes dir [%s] failed: %s", checkIndexesDir, err)
+	if len(unreferencedIndexIDs) > 0 && gulu.File.IsDir(checkIndexesDir) {
+		entries, readDirErr := os.ReadDir(checkIndexesDir)
+		if readDirErr != nil {
+			logging.LogErrorf("read check indexes dir [%s] failed: %s", checkIndexesDir, readDirErr)
+			return ret, readDirErr
 		} else {
 			for _, entry := range entries {
 				if isCancelled(ctx) {
@@ -243,7 +196,7 @@ func (store *Store) Purge(ctx context.Context, retentionIndexIDs ...string) (ret
 				}
 
 				id := entry.Name()
-				if 40 != len(id) {
+				if !entry.Type().IsRegular() || !util.IsValidID(id) {
 					continue
 				}
 
@@ -264,59 +217,81 @@ func (store *Store) Purge(ctx context.Context, retentionIndexIDs ...string) (ret
 					continue
 				}
 
-				if !unreferencedIndexIDs[checkIndex.IndexID] {
+				if checkIndex.ID != id || plan.checks[id] || !unreferencedIndexIDs[checkIndex.IndexID] {
 					continue
 				}
-
-				if _, statErr := os.Stat(filepath.Join(store.Path, "indexes", checkIndex.IndexID)); os.IsNotExist(statErr) {
-					if removeErr := os.RemoveAll(filepath.Join(store.Path, "check", "indexes", checkIndex.ID)); nil != removeErr {
-						logging.LogErrorf("remove check index [%s] failed: %s", checkIndex.ID, removeErr)
-					}
+				if removeErr := os.Remove(filepath.Join(checkIndexesDir, id)); removeErr != nil {
+					logging.LogErrorf("remove check index [%s] failed: %s", id, removeErr)
 				}
 			}
 		}
 	}
 
 	// 清理未引用的数据对象
-	for unreferencedObjID := range unreferencedObjIDs {
+	for _, unreferencedObjID := range unused {
 		if isCancelled(ctx) {
 			logging.LogWarnf("purging data repo [%s] cancelled while removing unreferenced objects", store.Path)
 			return
 		}
 
 		stat, statErr := store.Stat(unreferencedObjID)
-		if nil != statErr {
-			logging.LogErrorf("stat [%s] failed: %s", unreferencedObjID, statErr)
+		if errors.Is(statErr, os.ErrNotExist) {
 			continue
 		}
+		if statErr != nil {
+			return ret, statErr
+		}
+		if !stat.Mode().IsRegular() {
+			return ret, fmt.Errorf("invalid object [%s]", unreferencedObjID)
+		}
 
-		ret.Size += stat.Size()
-		ret.Objects++
-
-		if err = store.Remove(unreferencedObjID); nil != err {
+		if err = store.Remove(unreferencedObjID); err != nil {
 			logging.LogErrorf("remove unreferenced object [%s] failed: %s", unreferencedObjID, err)
 			return
 		}
+		fileCache.Del(store.cachePrefix + unreferencedObjID)
+		ret.Size += stat.Size()
+		ret.Objects++
 	}
-
-	fileCache.Clear()
-	indexCache.Clear()
 
 	logging.LogInfof("purged data repo [%s], [%d] indexes, [%d] objects, [%d] bytes", store.Path, ret.Indexes, ret.Objects, ret.Size)
 	return
 }
 
-func (store *Store) readRefs() (ret map[string]bool, err error) {
+func (store *Store) readRefs() (ret map[string]bool, latest string, err error) {
 	ret = map[string]bool{}
-	if _, err = readSyncSourceBinding(store.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	pending, err := readSiYuanPublication(store.Path)
+	if err != nil {
 		return
 	}
-	err = nil
+	if pending != nil {
+		ret[pending.Local] = true
+	}
+	binding, err := readSyncSourceBinding(store.Path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if binding != nil {
+		// 写入来源绑定前中断时，latest-sync 可能已更新。旧绑定指向的本地基点在两者重新一致前仍可用于恢复。
+		_, indexPath := store.IndexAbsPath(binding.Baseline)
+		if _, statErr := os.Stat(indexPath); statErr == nil {
+			ret[binding.Baseline] = true
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return nil, "", statErr
+		}
+	}
 	refsDir := filepath.Join(store.Path, "refs")
-	if !gulu.File.IsDir(refsDir) {
-		return
+	info, err := os.Lstat(refsDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return ret, "", nil
 	}
-
+	if err != nil {
+		return nil, "", err
+	}
+	if !info.IsDir() {
+		return nil, "", ErrInvalidSnapshotRef
+	}
+	latestPath := filepath.Join(refsDir, "latest")
 	err = filepath.Walk(refsDir, func(path string, info os.FileInfo, err error) error {
 		if nil != err {
 			return err
@@ -326,7 +301,7 @@ func (store *Store) readRefs() (ret map[string]bool, err error) {
 			return nil
 		}
 
-		if 42 < info.Size() {
+		if !info.Mode().IsRegular() || 42 < info.Size() {
 			logging.LogWarnf("ref file [%s] is invalid", path)
 			return errors.New("invalid ref file [" + path + "]")
 		}
@@ -345,6 +320,9 @@ func (store *Store) readRefs() (ret map[string]bool, err error) {
 			return errors.New("invalid ref file [" + path + "]")
 		}
 
+		if path == latestPath {
+			latest = content
+		}
 		ret[content] = true
 		return nil
 	})
@@ -483,6 +461,10 @@ func (store *Store) readFile(id string) (ret *entity.File, err error) {
 	if nil != err {
 		return
 	}
+	return store.decodeFile(id, data)
+}
+
+func (store *Store) decodeFile(id string, data []byte) (ret *entity.File, err error) {
 	if data, err = store.decodeData(data); nil != err {
 		return
 	}
@@ -570,7 +552,10 @@ func (store *Store) Remove(id string) (err error) {
 	if err != nil {
 		return err
 	}
-	err = os.RemoveAll(file)
+	err = os.Remove(file)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	return
 }
 

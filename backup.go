@@ -89,7 +89,8 @@ func (repo *Repo) downloadIndex(id string, context map[string]interface{}) (down
 	}
 
 	// 下载缺失文件并入库
-	downloadStat, _, err := repo.downloadCloudFilesPut(fetchFileIDs, context)
+	check := repo.newLegacyFileCheck(index, true)
+	downloadStat, _, err := repo.downloadCloudFilesPut(fetchFileIDs, check, context)
 	if nil != err {
 		logging.LogErrorf("download cloud files put failed: %s", err)
 		return
@@ -106,9 +107,13 @@ func (repo *Repo) downloadIndex(id string, context map[string]interface{}) (down
 	}
 	// 已缓存或来自局域网的旧文件 ID 可能对应另一版内容。无法核对时保留本地历史，不发布下载标签。
 	traffic := &TrafficStat{}
-	if err = repo.verifyLegacySyncFiles(files, downloadStat.CloudFileVersions, traffic, context, nil, false); err != nil {
+	if err = repo.verifyLegacySyncFiles(files, downloadStat.CloudFileVersions, traffic, context, nil, false, check); err != nil {
 		return
 	}
+	check.addTraffic(traffic)
+	downloadFileCount += traffic.DownloadFileCount
+	downloadBytes += traffic.DownloadBytes
+	cloudDownloadBytes += traffic.DownloadBytes
 	apiGet += traffic.APIGet
 	cloudChunkIDs := repo.getChunks(files)
 
@@ -228,7 +233,7 @@ func (repo *Repo) uploadTagIndex(tag, id string, context map[string]interface{})
 	traffic := &TrafficStat{}
 	traffic.APIGet = 2
 	traffic.DownloadBytes = readBytes
-	if err = repo.uploadSyncObjects(files, traffic, context, syncUploadOptions{backup: true}); err != nil {
+	if err = repo.uploadSyncObjects(files, traffic, context, syncUploadOptions{backup: true, existing: stored}); err != nil {
 		return
 	}
 	uploadFileCount, uploadChunkCount, uploadBytes = traffic.UploadFileCount, traffic.UploadChunkCount, traffic.UploadBytes

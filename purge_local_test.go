@@ -1,0 +1,398 @@
+package dejavu
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/siyuan-note/dejavu/entity"
+	"github.com/siyuan-note/dejavu/util"
+)
+
+func TestPurgeRetentionSelection(t *testing.T) {
+	store, err := NewStore(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 8, 12, 23, 30, 0, 0, time.FixedZone("local", 8*60*60))
+	ids := map[string]bool{}
+	put := func(created time.Time) string {
+		t.Helper()
+		id := fmt.Sprintf("%040x", len(ids)+1)
+		ids[id] = true
+		if err := store.PutIndex(&entity.Index{ID: id, Created: created.UnixMilli()}); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	today := []string{put(now), put(now.Add(-22 * time.Hour)), put(now.Add(-time.Hour))}
+	for i := 1; i <= 7; i++ {
+		put(now.Add(-24*time.Hour - time.Duration(i)*time.Hour))
+	}
+	newest := put(now.Add(-24 * time.Hour))
+	boundary := put(now.Add(-48 * time.Hour))
+	expired := put(now.Add(-48*time.Hour - time.Millisecond))
+	for _, daily := range []int{1, 2, 7, 8, 12} {
+		selected, err := (indexRetention{2, daily}).selectIndexes(t.Context(), store, ids, now, purgeVersions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		slices.Sort(selected)
+		selected = slices.Compact(selected)
+		if len(selected) != len(today)+min(8, daily)+1 || slices.Contains(selected, expired) {
+			t.Fatalf("unexpected retention for daily=%d: %v", daily, selected)
+		}
+		for _, expected := range append(today, newest, boundary) {
+			if !slices.Contains(selected, expected) {
+				t.Fatalf("daily=%d did not retain %s", daily, expected)
+			}
+		}
+	}
+}
+
+func TestPurgeRetentionGuards(t *testing.T) {
+	root := t.TempDir()
+	repo := newAssetTestRepo(t, root, filepath.Join(root, "cloud"), "retention", false)
+	base, err := repo.Latest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := func(created int64, id string) {
+		t.Helper()
+		copy := *base
+		copy.ID = id
+		copy.Created = created
+		if err := repo.PutIndex(&copy); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(1, strings.Repeat("1", 40))
+	before := purgeRepoFiles(t, repo)
+	if stat, err := repo.PurgeWithRetention(t.Context(), 180, 2); err != nil || stat.Indexes != 0 {
+		t.Fatalf("small history: %+v, %v", stat, err)
+	}
+	if _, err := repo.PurgeWithRetention(t.Context(), 0, 1); err == nil {
+		t.Fatal("invalid retention days accepted")
+	}
+	if _, err := repo.PurgeWithRetention(t.Context(), 180, 0); err == nil {
+		t.Fatal("invalid daily limit accepted")
+	}
+	if !reflect.DeepEqual(before, purgeRepoFiles(t, repo)) {
+		t.Fatal("purge changed a small repository")
+	}
+	for i := 2; i <= 4; i++ {
+		put(base.Created, fmt.Sprintf("%040x", i))
+	}
+	before = purgeRepoFiles(t, repo)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	scan := &purgeOnCheck{Context: ctx, action: cancel, remaining: 3}
+	if _, err = repo.PurgeWithRetention(scan, 180, 2); err != nil || ctx.Err() != context.Canceled {
+		t.Fatalf("planning cancellation: %v, %v", err, ctx.Err())
+	}
+	if !reflect.DeepEqual(before, purgeRepoFiles(t, repo)) {
+		t.Fatal("canceled plan modified recovery data")
+	}
+	put(0, strings.Repeat("f", 40))
+	before = purgeRepoFiles(t, repo)
+	if _, err = repo.PurgeWithRetention(t.Context(), 180, 2); err == nil {
+		t.Fatal("accepted an index without a snapshot time")
+	}
+	if !reflect.DeepEqual(before, purgeRepoFiles(t, repo)) {
+		t.Fatal("incomplete plan modified recovery data")
+	}
+}
+
+func TestPurgeKeepsUnrelatedFiles(t *testing.T) {
+	root := t.TempDir()
+	repo := newAssetTestRepo(t, root, filepath.Join(root, "cloud"), "unrelated", false)
+	old, err := repo.Latest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexSyncUploadFile(t, repo, "/seed.txt", "new version", 2)
+	checks := filepath.Join(repo.Path, "check", "indexes")
+	wrong := strings.Repeat("5", 40)
+	keep := strings.Repeat("6", 40)
+	encoded, err := json.Marshal(&entity.CheckIndex{ID: keep, IndexID: old.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, folder := repo.store.AbsPath(strings.Repeat("7", 40))
+	paths := map[string][]byte{
+		filepath.Join(checks, wrong):   repo.store.compressEncoder.EncodeAll(encoded, nil),
+		filepath.Join(checks, keep):    []byte("other check"),
+		filepath.Join(folder, "child"): []byte("untouched"),
+	}
+	for path, data := range paths {
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stat, err := repo.Purge(t.Context())
+	if err != nil || stat.Indexes != 1 {
+		t.Fatalf("purge: %+v, %v", stat, err)
+	}
+	for path, data := range paths {
+		if got, err := os.ReadFile(path); err != nil || string(data) != string(got) {
+			t.Errorf("unrelated file modified: %s, %v", path, err)
+		}
+	}
+}
+
+func TestPurgeRetainsBoundBaseDuringSourceTransition(t *testing.T) {
+	root := t.TempDir()
+	repo := newAssetTestRepo(t, root, filepath.Join(root, "cloud"), "interrupted", false)
+	if err := repo.ConfigureSyncSource("original"); err != nil {
+		t.Fatal(err)
+	}
+	syncAssetTestRepo(t, repo)
+	base, err := repo.Latest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexSyncUploadFile(t, repo, "/seed.txt", "later", 2)
+	next, err := repo.Latest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = repo.UpdateLatestSync(next); err != nil {
+		t.Fatal(err)
+	}
+	// 上次同步引用已更新，来源绑定仍记录原来的基点。
+	if _, err = repo.Purge(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := snapshotFileStateContent(t, repo, base, "/seed.txt"); got != "seed" {
+		t.Fatalf("lost bound base: %s", got)
+	}
+	if err = repo.writeSyncSource(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = repo.Purge(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = repo.store.getIndex(base.ID, false); !os.IsNotExist(err) {
+		t.Fatalf("old base remained after matching source was committed: %v", err)
+	}
+}
+
+func TestPurgeAllowsDeferredAssetChunks(t *testing.T) {
+	root := t.TempDir()
+	cloud := filepath.Join(root, "cloud")
+	full := newAssetTestRepo(t, root, cloud, "full", false)
+	writeAssetTestFile(t, full, "/assets/example.bin", "deferred", 2)
+	syncAssetTestRepo(t, full)
+	repo := newAssetTestRepo(t, root, cloud, "partial", true)
+	syncAssetTestRepo(t, repo)
+	file := assetTestFile(t, repo, "/assets/example.bin")
+	if _, err := repo.store.Stat(file.Chunks[0]); !os.IsNotExist(err) {
+		t.Fatalf("asset chunk not deferred: %v", err)
+	}
+	if _, err := repo.Purge(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if downloaded, err := repo.EnsureAsset("assets/example.bin", nil); err != nil || !downloaded {
+		t.Fatalf("hydrate: %v, %v", downloaded, err)
+	}
+}
+
+func TestPurgeStopsWhenLocalRootsChange(t *testing.T) {
+	for _, change := range []string{"tag", "index", "head"} {
+		t.Run(change, func(t *testing.T) {
+			root := t.TempDir()
+			repo := newAssetTestRepo(t, root, filepath.Join(root, "cloud"), "changed", false)
+			base, err := repo.Latest()
+			if err != nil {
+				t.Fatal(err)
+			}
+			indexSyncUploadFile(t, repo, "/seed.txt", "latest", 2)
+			var before map[string]string
+			// 用独立的磁盘写入模拟耗时扫描期间又出现了引用或快照。
+			scan := &purgeOnCheck{Context: t.Context(), remaining: 3, action: func() {
+				switch change {
+				case "tag":
+					tags := filepath.Join(repo.Path, "refs", "tags")
+					if err := os.MkdirAll(tags, 0755); err != nil {
+						t.Fatal(err)
+					}
+					err = os.WriteFile(filepath.Join(tags, "new"), []byte(base.ID), 0644)
+				case "head":
+					err = os.WriteFile(filepath.Join(repo.Path, "refs", "latest"), []byte(base.ID), 0644)
+				case "index":
+					other := *base
+					other.ID = strings.Repeat("e", 40)
+					err = repo.store.PutIndex(&other)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				before = purgeRepoFiles(t, repo)
+			}}
+			if _, err = repo.Purge(scan); err == nil || before == nil {
+				t.Errorf("purge missed changed %s", change)
+			}
+			if !reflect.DeepEqual(before, purgeRepoFiles(t, repo)) {
+				t.Error("purge removed data after the retention set changed")
+			}
+		})
+	}
+}
+
+func TestPurgeStopsWhenRetainedMetadataChanges(t *testing.T) {
+	for _, mode := range []string{"index", "legacy file"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			repo := newAssetTestRepo(t, root, filepath.Join(root, "cloud"), "overwritten", false)
+			prior := assetTestFile(t, repo, "/seed.txt")
+			file := indexSyncUploadFile(t, repo, "/seed.txt", "live", 2)
+			if mode == "legacy file" {
+				file = useLegacySyncUploadFile(t, repo, file)
+			}
+			index, err := repo.Latest()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var before map[string]string
+			// 已标记最新快照，开始枚举对象时，模拟另一进程原位恢复同一 ID 的索引或旧版文件记录。
+			scan := &purgeOnCheck{Context: t.Context(), remaining: 5, action: func() {
+				if mode == "index" {
+					replacement := *index
+					replacement.Files = []string{prior.ID}
+					err = repo.store.PutIndex(&replacement)
+				} else {
+					replacement := *file
+					replacement.Chunks = prior.Chunks
+					if err = repo.store.Remove(file.ID); err == nil {
+						err = repo.store.PutFile(&replacement)
+					}
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				before = purgeRepoFiles(t, repo)
+			}}
+			stat, err := repo.Purge(scan)
+			if err == nil || before == nil || !reflect.DeepEqual(before, purgeRepoFiles(t, repo)) {
+				_, chunkErr := repo.store.GetChunk(prior.Chunks[0])
+				t.Fatalf("replacement missed: stat=%+v chunk retained=%v err=%v", stat, chunkErr == nil, err)
+			}
+		})
+	}
+}
+
+func TestPurgeStopsWhenExpiredIndexIsRefreshed(t *testing.T) {
+	root := t.TempDir()
+	repo := newAssetTestRepo(t, root, filepath.Join(root, "cloud"), "changed", false)
+	head, err := repo.Latest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clone := *head
+	for i := 1; i <= 3; i++ {
+		clone.ID = fmt.Sprintf("%040x", i)
+		if i == 3 {
+			clone.Created -= 365 * dayMillis
+		}
+		if err = repo.store.PutIndex(&clone); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var before map[string]string
+	// 读完四份快照的创建时间后，过期索引在原路径被恢复成近期快照。
+	scan := &purgeOnCheck{Context: t.Context(), remaining: 6, action: func() {
+		clone.Created = head.Created
+		if err = repo.store.PutIndex(&clone); err != nil {
+			t.Fatal(err)
+		}
+		before = purgeRepoFiles(t, repo)
+	}}
+	stat, err := repo.PurgeWithRetention(scan, 180, 2)
+	if err == nil || before == nil || !reflect.DeepEqual(before, purgeRepoFiles(t, repo)) {
+		t.Fatalf("refreshed snapshot was not protected: %+v %v", stat, err)
+	}
+}
+
+func TestPurgeVerifiesAvailableLegacyCheckIndex(t *testing.T) {
+	for _, source := range []string{"check", "full", "tag"} {
+		t.Run(source, func(t *testing.T) {
+			root := t.TempDir()
+			repo := newAssetTestRepo(t, root, filepath.Join(root, "cloud"), "legacy-check", false)
+			earlier := assetTestFile(t, repo, "/seed.txt")
+			file := useLegacySyncUploadFile(t, repo, indexSyncUploadFile(t, repo, "/seed.txt", "live", 2))
+			index, err := repo.Latest()
+			if err != nil {
+				t.Fatal(err)
+			}
+			manifest := newCloudCheckIndex(index.ID, []*entity.File{file})
+			head := *index
+			head.CheckIndexID = manifest.ID
+			if err := repo.UpdateLatest(&head); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(manifest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			name := filepath.Join(repo.Path, "check", "indexes", manifest.ID)
+			if err := os.MkdirAll(filepath.Dir(name), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if source == "tag" {
+				if err := repo.AddTag(head.ID, "retained"); err != nil {
+					t.Fatal(err)
+				}
+				next := head
+				next.ID = util.RandHash()
+				next.CheckIndexID = ""
+				if err := repo.UpdateLatest(&next); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if source != "full" {
+				if err := os.WriteFile(name, repo.store.compressEncoder.EncodeAll(raw, nil), 0644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(filepath.Join(repo.Path, "full-latest.json")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			replace := func(record *entity.File) {
+				t.Helper()
+				if err := repo.store.Remove(record.ID); err != nil {
+					t.Fatal(err)
+				}
+				if err := repo.store.PutFile(record); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// 清理开始前，同 ID 的旧记录已被另一版替换。此前发布的清单仍能辨认正确的分块。
+			other := *file
+			other.Chunks = earlier.Chunks
+			replace(&other)
+			before := purgeRepoFiles(t, repo)
+			stat, err := repo.Purge(t.Context())
+			if err == nil || !reflect.DeepEqual(before, purgeRepoFiles(t, repo)) {
+				_, chunkErr := repo.store.GetChunk(file.Chunks[0])
+				t.Fatalf("purge missed existing conflict: stat=%+v retained=%v err=%v", stat, chunkErr == nil, err)
+			}
+			replace(file)
+			if _, err := repo.Purge(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := repo.store.GetChunk(file.Chunks[0]); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

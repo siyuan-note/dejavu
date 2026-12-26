@@ -172,12 +172,16 @@ func (repo *Repo) Reset() (err error) {
 
 // Purge 清理所有未引用数据，retentionIndexIDs 为保留的索引 ID 列表，如果不传入的话则清理所有未引用数据。
 func (repo *Repo) Purge(ctx stdcontext.Context, retentionIndexIDs ...string) (ret *entity.PurgeStat, err error) {
+	return repo.purge(ctx, retentionIndexIDs, nil)
+}
+
+func (repo *Repo) purge(ctx stdcontext.Context, retentionIndexIDs []string, policy *indexRetention) (ret *entity.PurgeStat, err error) {
 	lock.Lock()
 	defer lock.Unlock()
 	if err = repo.checkAssetState(); err != nil {
 		return
 	}
-	return repo.store.Purge(ctx, retentionIndexIDs...)
+	return repo.store.purge(ctx, retentionIndexIDs, policy, repo.deferredVersion)
 }
 
 var cloudProbeObject = regexp.MustCompile(`^\.s/siyuan-probe-[a-zA-Z0-9]{16}-probe$`)

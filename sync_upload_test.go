@@ -355,7 +355,7 @@ func TestRepairCloudObjectsWaitsForInFlightUploadsOnFailure(t *testing.T) {
 	slow, failed := strings.TrimPrefix(c.slowKey, "objects/"), strings.TrimPrefix(failedKey, "objects/")
 	missing := map[string]bool{slow: true, failed: true}
 	traffic := &TrafficStat{m: &sync.Mutex{}}
-	err := r.repairCloudObjects([]string{slow, failed}, missing, traffic, nil)
+	err := r.repairCloudObjects([]string{slow, failed}, missing, nil, traffic, nil)
 	if !errors.Is(err, c.failure) || missing[slow] || !missing[failed] ||
 		traffic.UploadBytes != 42 || traffic.UploadFileCount != 1 || traffic.APIPut != 1 {
 		t.Fatalf("unexpected repair result: %v, %v, %+v", err, missing, traffic)
@@ -840,7 +840,7 @@ func TestSyncLegacyMixedDownloads(t *testing.T) {
 	changed := *fromPeer
 	changed.Chunks = []string{util.Hash([]byte("edited"))}
 	for range 2 {
-		if err = b.verifyLegacySyncFiles([]*entity.File{&changed}, nil, &TrafficStat{}, nil, nil, true); !errors.Is(err, ErrCloudHistoryMismatch) {
+		if err = b.verifyLegacySyncFiles([]*entity.File{&changed}, nil, &TrafficStat{}, nil, nil, true, nil); !errors.Is(err, ErrCloudHistoryMismatch) {
 			t.Fatalf("cached different version accepted: %v", err)
 		}
 		if b.readLegacySyncFiles()[changed.ID] == changed.ContentID() {

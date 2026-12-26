@@ -441,7 +441,7 @@ func (repo *Repo) writeCloudHistory(indexes *cloud.Indexes, prior cloudHistoryVe
 	if length == 0 {
 		tag = ""
 	}
-	if err = repo.confirmUploadedMetadata(cloudHistoryKey, data, tag, traffic); err != nil {
+	if err = repo.confirmCloudMetadata(cloudHistoryKey, data, tag, traffic); err != nil {
 		return fmt.Errorf("%w: %w", ErrCloudSyncChanged, err)
 	}
 	return nil
