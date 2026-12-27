@@ -34,6 +34,106 @@ func (backend *syncObjectRequests) UploadBytes(key string, data []byte, overwrit
 	return backend.Cloud.UploadBytes(key, data, overwrite)
 }
 
+func TestSyncHiddenConfigVerification(t *testing.T) {
+	for _, onDemand := range []bool{false, true} {
+		t.Run(fmt.Sprintf("onDemand=%t", onDemand), func(t *testing.T) {
+			root := t.TempDir()
+			remote := filepath.Join(root, "cloud")
+			writer := newAssetTestRepo(t, root, remote, "writer", false)
+			reader := newAssetTestRepo(t, root, remote, "reader", onDemand)
+			const rule, config, doc = "/.siyuan/syncignore", "/book/meta", "/book/body.sy"
+			reader.syncDirectoryFromConfig = func(p string) string {
+				if p == config {
+					return "book"
+				}
+				return ""
+			}
+			reader.syncConfigForDocument = func(p string) string {
+				if p == doc {
+					return config
+				}
+				return ""
+			}
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			must(reader.ConfigureSyncSource("source"))
+			must(reader.BindLegacySyncSource())
+			writeAssetTestFile(t, writer, rule, "", 2)
+			writeAssetTestFile(t, writer, config, "config", 2)
+			writeAssetTestFile(t, writer, doc, "original", 2)
+			syncAssetTestRepo(t, writer)
+			syncAssetTestRepo(t, reader)
+			must(os.Remove(writer.absPath(rule)))
+			must(os.Remove(writer.absPath(config)))
+			writeAssetTestFile(t, writer, doc, "new", 3)
+			syncAssetTestRepo(t, writer)
+			syncAssetTestRepo(t, reader)
+
+			verify := func(local, head *entity.Index, want bool) {
+				t.Helper()
+				ok, err := reader.SyncViewVerified(local, head)
+				must(err)
+				if ok != want {
+					t.Fatalf("verified=%v, want %v", ok, want)
+				}
+			}
+			idle := func() (*entity.Index, *entity.Index) {
+				t.Helper()
+				local, err := reader.Latest()
+				must(err)
+				head, err := reader.GetCloudLatestFast(nil)
+				must(err)
+				if local.ID == head.ID {
+					t.Fatal("missing local-only configuration")
+				}
+				verify(local, head, true)
+				// 锁的写入不计入流量统计，检查后端收到的实际请求。
+				meter := &syncObjectRequests{Cloud: reader.cloud, puts: map[string]int{}}
+				reader.cloud = meter
+				m, _, err := reader.Sync(nil)
+				reader.cloud = meter.Cloud
+				must(err)
+				meter.mu.Lock()
+				defer meter.mu.Unlock()
+				if m.DataChanged() || len(meter.puts) != 0 {
+					t.Fatalf("unchanged sync wrote to the backend: %v", meter.puts)
+				}
+				return local, head
+			}
+			local, head := idle()
+			changed := func(index *entity.Index) *entity.Index {
+				other := *index
+				other.Files = slices.Clone(index.Files)
+				other.Files[0] = util.RandHash()
+				return &other
+			}
+			verify(changed(local), head, false)
+			verify(local, changed(head), false)
+			must(reader.ConfigureSyncSource("other"))
+			verify(local, head, false)
+			must(reader.ConfigureSyncSource("source"))
+			writeAssetTestFile(t, reader, config, "private", 4)
+			writeAssetTestFile(t, reader, "/other.txt", "shared", 4)
+			syncAssetTestRepo(t, reader)
+			idle()
+			syncAssetTestRepo(t, writer)
+			requireSyncText(t, writer, "/other.txt", "shared")
+			writeAssetTestFile(t, writer, doc, "changed", 5)
+			syncAssetTestRepo(t, writer)
+			syncAssetTestRepo(t, reader)
+			requireSyncText(t, reader, doc, "changed")
+			requireSyncText(t, reader, config, "private")
+			local, head = idle()
+			must(reader.savePendingHistory(head.ID))
+			verify(local, head, false)
+		})
+	}
+}
+
 func TestSyncReusesEquivalentCloudFileVersions(t *testing.T) {
 	for _, onDemand := range []bool{false, true} {
 		for _, localEdits := range []bool{false, true} {

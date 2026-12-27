@@ -222,7 +222,7 @@ func (repo *Repo) Sync(context map[string]interface{}) (mergeResult *MergeResult
 		if err != nil {
 			return
 		}
-		if cloudLatest.ID == latest.ID && verified == syncHeadKey(cloudLatest) {
+		if repo.unchangedSyncView(latest, cloudLatest, verified) {
 			// 数据一致时不获取云端锁，减少无变更同步的远程请求。
 			if repo.assetDownloads != nil && !repo.assetDownloads.onDemand {
 				err = repo.ensureAllAssets(context)
@@ -922,7 +922,7 @@ func (repo *Repo) mergeSync(mergeResult *MergeResult, localChanged, needSyncClou
 	}
 
 	// 更新本地同步点
-	err = repo.updateVerifiedSyncSource(latest, cloudLatest)
+	err = repo.updateSyncSourceView(latest, cloudLatest, links)
 	if nil != err {
 		logging.LogErrorf("update latest sync failed: %s", err)
 		return
@@ -1012,7 +1012,7 @@ func (repo *Repo) updateCloudIndexes(latest *entity.Index, trafficStat *TrafficS
 
 	// 主引用一经确认，下一轮就必须以本机刚发布的版本为基点。辅助索引失败不能让重试再应用一次删除。
 	// 联接路径可能使云端投影与本机快照不同，基点仍使用本机实际参与合并的版本。
-	baselineErr := repo.updateVerifiedSyncSource(local, latest)
+	baselineErr := repo.updateSyncSourceView(local, latest, links)
 	if err = repo.checkCloudLease("before-auxiliary-indexes"); err != nil {
 		// 此时不再写云端。由后续持锁的一轮核对主引用并补齐历史。
 		logging.LogWarnf("cloud snapshot published, skip auxiliary indexes: %s", err)

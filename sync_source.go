@@ -136,13 +136,71 @@ func syncHeadKey(index *entity.Index) string {
 }
 
 func (repo *Repo) updateVerifiedSyncSource(index, remote *entity.Index) error {
+	return repo.updateSyncSourceView(index, remote, syncLinkView{})
+}
+
+func (repo *Repo) updateSyncSourceView(index, remote *entity.Index, links syncLinkView) error {
 	if err := repo.UpdateLatestSync(index); err != nil {
 		return err
 	}
 	if remote != nil && index.ID == remote.ID {
 		return repo.writeSyncSourceBinding(syncHeadKey(remote))
 	}
+	if repo.onlyLocalSyncConfigs(index, remote, links) {
+		return repo.writeSyncSourceBinding(repo.syncConfigViewKey(index, remote))
+	}
 	return repo.writeSyncSource()
+}
+
+// 旧版未共享规则和配置时，本地快照比云端多出几个配置。只有这些路径不同才能免去下一轮的云端锁。
+// 联接、其他排除项和未发布的编辑仍需重新合并。
+func (repo *Repo) onlyLocalSyncConfigs(local, remote *entity.Index, links syncLinkView) bool {
+	if repo.syncConfigForDocument == nil || repo.syncDirectoryFromConfig == nil || remote == nil || remote.ID == "" ||
+		len(links.cloud) != 0 || len(links.paths) == 0 || len(local.Files) != len(remote.Files)+len(links.paths) {
+		return false
+	}
+	for p := range links.paths {
+		if repo.syncDirectoryFromConfig(p) == "" {
+			return false
+		}
+	}
+	shared := make(map[string]bool, len(remote.Files))
+	for _, id := range remote.Files {
+		shared[id] = true
+	}
+	size := local.Size
+	for _, id := range local.Files {
+		if shared[id] {
+			delete(shared, id)
+			continue
+		}
+		file, err := repo.store.GetFile(id)
+		if err != nil || file == nil || !links.paths[file.Path] {
+			return false
+		}
+		size -= file.Size
+	}
+	return len(shared) == 0 && size == remote.Size
+}
+
+// 复用本机已核对快照的摘要，同时绑定两端清单和同步来源。旧客户端不认识该标记时仍会正常合并。
+const syncConfigViewPrefix = "local-config:"
+
+func (repo *Repo) syncConfigViewKey(local, remote *entity.Index) string {
+	localKey := repo.syncIndexMAC(local, syncConfigViewPrefix)
+	remoteKey := repo.syncIndexMAC(remote, syncConfigViewPrefix)
+	if len(localKey) == 0 || len(remoteKey) == 0 {
+		return ""
+	}
+	return syncConfigViewPrefix + hex.EncodeToString(localKey) + ":" + hex.EncodeToString(remoteKey)
+}
+
+func (repo *Repo) unchangedSyncView(local, remote *entity.Index, verified string) bool {
+	if local.ID == remote.ID {
+		return verified == syncHeadKey(remote)
+	}
+	return repo.syncDirectoryFromConfig != nil && repo.syncConfigForDocument != nil &&
+		strings.HasPrefix(verified, syncConfigViewPrefix) && verified == repo.syncConfigViewKey(local, remote)
 }
 
 func validSyncBaseline(id string) bool {
@@ -202,10 +260,25 @@ func (repo *Repo) SyncSourceChanged() (bool, error) {
 
 // SyncHeadVerified 供启动预取判断同 ID 的快照能否跳过后台同步。预取可能还没有读取云端清单。
 func (repo *Repo) SyncHeadVerified(id string) (bool, error) {
+	return repo.syncSourceVerified(func(key string) bool { return strings.HasPrefix(key, id+":") })
+}
+
+// SyncViewVerified 在启动预取时也识别只保留了本机配置的快照，待完成的发布仍需交给同步流程处理。
+func (repo *Repo) SyncViewVerified(local, remote *entity.Index) (bool, error) {
+	if local == nil || remote == nil || remote.ID == "" {
+		return false, nil
+	}
+	if local.ID == remote.ID {
+		return repo.SyncHeadVerified(local.ID)
+	}
+	return repo.syncSourceVerified(func(key string) bool { return repo.unchangedSyncView(local, remote, key) })
+}
+
+func (repo *Repo) syncSourceVerified(matches func(string) bool) (bool, error) {
 	lock.Lock()
 	defer lock.Unlock()
 	key, changed, err := repo.syncSourceStatus()
-	if err != nil || changed || !strings.HasPrefix(key, id+":") {
+	if err != nil || changed || !matches(key) {
 		return false, err
 	}
 	if pending, err := repo.readPendingSiYuanPublication(); err != nil || pending != nil {

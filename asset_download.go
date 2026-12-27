@@ -1124,7 +1124,7 @@ func (repo *Repo) finishAssetSync(merge *MergeResult, localChanged, publish bool
 		if err = repo.updateCloudIndexes(target, traffic, context, links, base); err != nil {
 			return err
 		}
-	} else if err = repo.updateVerifiedSyncSource(target, cloudLatest); err != nil {
+	} else if err = repo.updateSyncSourceView(target, cloudLatest, links); err != nil {
 		return err
 	}
 	if !repo.assetDownloads.onDemand {
