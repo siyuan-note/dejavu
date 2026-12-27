@@ -145,6 +145,28 @@ func (repo *Repo) archiveUncertainSyncRemovals(base, local, cloud []*entity.File
 		previous, current := repo.syncIgnoreFile(base), repo.syncIgnoreFile(cloud)
 		uncertain = previous == nil || current == nil || previous.Updated != current.Updated || !equalFileContent(previous, current)
 	}
+	if (!uncertain || len(removed) > 0) && repo.onSyncDirectoryRemoved != nil && repo.syncDirectoryFromConfig != nil {
+		var planned map[string]*entity.File
+		for _, file := range merge.Removes {
+			dir := repo.syncDirectoryFromConfig(file.Path)
+			if dir == "" || dir != syncRootDir(file.Path) || dirs[dir] {
+				continue
+			}
+			if planned == nil {
+				planned = filesByPath(merge.Removes)
+			}
+			extra, err := repo.hasLocalDirectoryFiles(dir, planned)
+			if err != nil {
+				return err
+			}
+			if extra {
+				if dirs == nil {
+					dirs = map[string]bool{}
+				}
+				dirs[dir] = true
+			}
+		}
+	}
 	if !uncertain && len(dirs) == 0 && len(unconfigured) == 0 && len(originals) == 0 {
 		return nil
 	}
@@ -197,10 +219,48 @@ func (repo *Repo) archiveUncertainSyncRemovals(base, local, cloud []*entity.File
 	for _, file := range files {
 		archived[file.Path] = true
 	}
-	if err = repo.saveSyncRemovedDirs(history, local, cloud, merge.Removes, archived, interrupted); err != nil {
+	if err = repo.saveSyncRemovedDirs(history, local, cloud, merge, archived, interrupted); err != nil {
 		return fmt.Errorf("%w: %w", ErrCloudGenerateConflictHistory, err)
 	}
 	return nil
+}
+
+// 忽略的正文和附件不在快照中。只检查即将删除配置的目录，找到首个本机文件即可停止。
+func (repo *Repo) hasLocalDirectoryFiles(dir string, planned map[string]*entity.File) (found bool, err error) {
+	err = filepath.WalkDir(repo.absPath(dir), func(name string, entry os.DirEntry, readErr error) error {
+		if readErr != nil {
+			if errors.Is(readErr, os.ErrNotExist) {
+				return nil
+			}
+			return readErr
+		}
+		if entry.IsDir() {
+			if err := repo.checkoutCanceled(); err != nil {
+				return err
+			}
+			if linked, err := isWorkspaceLink(name); err != nil {
+				return err
+			} else if linked {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if entry.Type().IsRegular() && planned[repo.relPath(name)] == nil {
+			found = true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return
+}
+
+func (repo *Repo) notifySyncRemoval(file *entity.File, archived map[string]string) {
+	if repo.checkoutHooks.Removed != nil {
+		repo.checkoutHooks.Removed(file)
+	}
+	if history := archived[file.Path]; history != "" && repo.onSyncDirectoryRemoved != nil {
+		repo.onSyncDirectoryRemoved(repo.absPath(syncRootDir(file.Path)), history)
+	}
 }
 
 func (repo *Repo) writeSyncHistoryFiles(merge *MergeResult, files []*entity.File, context map[string]interface{}) (string, error) {
@@ -229,14 +289,15 @@ func (repo *Repo) writeSyncHistoryFiles(merge *MergeResult, files []*entity.File
 const SyncRemovedDirsFile = ".sync-removed-dirs.json"
 
 // 归档全部成功后再登记。保留了本地修改或云端仍有文件的目录不能作为完整备份。
-func (repo *Repo) saveSyncRemovedDirs(history string, local, cloud, removes []*entity.File, archived map[string]bool, interrupted syncCheckoutBase) error {
+func (repo *Repo) saveSyncRemovedDirs(history string, local, cloud []*entity.File, merge *MergeResult, archived map[string]bool, interrupted syncCheckoutBase) error {
+	removes := merge.Removes
 	dirs := map[string]bool{}
-	configured := map[string]bool{}
+	configured := map[string]string{}
 	for _, file := range removes {
 		if dir := syncRootDir(file.Path); dir != "" && !strings.HasPrefix(dir, ".") {
 			dirs[dir] = true
 			if repo.syncDirectoryFromConfig != nil && repo.syncDirectoryFromConfig(file.Path) == dir {
-				configured[dir] = true
+				configured[dir] = file.Path
 			}
 		}
 	}
@@ -250,7 +311,7 @@ func (repo *Repo) saveSyncRemovedDirs(history string, local, cloud, removes []*e
 		if removed[file.Path] == nil {
 			delete(dirs, dir)
 		} else if !archived[file.Path] {
-			if !configured[dir] || !repo.deferredVersion(file) {
+			if configured[dir] == "" || !repo.deferredVersion(file) {
 				delete(dirs, dir)
 				continue
 			}
@@ -285,7 +346,18 @@ func (repo *Repo) saveSyncRemovedDirs(history string, local, cloud, removes []*e
 	if err != nil {
 		return err
 	}
-	return gulu.File.WriteFileSafer(filepath.Join(history, SyncRemovedDirsFile), data, 0600)
+	if err = gulu.File.WriteFileSafer(filepath.Join(history, SyncRemovedDirsFile), data, 0600); err != nil {
+		return err
+	}
+	if repo.onSyncDirectoryRemoved != nil && len(configured) > 0 {
+		merge.archivedDirs = map[string]string{}
+		for dir, config := range configured {
+			if dirs[dir] {
+				merge.archivedDirs[config] = filepath.Join(history, dir)
+			}
+		}
+	}
+	return nil
 }
 
 // 不知道调用方如何组合本机规则时，不能用旧过滤条件产生的清单决定删除或上传。

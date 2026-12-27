@@ -2,6 +2,7 @@ package dejavu
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -93,12 +94,181 @@ func TestSyncRemovedDirsOnlyCompleteHistory(t *testing.T) {
 	files := append([]*entity.File{local}, removes...)
 	archived := map[string]bool{whole.Path: true, modified.Path: true, partial.Path: true, kept.Path: true, retry.Path: true}
 	interrupted := syncCheckoutBase{"/retry/removed.sy": nil}
-	if err := (&Repo{}).saveSyncRemovedDirs(history, files, []*entity.File{cloud}, removes, archived, interrupted); err != nil {
+	if err := (&Repo{}).saveSyncRemovedDirs(history, files, []*entity.File{cloud}, &MergeResult{Removes: removes}, archived, interrupted); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(filepath.Join(history, SyncRemovedDirsFile))
 	if err != nil || string(data) != `["whole"]` {
 		t.Fatalf("unexpected complete directories: %s %v", data, err)
+	}
+}
+
+func TestSyncDirectoryRemovalPreservesLocalFiles(t *testing.T) {
+	for _, onDemand := range []bool{false, true} {
+		for _, manual := range []bool{false, true} {
+			for _, scenario := range []string{"clean", "ignored", "concurrent"} {
+				name := fmt.Sprintf("%s/onDemand=%t/manual=%t", scenario, onDemand, manual)
+				t.Run(name, func(t *testing.T) {
+					root := t.TempDir()
+					remote := filepath.Join(root, "cloud")
+					writer := newAssetTestRepo(t, root, remote, "a", false)
+					reader := newAssetTestRepo(t, root, remote, "b", onDemand)
+					must := func(err error) {
+						t.Helper()
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+					const config, first, second = "/book/meta", "/book/first.sy", "/book/dir/second.sy"
+					const ignored = "/book/dir/local.bin"
+					reader.syncDirectoryFromConfig = func(p string) string {
+						if p == config {
+							return "book"
+						}
+						return ""
+					}
+					reader.IgnoreLines = []string{ignored}
+					var archived, edited string
+					reader.onSyncDirectoryRemoved = func(dataDir, historyDir string) {
+						if _, err := os.Stat(reader.absPath(config)); !os.IsNotExist(err) {
+							t.Fatalf("configuration still present: %v", err)
+						}
+						if archived != "" || dataDir != reader.absPath("/book") {
+							t.Fatalf("unexpected archive: %s %s", dataDir, historyDir)
+						}
+						archived = historyDir
+					}
+					files := []string{config, first, second}
+					writeAssetTestFile(t, writer, "/.siyuan/syncignore", ignored, 2)
+					for _, p := range files {
+						writeAssetTestFile(t, writer, p, p, 2)
+					}
+					syncAssetTestRepo(t, writer)
+					syncAssetTestRepo(t, reader)
+					for _, p := range files {
+						must(os.Remove(writer.absPath(p)))
+					}
+					syncAssetTestRepo(t, writer)
+					if scenario == "ignored" {
+						writeAssetTestFile(t, reader, ignored, "local", 3)
+					}
+					_, err := reader.Index("before", true, nil)
+					must(err)
+					apply := reader.Sync
+					if manual {
+						apply = reader.SyncDownload
+					}
+					if scenario == "concurrent" {
+						// 在第一篇正文删除后改写另一篇。重试时需要用前一轮已删除的版本补全归档。
+						reader.SetCheckoutHooks(CheckoutHooks{Removed: func(file *entity.File) {
+							if edited == "" {
+								edited = first
+								if file.Path == first {
+									edited = second
+								}
+								writeAssetTestFile(t, reader, edited, "new edit", 5)
+							}
+						}})
+						if _, _, err = apply(nil); !errors.Is(err, ErrIndexFileChanged) || archived != "" {
+							t.Fatalf("unexpected concurrent deletion: %v %s", err, archived)
+						}
+						reader.SetCheckoutHooks(CheckoutHooks{})
+						requireSyncText(t, reader, config, config)
+						requireSyncText(t, reader, edited, "new edit")
+						if onDemand {
+							_, _, err = reader.RecoverAssetDownloads(nil)
+							must(err)
+						}
+						_, err = reader.Index("retry", true, nil)
+						must(err)
+					}
+					merge, _, err := apply(nil)
+					must(err)
+					if scenario == "clean" {
+						if archived != "" || merge.HasHistory() {
+							t.Fatalf("unexpected extra archive: %s %v", archived, merge.HistoryPaths)
+						}
+						return
+					}
+					if scenario == "ignored" {
+						requireSyncText(t, reader, ignored, "local")
+					}
+					if archived == "" {
+						t.Fatal("no complete archive")
+					}
+					for _, p := range files {
+						want := p
+						if p == edited {
+							want = "new edit"
+						}
+						data, err := os.ReadFile(filepath.Join(archived, strings.TrimPrefix(p, "/book/")))
+						if err != nil || string(data) != want {
+							t.Errorf("unexpected archived %s: %q %v", p, data, err)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestSyncDirectoryWithOnlyAssets(t *testing.T) {
+	for _, onDemand := range []bool{false, true} {
+		t.Run(fmt.Sprintf("onDemand=%t", onDemand), func(t *testing.T) {
+			root := t.TempDir()
+			remote := filepath.Join(root, "cloud")
+			writer := newAssetTestRepo(t, root, remote, "writer", false)
+			reader := newAssetTestRepo(t, root, remote, "reader", onDemand)
+			const dir = "20260807000000-abcdefg"
+			const config, doc = "/" + dir + "/meta", "/" + dir + "/body.sy"
+			const asset, rule = "/" + dir + "/assets/a.png", "/.siyuan/syncignore"
+			reader.syncDirectoryFromConfig = func(p string) string {
+				if p == config {
+					return dir
+				}
+				return ""
+			}
+			reader.syncConfigForDocument = func(p string) string {
+				if p == doc {
+					return config
+				}
+				return ""
+			}
+			for _, p := range []string{config, doc, asset} {
+				writeAssetTestFile(t, writer, p, p, 2)
+			}
+			writeAssetTestFile(t, writer, rule, "", 2)
+			syncAssetTestRepo(t, writer)
+			syncAssetTestRepo(t, reader)
+			for _, p := range []string{config, doc, rule} {
+				if err := os.Remove(writer.absPath(p)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeAssetTestFile(t, writer, asset, "new asset", 5)
+			syncAssetTestRepo(t, writer)
+			merge, _, err := reader.Sync(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range merge.Removes {
+				if f.Path == config {
+					t.Fatal("reported an entire directory as removed while assets are still present")
+				}
+			}
+			requireSyncText(t, reader, config, config)
+			if onDemand {
+				if _, err := os.Stat(reader.absPath(asset)); !os.IsNotExist(err) {
+					t.Fatalf("unexpected asset download: %v", err)
+				}
+			} else {
+				requireSyncText(t, reader, asset, "new asset")
+			}
+			syncAssetTestRepo(t, reader)
+			fresh := newAssetTestRepo(t, root, remote, "fresh", false)
+			syncAssetTestRepo(t, fresh)
+			requireSyncText(t, fresh, asset, "new asset")
+		})
 	}
 }
 

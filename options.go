@@ -23,6 +23,9 @@ type Options struct {
 	SyncDirectoryFromConfig func(path string) string
 	// SyncConfigForDocument 返回正文所属的完整配置路径，其他文件返回空字符串。与 SyncDirectoryFromConfig 配合使用。
 	SyncConfigForDocument func(path string) string
+	// OnSyncDirectoryRemoved 在整目录同步历史写入且配置删除后通知应用，可将未参与同步的本地文件与该历史一起保留。
+	// 两个参数分别是工作区和本次历史中的目录绝对路径。回调不得重入仓库操作。
+	OnSyncDirectoryRemoved func(dataDir, historyDir string)
 	// PathFilter 返回是否忽略当前条目，目录剪枝通过 filepath.SkipDir 表示。
 	PathFilter func(os.FileInfo, string) (bool, error)
 	// OnCloudIndexList 接收 refs/ 列举及 S3 面板清单读取结果，nil 表示成功（含空列表），不改变同步的回退行为。
@@ -49,6 +52,7 @@ func NewRepoWithOptions(options Options) (*Repo, error) {
 	repo.onCloudIndexList = options.OnCloudIndexList
 	repo.syncDirectoryFromConfig = options.SyncDirectoryFromConfig
 	repo.syncConfigForDocument = options.SyncConfigForDocument
+	repo.onSyncDirectoryRemoved = options.OnSyncDirectoryRemoved
 	repo.repairWidgetPathsOnDownload = options.RepairWidgetPathsOnDownload
 	repo.preferCanonicalPathsOnDownload = options.PreferCanonicalPathsOnDownload
 	repo.ignoreRulePath = ""

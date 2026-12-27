@@ -120,7 +120,7 @@ func (repo *Repo) syncLinkedPaths(localFiles []*entity.File, fileGroups ...[]*en
 			}
 		}
 	}
-	// 3.9.0 的 .siyuan/ 规则可能同时隐藏规则本身和笔记本配置，正文仍在云端。
+	// 3.9.0 的 .siyuan/ 规则可能同时隐藏规则本身和笔记本配置，正文或附件仍在云端。
 	// 保留本机现有配置，不与旧设备反复上传、排除同一个文件。
 	if repo.syncDirectoryFromConfig != nil && repo.ignoreRulePath != "" && len(fileGroups) > 0 &&
 		repo.syncIgnoreFile(fileGroups[0]) == nil {

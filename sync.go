@@ -58,6 +58,7 @@ type MergeResult struct {
 	HistoryPaths                []string  // 已生成同步历史的文件路径
 	AdditionalHistoryTime       time.Time `json:"-"` // 同一路径两个版本分别归档时，另一份历史所在的时间目录
 	reincluded                  []*entity.File
+	archivedDirs                map[string]string
 
 	UpsertPetals []string // storage/petal/petals.json 中变更的插件，在思源中计算并填充
 	RemovePetals []string // storage/petal/petals.json 中删除的插件，在思源中计算并填充
@@ -799,7 +800,7 @@ func (repo *Repo) restoreFiles(mergeResult *MergeResult, base cloudSyncBase, bas
 		logging.LogErrorf("checkout files failed: %s", err)
 		return
 	}
-	err = repo.removeFiles(mergeResult.Removes, renames, context, before)
+	err = repo.removeFiles(mergeResult, renames, context, before)
 	if nil != err {
 		logging.LogErrorf("remove files failed: %s", err)
 		return

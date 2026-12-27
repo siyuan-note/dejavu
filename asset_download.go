@@ -77,13 +77,14 @@ type assetDownloadState struct {
 
 // assetApply 在修改工作空间前保存目标和前置版本，恢复时保留额外的本地修改。
 type assetApply struct {
-	Source   string                  `json:"source,omitempty"`
-	Index    *entity.Index           `json:"index"`
-	Base     *entity.Index           `json:"base"`
-	Deferred map[string]*entity.File `json:"deferred"`
-	Upserts  []*entity.File          `json:"upserts"`
-	Removes  []*entity.File          `json:"removes"`
-	Before   map[string]*entity.File `json:"before"`
+	Source       string                  `json:"source,omitempty"`
+	Index        *entity.Index           `json:"index"`
+	Base         *entity.Index           `json:"base"`
+	Deferred     map[string]*entity.File `json:"deferred"`
+	Upserts      []*entity.File          `json:"upserts"`
+	Removes      []*entity.File          `json:"removes"`
+	Before       map[string]*entity.File `json:"before"`
+	archivedDirs map[string]string       // 只在本轮使用，配置仍在的中断任务恢复时会重新计算整目录归档。
 }
 
 func (pending *assetApply) writesFiles() bool {
@@ -1061,7 +1062,7 @@ func (repo *Repo) finishAssetSync(merge *MergeResult, localChanged, publish bool
 	} else if target.ID != cloudLatest.ID {
 		cloudFileVersions = nil
 	}
-	pending := &assetApply{Source: repo.syncSource, Index: target, Base: cloudLatest,
+	pending := &assetApply{Source: repo.syncSource, Index: target, Base: cloudLatest, archivedDirs: merge.archivedDirs,
 		Deferred: map[string]*entity.File{}, Before: map[string]*entity.File{}}
 	// 只对本轮接收的文件判断是否延期。其余资源沿用索引时的状态，避免把后台传输期间的删除
 	// 当成未下载，或把刚出现、尚未索引的本地副本当成已下载。
@@ -1255,6 +1256,11 @@ func (repo *Repo) applyAssetChanges(context map[string]interface{}, resuming boo
 		if previous, done := applied[f.Path]; done && previous == nil || ignored(f.Path) {
 			continue
 		}
+		// 正文删除期间发现新编辑时，保留排在最后的配置和待处理记录。
+		// 恢复时才能按原同步点重新归档整本笔记本，避免清理残留目录时带走新编辑。
+		if localChangeErr != nil && repo.syncDirectoryFromConfig != nil && repo.syncDirectoryFromConfig(f.Path) != "" {
+			return localChangeErr
+		}
 		if err := repo.prepareCheckout(); err != nil {
 			return err
 		}
@@ -1280,14 +1286,15 @@ func (repo *Repo) applyAssetChanges(context map[string]interface{}, resuming boo
 			return os.Remove(abs)
 		}(); err != nil {
 			if errors.Is(err, ErrIndexFileChanged) {
+				if repo.syncDirectoryFromConfig != nil && repo.syncDirectoryFromConfig(f.Path) != "" {
+					return err
+				}
 				localChangeErr = err
 				continue
 			}
 			return err
 		}
-		if repo.checkoutHooks.Removed != nil {
-			repo.checkoutHooks.Removed(f)
-		}
+		repo.notifySyncRemoval(f, pending.archivedDirs)
 	}
 	if err := repo.checkoutCanceled(); err != nil {
 		return err

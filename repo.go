@@ -72,6 +72,7 @@ type Repo struct {
 
 	syncDirectoryFromConfig        func(string) string
 	syncConfigForDocument          func(string) string
+	onSyncDirectoryRemoved         func(string, string)
 	repairWidgetPathsOnDownload    bool
 	preferCanonicalPathsOnDownload bool
 
@@ -1735,7 +1736,8 @@ func (repo *Repo) openFile(file *entity.File) (ret []byte, err error) {
 	return
 }
 
-func (repo *Repo) removeFiles(files []*entity.File, renames caseRenamePlan, context map[string]interface{}, before map[string]*entity.File) (err error) {
+func (repo *Repo) removeFiles(merge *MergeResult, renames caseRenamePlan, context map[string]interface{}, before map[string]*entity.File) (err error) {
+	files := merge.Removes
 	total := len(files)
 	if 1 > total {
 		return
@@ -1769,9 +1771,7 @@ func (repo *Repo) removeFiles(files []*entity.File, renames caseRenamePlan, cont
 				return
 			}
 		}
-		if repo.checkoutHooks.Removed != nil {
-			repo.checkoutHooks.Removed(file)
-		}
+		repo.notifySyncRemoval(file, merge.archivedDirs)
 		eventbus.Publish(eventbus.EvtCheckoutRemoveFile, context, i+1, total)
 	}
 	return

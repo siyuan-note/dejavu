@@ -160,7 +160,8 @@ func syncRootDir(p string) string {
 	return dir
 }
 
-// 3.9.0 可能在收到整本删除后只发布离线编辑的文档。只有正文仍存在而配置缺失时才需要保留另一端的配置。
+// 3.9.0 可能只发布正文，或排除配置和正文后仍保留附件。目录内只要还有同步文件就不是整目录删除，
+// 否则应用层清理无配置目录时会移走仍在同步的文件，下一轮再把这些删除传回云端。
 func (repo *Repo) missingSyncConfigs(configs, files []*entity.File) map[string]bool {
 	missing := map[string]bool{}
 	if repo.syncDirectoryFromConfig == nil || repo.syncConfigForDocument == nil || len(configs) == 0 || len(files) == 0 {
@@ -184,7 +185,7 @@ func (repo *Repo) missingSyncConfigs(configs, files []*entity.File) map[string]b
 		if config == file.Path {
 			delete(byDir, dir)
 			delete(missing, config)
-		} else if !missing[config] && repo.syncConfigForDocument(file.Path) == config {
+		} else {
 			missing[config] = true
 		}
 	}
