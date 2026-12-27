@@ -536,6 +536,13 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 		if err = repo.prepareCheckout(); err != nil {
 			return
 		}
+		if reload := repo.checkoutHooks.ReloadIgnoreLines; reload != nil {
+			lines, loadErr := reload()
+			if loadErr != nil {
+				return loadErr
+			}
+			repo.IgnoreLines = lines
+		}
 		// 调用方已停止输入并排空写入；基于当前磁盘快照重新计算合并，保留后台传输期间的编辑。
 		fresh, indexErr := func() (*entity.Index, error) {
 			applied := repo.checkoutHooks.Applied
@@ -547,6 +554,11 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 			return indexErr
 		}
 		if fresh.ID != latest.ID {
+			if repo.checkoutHooks.ReloadIgnoreLines == nil && repo.ignoreRulePath != "" {
+				if err = repo.checkUnchangedIgnoreRule(latestFiles, fresh); err != nil {
+					return err
+				}
+			}
 			next := &MergeResult{Time: mergeResult.Time, RecoveredPublication: mergeResult.RecoveredPublication}
 			err = repo.sync0(context, base, cloudLatest, fresh, originalCloudFiles, conflicts, next, trafficStat, true)
 			*mergeResult = *next

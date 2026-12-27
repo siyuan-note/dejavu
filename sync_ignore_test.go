@@ -34,6 +34,108 @@ func TestIndexRechecksSameStampIgnoreRule(t *testing.T) {
 	}
 }
 
+func TestSyncRechecksIgnoreAfterSavingEdits(t *testing.T) {
+	for _, scenario := range []string{"ignore", "edit", "include", "edit-on-demand", "ignore-on-demand", "include-on-demand",
+		"deferred-on-demand", "unavailable", "read-error"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := t.TempDir()
+			remote := filepath.Join(root, "cloud")
+			writer := newAssetTestRepo(t, root, remote, "writer", false)
+			reader := newAssetTestRepo(t, root, remote, "reader", strings.HasSuffix(scenario, "-on-demand"))
+			const rule = "/.siyuan/syncignore"
+			p, before := "/notes.txt", "/dummy.txt"
+			if scenario == "deferred-on-demand" {
+				p, before = "/assets/notes.txt", "/assets/dummy.txt"
+			}
+			after := p
+			include := strings.HasPrefix(scenario, "include")
+			if include {
+				before, after = after, before
+			}
+			writeAssetTestFile(t, writer, rule, before, 2)
+			writer.IgnoreLines = []string{before}
+			writeAssetTestFile(t, writer, p, "original", 2)
+			syncAssetTestRepo(t, writer)
+			syncAssetTestRepo(t, reader)
+			reader.IgnoreLines = []string{before, "/local.txt"}
+			if scenario == "deferred-on-demand" {
+				if _, err := os.Stat(reader.absPath(p)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("resource should still be deferred: %v", err)
+				}
+			}
+			if include {
+				writeAssetTestFile(t, reader, p, "original", 2)
+			}
+			if err := os.Remove(writer.absPath(p)); err != nil {
+				t.Fatal(err)
+			}
+			writeAssetTestFile(t, writer, "/incoming.txt", "incoming", 3)
+			syncAssetTestRepo(t, writer)
+			if _, err := reader.Index("before transfer", true, nil); err != nil {
+				t.Fatal(err)
+			}
+			// 后台传输完成时才保存本机规则和其他编辑。新旧规则的时间和大小相同。
+			want, saved, loads := "original", false, 0
+			hooks := CheckoutHooks{Apply: func() error {
+				if !saved {
+					saved = true
+					writeAssetTestFile(t, reader, rule, after, 2)
+					writeAssetTestFile(t, reader, "/local.txt", "device only", 4)
+					if strings.HasPrefix(scenario, "edit") {
+						want = "modified"
+						writeAssetTestFile(t, reader, p, want, 4)
+					}
+				}
+				return nil
+			}}
+			if scenario != "unavailable" {
+				hooks.ReloadIgnoreLines = func() ([]string, error) {
+					loads++
+					if scenario == "read-error" {
+						return nil, os.ErrPermission
+					}
+					data, err := os.ReadFile(reader.absPath(rule))
+					return []string{string(data), "/local.txt"}, err
+				}
+			}
+			reader.SetCheckoutHooks(hooks)
+			result, traffic, err := reader.Sync(nil)
+			requireSyncText(t, reader, p, want)
+			if scenario == "unavailable" || scenario == "read-error" {
+				expected := ErrIndexFileChanged
+				if scenario == "read-error" {
+					expected = os.ErrPermission
+				}
+				if !errors.Is(err, expected) || traffic.APIPut != 0 {
+					t.Fatalf("unexpected merge with stale rules: %v %v", traffic, err)
+				}
+				if _, err = os.Stat(reader.absPath("/incoming.txt")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("applied before checking rules: %v", err)
+				}
+				reader.SetCheckoutHooks(CheckoutHooks{})
+				reader.IgnoreLines = []string{after, "/local.txt"}
+				syncAssetTestRepo(t, reader)
+				requireSyncText(t, reader, p, want)
+			} else if err != nil || result.ConflictCount() != 0 || loads != 1 {
+				t.Fatalf("result=%+v loads=%d err=%v", result, loads, err)
+			}
+			requireSyncText(t, reader, "/incoming.txt", "incoming")
+			head, err := reader.GetCloudLatest(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			files, err := reader.GetFiles(head)
+			if err != nil {
+				t.Fatal(err)
+			}
+			byPath := filesByPath(files)
+			if (byPath[p] != nil) != include || byPath["/local.txt"] != nil {
+				t.Fatalf("wrong files after reload: %+v", byPath)
+			}
+		})
+	}
+}
+
 func TestSyncNewIgnoreAndRemoteAddition(t *testing.T) {
 	for _, scenario := range []string{"local", "absent", "matching", "local-on-demand", "absent-on-demand", "matching-on-demand"} {
 		t.Run(scenario, func(t *testing.T) {

@@ -15,6 +15,26 @@ func (repo *Repo) changesIgnoreRule(merge *MergeResult) bool {
 	return repo.ignoreRulePath != "" && (slices.ContainsFunc(merge.Upserts, isRule) || slices.ContainsFunc(merge.Removes, isRule))
 }
 
+// 不知道调用方如何组合本机规则时，不能用旧过滤条件产生的清单决定删除或上传。
+func (repo *Repo) checkUnchangedIgnoreRule(previous []*entity.File, next *entity.Index) error {
+	rule := func(files []*entity.File) *entity.File {
+		for _, file := range files {
+			if file.Path == repo.ignoreRulePath {
+				return file
+			}
+		}
+		return nil
+	}
+	files, err := repo.getFiles(next.Files)
+	if err != nil {
+		return err
+	}
+	if !equalFileContent(rule(previous), rule(files)) {
+		return ErrIndexFileChanged
+	}
+	return nil
+}
+
 type syncIgnoreRules struct {
 	selected   *ignore.GitIgnore
 	cloud      *entity.File
