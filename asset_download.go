@@ -1,7 +1,6 @@
 package dejavu
 
 import (
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -140,7 +139,6 @@ func sameAssetVersion(a, b *entity.File) bool {
 
 func validAssetFile(file *entity.File) bool {
 	return assetFileProblem(file) == ""
-
 }
 
 func assetFileProblem(file *entity.File) string {
@@ -150,13 +148,17 @@ func assetFileProblem(file *entity.File) string {
 	if !strings.HasPrefix(file.Path, "/") || path.Clean(file.Path) != file.Path || strings.ContainsAny(file.Path, "\\:\x00") {
 		return "invalid path"
 	}
+	return fileMetadataProblem(file)
+}
+
+func fileMetadataProblem(file *entity.File) string {
 	if file.Size < 0 {
 		return "negative size"
 	}
 	if len(file.ID) != 40 {
 		return "invalid file ID length"
 	}
-	if _, err := hex.DecodeString(file.ID); err != nil {
+	if !util.IsValidID(file.ID) {
 		return "invalid file ID"
 	}
 	if len(file.Chunks) == 0 {
@@ -166,7 +168,7 @@ func assetFileProblem(file *entity.File) string {
 		if len(id) != 40 {
 			return "invalid chunk ID length"
 		}
-		if _, err := hex.DecodeString(id); err != nil {
+		if !util.IsValidID(id) {
 			return "invalid chunk ID"
 		}
 	}

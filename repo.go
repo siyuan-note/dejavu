@@ -2156,7 +2156,8 @@ func (repo *Repo) walkSnapshotFiles(context map[string]interface{}) (files []*en
 			return nil
 		}
 
-		files = append(files, entity.NewFile(p, info.Size(), info.ModTime().UnixMilli()))
+		// 扫描只收集属性，未变化的文件沿用原记录，有变化的文件在分块完成后才确定内容 ID。
+		files = append(files, &entity.File{Path: p, Size: info.Size(), Updated: info.ModTime().UnixMilli()})
 		stamps[p] = stampFile(path, info)
 		eventbus.Publish(eventbus.EvtIndexWalkData, context, p)
 		return nil

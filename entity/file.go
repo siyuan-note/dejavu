@@ -47,18 +47,19 @@ func NewFile(path string, size int64, updated int64) (ret *File) {
 
 // ContentID 将新文件记录绑定到路径、毫秒时间、大小和有序分块；历史记录继续使用索引保存的 ID。
 func (f *File) ContentID() string {
-	var buf bytes.Buffer
-	buf.WriteString("file-v2\x00")
-	buf.WriteString(f.Path)
-	buf.WriteByte(0)
-	buf.WriteString(strconv.FormatInt(f.Updated, 10))
-	buf.WriteByte(0)
-	buf.WriteString(strconv.FormatInt(f.Size, 10))
+	// 校验完整索引时每个文件都会编码一次。常见的单分块文档可以直接在栈上完成编码。
+	var storage [192]byte
+	buf := append(storage[:0], "file-v2\x00"...)
+	buf = append(buf, f.Path...)
+	buf = append(buf, 0)
+	buf = strconv.AppendInt(buf, f.Updated, 10)
+	buf = append(buf, 0)
+	buf = strconv.AppendInt(buf, f.Size, 10)
 	for _, chunk := range f.Chunks {
-		buf.WriteByte(0)
-		buf.WriteString(chunk)
+		buf = append(buf, 0)
+		buf = append(buf, chunk...)
 	}
-	return util.Hash(buf.Bytes())
+	return util.Hash(buf)
 }
 
 func (f *File) SecUpdated() int64 {

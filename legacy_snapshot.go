@@ -106,6 +106,7 @@ func (repo *Repo) legacySnapshotFiles(latest *entity.Index) ([]*entity.File, err
 }
 
 func validRecoveryFile(file *entity.File, id string) bool {
-	return validAssetFile(file) && file.ID == id && validDownloadPath(file.Path) &&
+	// 恢复路径检查已包含常规路径约束，完整索引中的每个路径只需处理一次。
+	return file != nil && file.ID == id && validDownloadPath(file.Path) && fileMetadataProblem(file) == "" &&
 		(file.ContentID() == id || entity.NewFile(file.Path, file.Size, file.Updated).ID == id)
 }

@@ -255,7 +255,8 @@ func (repo *Repo) matchesObservedContent(file *entity.File, stamp fileStamp) (bo
 
 func (repo *Repo) diffLocalFiles(files, previous []*entity.File, stamps map[string]fileStamp, fullCheck bool) (upserts, removes []*entity.File, err error) {
 	byPath := filesByPath(previous)
-	physical := filesByPath(files)
+	// 本机文件已经在扫描结果中，仅补充未落盘的逻辑资源，无需再为整个工作区建一份路径表。
+	deferred := make(map[string]bool, max(0, len(files)-len(stamps)))
 	for i, file := range files {
 		if err = repo.checkoutCanceled(); err != nil {
 			return
@@ -267,6 +268,7 @@ func (repo *Repo) diffLocalFiles(files, previous []*entity.File, stamps map[stri
 		}
 		stamp, onDisk := stamps[file.Path]
 		if !onDisk {
+			deferred[file.Path] = true
 			if !equalFile(file, old) {
 				upserts = append(upserts, file)
 			}
@@ -292,7 +294,7 @@ func (repo *Repo) diffLocalFiles(files, previous []*entity.File, stamps map[stri
 	ignoreMatcher := repo.ignoreMatcher()
 	links := repo.newWorkspaceLinkProbe()
 	for _, file := range previous {
-		if physical[file.Path] == nil {
+		if _, onDisk := stamps[file.Path]; !onDisk && !deferred[file.Path] {
 			if !ignoreMatcher.MatchesPath(file.Path) {
 				if err = repo.verifySnapshotRemoval(file, links, byPath, stamps); err != nil {
 					return

@@ -20,14 +20,14 @@ import (
 	"crypto/rand"
 	"crypto/sha1"
 	"encoding/hex"
-	"fmt"
 
 	"github.com/88250/gulu"
 	"github.com/siyuan-note/logging"
 )
 
 func Hash(data []byte) string {
-	return fmt.Sprintf("%x", sha1.Sum(data))
+	sum := sha1.Sum(data)
+	return hex.EncodeToString(sum[:])
 }
 
 // IsValidID 校验 ID 是否为 40 位十六进制哈希，索引 ID 参与本地路径拼接前必须通过该校验。
@@ -35,7 +35,8 @@ func IsValidID(id string) bool {
 	if 40 != len(id) {
 		return false
 	}
-	_, err := hex.DecodeString(id)
+	var decoded [20]byte
+	_, err := hex.Decode(decoded[:], []byte(id))
 	return nil == err
 }
 

@@ -643,5 +643,13 @@ var indexCache, _ = ristretto.NewCache(&ristretto.Config{
 })
 
 func (store *Store) cacheFile(file *entity.File) {
-	fileCache.Set(store.cachePrefix+file.ID, file, 256 /* 直接使用合理的均值以免进行实际计算消耗性能 */)
+	key := store.cachePrefix + file.ID
+	// 连续扫描时大部分记录已在缓存中。旧版 ID 可能相同，仍需逐项核对时间和分块。
+	if entry, ok := fileCache.Get(key); ok {
+		cached := entry.(*entity.File)
+		if cached.ID == file.ID && cached.Path == file.Path && cached.Updated == file.Updated && equalFileContent(cached, file) {
+			return
+		}
+	}
+	fileCache.Set(key, file, 256 /* 直接使用合理的均值以免进行实际计算消耗性能 */)
 }

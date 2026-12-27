@@ -57,6 +57,27 @@ func snapshotFileStateContent(t *testing.T, repo *Repo, index *entity.Index, p s
 	return ""
 }
 
+func TestFileStateContentIDCompatibility(t *testing.T) {
+	// 用思源 3.9.0 所依赖的版本生成，覆盖默认规则、普通文档、多分块及超过临时缓冲区的长路径。
+	a, b := strings.Repeat("a", 40), strings.Repeat("1", 40)
+	for _, tc := range []struct {
+		file entity.File
+		want string
+	}{
+		{entity.File{Path: "/.siyuan/syncignore", Chunks: []string{a}}, "41b7f68ebd31ab84707679c93f1768b52a611c06"},
+		{entity.File{Path: "/20260807000000-abcdefg/20260807000001-abcdefg.sy", Size: 1275, Updated: 1700000000023,
+			Chunks: []string{b}}, "c6c8a4ed32b9eb283a1c0cdc733d7aa27b2a44ed"},
+		{entity.File{Path: "/assets/附件.bin", Size: 7000000, Updated: -1234567,
+			Chunks: []string{a, b}}, "9e2d1b3e883947183dc2a4754688388b73d8787e"},
+		{entity.File{Path: "/" + strings.Repeat("同步/", 33) + "test.bin", Size: 6442450944, Updated: 1777777777123,
+			Chunks: []string{b, a, b, a}}, "b4c3602f1dc35d391241662666fc528bfc1377f8"},
+	} {
+		if got := tc.file.ContentID(); got != tc.want {
+			t.Fatalf("incompatible file ID for %q: got %q, want %q", tc.file.Path, got, tc.want)
+		}
+	}
+}
+
 func TestFileStateSameSecondChanges(t *testing.T) {
 	for _, tc := range []struct {
 		name, content string
