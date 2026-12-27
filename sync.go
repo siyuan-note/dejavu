@@ -33,7 +33,6 @@ import (
 
 	"github.com/88250/gulu"
 	"github.com/panjf2000/ants/v2"
-	ignore "github.com/sabhiram/go-gitignore"
 	"github.com/siyuan-note/dejavu/cloud"
 	"github.com/siyuan-note/dejavu/entity"
 	"github.com/siyuan-note/dejavu/util"
@@ -421,6 +420,7 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 	legacyTimes := map[string]int64{}
 	cloudFileVersions := map[string]*entity.File{}
 	var cloudUpsertIgnore *entity.File
+	var applyCloudIgnore bool
 	for _, versions := range versionsList {
 		if links.paths[versions.Path] {
 			continue
@@ -428,11 +428,6 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 		if syncFileUnchanged != versions.LocalDelta {
 			localChanged = true
 		}
-		if "/.siyuan/syncignore" == versions.Path && nil != versions.Cloud &&
-			!equalSyncFileVersion(versions.Local, versions.Cloud) {
-			cloudUpsertIgnore = versions.Cloud
-		}
-
 		decision := decideSyncFile(versions)
 		if original := conflicts[versions.Path]; original != nil {
 			decision = decideLegacySyncFile(versions, original)
@@ -476,6 +471,10 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 			localChanged = true
 		}
 		sameVersion := equalSyncFileVersion(versions.Local, versions.Cloud)
+		if versions.Path == repo.ignoreRulePath && versions.Cloud != nil && !sameVersion {
+			cloudUpsertIgnore = versions.Cloud
+			applyCloudIgnore = decision.Winner == syncFileWinnerCloud
+		}
 		if versions.Local != nil && versions.Cloud != nil && versions.Local.ID != versions.Cloud.ID &&
 			downloadPaths.targets[versions.Path] == nil &&
 			(sameVersion || (decision.Winner == syncFileWinnerCloud && equalFileContent(versions.Local, versions.Cloud))) {
@@ -505,45 +504,29 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 	}
 	logSyncFiles("sync merge upsert", mergeResult.Upserts)
 	logSyncFiles("sync merge remove", mergeResult.Removes)
-	// 云端如果更新了忽略文件则使用其规则过滤 remove，避免后面误删本地文件 https://github.com/siyuan-note/siyuan/issues/5497
-	var ignoreLines []string
-	if nil != cloudUpsertIgnore {
-		coDir := filepath.Join(repo.TempPath, "repo", "sync", "ignore")
-		if err = repo.checkoutFile(cloudUpsertIgnore, coDir, 1, 1, context); nil != err {
-			logging.LogErrorf("checkout ignore file failed: %s", err)
-			return
+	var ignoredAssets map[string]bool
+	if cloudUpsertIgnore != nil && (applyCloudIgnore || len(mergeResult.Removes) > 0) {
+		matcher, matchErr := repo.cloudAssetIgnoreMatcher([]*entity.File{cloudUpsertIgnore}, context)
+		if matchErr != nil {
+			return matchErr
 		}
-		data, readErr := filelock.ReadFile(filepath.Join(coDir, cloudUpsertIgnore.Path))
-		if nil != readErr {
-			logging.LogErrorf("read ignore file failed: %s", readErr)
-			err = readErr
-			return
-		}
-		dataStr := string(data)
-		dataStr = strings.ReplaceAll(dataStr, "\r\n", "\n")
-		ignoreLines = strings.Split(dataStr, "\n")
-		//logging.LogInfof("sync merge ignore rules: \n  %s", strings.Join(ignoreLines, "\n  "))
-	}
-
-	ignoreMatcher := ignore.CompileIgnoreLines(ignoreLines...)
-	ignoredAssets, err := repo.materializeIgnoredAssets(ignoreMatcher, context)
-	if err != nil {
-		return
-	}
-	for _, file := range latestFiles {
-		if ignoreMatcher.MatchesPath(file.Path) {
-			ignoredAssets[file.Path] = true
+		// 云端忽略的文件可能仍在本地，不能按删除处理 https://github.com/siyuan-note/siyuan/issues/5497
+		mergeResult.Removes = slices.DeleteFunc(mergeResult.Removes, func(file *entity.File) bool {
+			return matcher.MatchesPath(file.Path)
+		})
+		// 仅在采用云端规则时将匹配项移出合并快照。否则本地刚取消忽略的文件会被旧规则漏掉。
+		if applyCloudIgnore {
+			ignoredAssets, err = repo.materializeIgnoredAssets(matcher, context)
+			if err != nil {
+				return err
+			}
+			for _, file := range latestFiles {
+				if matcher.MatchesPath(file.Path) {
+					ignoredAssets[file.Path] = true
+				}
+			}
 		}
 	}
-	var mergeResultRemovesTmp []*entity.File
-	for _, remove := range mergeResult.Removes {
-		if !ignoreMatcher.MatchesPath(remove.Path) {
-			mergeResultRemovesTmp = append(mergeResultRemovesTmp, remove)
-			continue
-		}
-		// logging.LogInfof("sync merge ignore remove [%s]", remove.Path)
-	}
-	mergeResult.Removes = mergeResultRemovesTmp
 	if mergeResult.DataChanged() && repo.checkoutHooks.Apply != nil && !rechecked {
 		if err = repo.prepareCheckout(); err != nil {
 			return

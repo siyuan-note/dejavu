@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -187,6 +190,7 @@ func (repo *Repo) ConfigureAssetDownloads(onDemand bool, statePath, scope string
 	}
 	state := assetDownloadState{Version: 1, Scope: scope, Deferred: map[string]*entity.File{}}
 	data, err := readAssetStateFile(statePath)
+	needsSave := errors.Is(err, os.ErrNotExist)
 	if err == nil {
 		if len(data) < 28 {
 			return fmt.Errorf("%w: configure: truncated state [bytes=%d]", ErrAssetDownloadState, len(data))
@@ -217,6 +221,7 @@ func (repo *Repo) ConfigureAssetDownloads(onDemand bool, statePath, scope string
 				return fmt.Errorf("%w: incomplete historical snapshot", ErrAssetDownloadState)
 			}
 			state.Scope = scope
+			needsSave = true
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -236,8 +241,14 @@ func (repo *Repo) ConfigureAssetDownloads(onDemand bool, statePath, scope string
 		}
 	}
 	repo.assetDownloads = &assetDownloads{path: statePath, onDemand: onDemand, state: state}
-	if err = repo.saveAssetState(); err != nil {
-		return err
+	// 打开仓库时仍验证每份延期记录，只在首次启用或来源变化时保存清单。
+	if needsSave {
+		if err = repo.saveAssetState(); err != nil {
+			return err
+		}
+	}
+	if marker, readErr := os.ReadFile(repo.assetStateMarker()); readErr == nil && string(marker) == "1" {
+		return nil
 	}
 	if err = os.MkdirAll(repo.Path, 0700); err != nil {
 		return err
@@ -581,25 +592,94 @@ func (repo *Repo) checkFileChunkSizes(file *entity.File, verified map[string]int
 
 // EnsureAsset 获取当前逻辑版本，同一路径的下载和同步由仓库锁串行处理。
 func (repo *Repo) EnsureAsset(p string, context map[string]interface{}) (bool, error) {
+	completed, err := repo.EnsureAssets([]string{p}, context)
+	return len(completed) != 0, err
+}
+
+// EnsureAssets 按调用顺序补齐指定资源，遇错返回已完成并保存的路径。不存在或已补齐的路径会跳过。
+func (repo *Repo) EnsureAssets(paths []string, context map[string]interface{}) ([]string, error) {
 	lock.Lock()
 	defer lock.Unlock()
 	if err := repo.checkAssetState(); err != nil {
-		return false, err
+		return nil, err
 	}
-	return repo.ensureAsset(p, context)
+	return repo.ensureAssets(slices.Values(paths), nil, context)
 }
 
-func (repo *Repo) ensureAsset(p string, context map[string]interface{}) (bool, error) {
-	p = "/" + strings.TrimPrefix(filepath.ToSlash(p), "/")
-	if !isStoredAssetDownloadPath(p) || repo.assetDownloads == nil {
-		return false, nil
+// 同一批次只保存一次资源清单。中途失败也保存已完成的部分，保存失败则恢复内存记录供重试。
+func (repo *Repo) ensureAssets(paths iter.Seq[string], matcher *ignore.GitIgnore, context map[string]interface{}) (completed []string, err error) {
+	if repo.assetDownloads == nil || len(repo.assetDownloads.state.Deferred) == 0 {
+		return nil, nil
 	}
-	f := repo.assetDownloads.state.Deferred[p]
-	if f == nil {
-		return false, nil
+	context, report := repo.assetTrafficContext(context)
+	defer report()
+	deferred := repo.assetDownloads.state.Deferred
+	var pending []*entity.File
+	save := func() error {
+		if len(pending) == 0 {
+			return nil
+		}
+		if saveErr := repo.saveAssetState(); saveErr != nil {
+			for _, file := range pending {
+				deferred[file.Path] = file
+			}
+			return saveErr
+		}
+		for _, file := range pending {
+			completed = append(completed, file.Path)
+		}
+		pending = pending[:0]
+		return nil
 	}
+	for p := range paths {
+		if !strings.HasPrefix(p, "/") || strings.Contains(p, "\\") {
+			p = "/" + strings.TrimPrefix(filepath.ToSlash(p), "/")
+		}
+		f := deferred[p]
+		if f == nil {
+			continue
+		}
+		if f.Path != p || !isStoredAssetDownloadPath(p) {
+			err = ErrAssetDownloadState
+			break
+		}
+		if matcher != nil && !matcher.MatchesPath(p) && IsAssetDownloadPath(p) {
+			continue
+		}
+		if err = repo.checkoutCanceled(); err != nil {
+			break
+		}
+		var applied bool
+		if applied, err = repo.materializeAsset(f, matcher != nil, context); err != nil {
+			break
+		}
+		delete(deferred, p)
+		pending = append(pending, f)
+		// 交互式同步在解除写保护前必须先提交本批状态，不能把保护延长到下一次网络请求。
+		if applied && repo.checkoutHooks.Applied != nil {
+			if err = save(); err != nil {
+				return
+			}
+			repo.completeCheckout()
+		}
+	}
+	if saveErr := save(); saveErr != nil {
+		err = errors.Join(err, saveErr)
+	}
+	return
+}
+
+func (repo *Repo) materializeAsset(f *entity.File, preserveLocal bool, context map[string]interface{}) (bool, error) {
+	p := f.Path
 	if err := repo.ensureFileChunks(f, context); err != nil {
 		return false, err
+	}
+	if preserveLocal {
+		if _, err := os.Stat(repo.absPath(p)); err == nil {
+			return false, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
 	}
 	if err := repo.preflightCheckout([]*entity.File{f}, nil, context); err != nil {
 		return false, err
@@ -617,26 +697,18 @@ func (repo *Repo) ensureAsset(p string, context map[string]interface{}) (bool, e
 		if !matches {
 			return false, fmt.Errorf("%w: local resource changed: %s", ErrIndexFileChanged, p)
 		}
+		return true, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return false, err
-	} else if err = repo.checkoutFile(f, repo.DataPath, 1, 1, context, nil); err != nil {
-		return false, err
 	}
-	delete(repo.assetDownloads.state.Deferred, p)
-	if err := repo.saveAssetState(); err != nil {
-		repo.assetDownloads.state.Deferred[p] = f
-		return false, err
-	}
-	repo.completeCheckout()
-	return true, nil
+	err := repo.checkoutFile(f, repo.DataPath, 1, 1, context, nil)
+	return err == nil, err
 }
 
 // EnsureAllAssets 物化当前清单中的全部资源，失败时保留尚未完成的状态。
 func (repo *Repo) EnsureAllAssets(context map[string]interface{}) error {
 	lock.Lock()
 	defer lock.Unlock()
-	context, report := repo.assetTrafficContext(context)
-	defer report()
 	if err := repo.checkAssetState(); err != nil {
 		return err
 	}
@@ -690,12 +762,8 @@ func (repo *Repo) ensureAllAssets(context map[string]interface{}) error {
 	if repo.assetDownloads == nil {
 		return nil
 	}
-	for p := range repo.assetDownloads.state.Deferred {
-		if _, err := repo.ensureAsset(p, context); err != nil {
-			return err
-		}
-	}
-	return nil
+	_, err := repo.ensureAssets(maps.Keys(repo.assetDownloads.state.Deferred), nil, context)
+	return err
 }
 
 func (repo *Repo) deferredVersion(file *entity.File) bool {
@@ -769,26 +837,12 @@ func (repo *Repo) materializeIgnoredAssets(matcher *ignore.GitIgnore, context ma
 	if repo.assetDownloads == nil {
 		return ignored, nil
 	}
-	for p, file := range repo.assetDownloads.state.Deferred {
-		matches := matcher.MatchesPath(p)
-		if !matches && IsAssetDownloadPath(p) {
-			continue
-		}
-		if _, err := os.Stat(repo.absPath(p)); err == nil {
-			if err = repo.ensureFileChunks(file, context); err != nil {
-				return nil, err
-			}
-			delete(repo.assetDownloads.state.Deferred, p)
-			if err = repo.saveAssetState(); err != nil {
-				repo.assetDownloads.state.Deferred[p] = file
-				return nil, err
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		} else if _, err = repo.ensureAsset(p, context); err != nil {
-			return nil, err
-		}
-		if matches {
+	completed, err := repo.ensureAssets(maps.Keys(repo.assetDownloads.state.Deferred), matcher, context)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range completed {
+		if matcher.MatchesPath(p) {
 			ignored[p] = true
 		}
 	}

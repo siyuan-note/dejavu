@@ -239,6 +239,102 @@ func TestAssetDownloadsFullSnapshotAndStateIntegrity(t *testing.T) {
 	}
 }
 
+func TestAssetDownloadsReopenKeepsUnchangedState(t *testing.T) {
+	root := t.TempDir()
+	repo := newAssetTestRepo(t, root, filepath.Join(root, "remote"), "reader", true)
+	state, marker := repo.assetDownloads.path, repo.assetStateMarker()
+	stamp := time.Unix(1700000000, 0)
+	for _, path := range []string{state, marker} {
+		if err := os.Chtimes(path, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := repo.ConfigureAssetDownloads(true, state, "test-scope"); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{state, marker} {
+		if info, err := os.Stat(path); err != nil || !info.ModTime().Equal(stamp) {
+			t.Errorf("reopening unchanged repository rewrote %s: %v", path, err)
+		}
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ConfigureAssetDownloads(false, state, "other-scope"); err != nil {
+		t.Fatal(err)
+	}
+	if scope, err := ReadAssetDownloadScope(state, repo.store.AesKey); err != nil || scope != "other-scope" {
+		t.Fatalf("source change not saved: %q %v", scope, err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAssetDownloadsBatchPreservesProgress(t *testing.T) {
+	root := t.TempDir()
+	remote := filepath.Join(root, "remote")
+	writer := newAssetTestRepo(t, root, remote, "writer", false)
+	reader := newAssetTestRepo(t, root, remote, "reader", true)
+	for _, name := range []string{"one", "two", "three"} {
+		writeAssetTestFile(t, writer, "/assets/"+name, name, 2)
+	}
+	syncAssetTestRepo(t, writer)
+	syncAssetTestRepo(t, reader)
+	writeAssetTestFile(t, reader, "/assets/two", "local", 3)
+	completed, err := reader.EnsureAssets([]string{"assets/one", "/assets/one", "/assets/two", "/assets/three"}, nil)
+	if !errors.Is(err, ErrIndexFileChanged) || len(completed) != 1 || completed[0] != "/assets/one" {
+		t.Fatalf("unexpected batch result: %v %v", completed, err)
+	}
+	requireSyncText(t, reader, "/assets/one", "one")
+	requireSyncText(t, reader, "/assets/two", "local")
+	pending, err := reader.DeferredAssets()
+	if err != nil || len(pending) != 2 || filesByPath(pending)["/assets/one"] != nil {
+		t.Fatalf("unexpected pending files after interruption: %v %v", pending, err)
+	}
+	if err = os.Remove(reader.absPath("/assets/two")); err != nil {
+		t.Fatal(err)
+	}
+	if err = reader.EnsureAllAssets(nil); err != nil {
+		t.Fatal(err)
+	}
+	requireSyncText(t, reader, "/assets/two", "two")
+	requireSyncText(t, reader, "/assets/three", "three")
+	if pending, err = reader.DeferredAssets(); err != nil || len(pending) != 0 {
+		t.Fatalf("unexpected pending files after retry: %v %v", pending, err)
+	}
+}
+
+func TestAssetDownloadsBatchSaveFailureCanRetry(t *testing.T) {
+	root := t.TempDir()
+	remote := filepath.Join(root, "remote")
+	writer := newAssetTestRepo(t, root, remote, "writer", false)
+	reader := newAssetTestRepo(t, root, remote, "reader", true)
+	paths := []string{"/assets/one", "/assets/two"}
+	for _, p := range paths {
+		writeAssetTestFile(t, writer, p, p, 2)
+	}
+	syncAssetTestRepo(t, writer)
+	syncAssetTestRepo(t, reader)
+	state := reader.assetDownloads.path
+	reader.SetCheckoutHooks(CheckoutHooks{Committed: func(file *entity.File) {
+		// 用刚写入的普通文件作为父目录，使批次末尾的清单保存必然失败。
+		reader.assetDownloads.path = filepath.Join(reader.absPath(file.Path), "state")
+	}})
+	completed, err := reader.EnsureAssets(paths, nil)
+	if err == nil || len(completed) != 0 || len(reader.assetDownloads.state.Deferred) != len(paths) {
+		t.Fatalf("failed save: %v %v pending=%d", completed, err, len(reader.assetDownloads.state.Deferred))
+	}
+	reader.SetCheckoutHooks(CheckoutHooks{})
+	reader.assetDownloads.path = state
+	for _, p := range paths {
+		requireSyncText(t, reader, p, p)
+	}
+	if completed, err = reader.EnsureAssets(paths, nil); err != nil || len(completed) != len(paths) {
+		t.Fatalf("retry: %v %v", completed, err)
+	}
+}
+
 func TestAssetDownloadsConcurrentHydrationAndLocalWrite(t *testing.T) {
 	base := t.TempDir()
 	remote := filepath.Join(base, "cloud")
@@ -533,6 +629,40 @@ func TestAssetDownloadsEmptyFile(t *testing.T) {
 	}
 	if data, err := os.ReadFile(partial.absPath(file.Path)); err != nil || len(data) != 0 {
 		t.Fatalf("zero-byte resource changed: %q %v", data, err)
+	}
+}
+
+func TestSyncPublishesFilesAllowedByWinningLocalIgnore(t *testing.T) {
+	for _, scenario := range []string{"reinclude", "reinclude-full", "conflict", "conflict-full"} {
+		t.Run(scenario, func(t *testing.T) {
+			base := t.TempDir()
+			remote := filepath.Join(base, "cloud")
+			local := newAssetTestRepo(t, base, remote, "local", !strings.HasSuffix(scenario, "-full"))
+			const rule = "/.siyuan/syncignore"
+			const resource = "/assets/keep.txt"
+			writeAssetTestFile(t, local, resource, "local resource", 2)
+			if strings.HasPrefix(scenario, "conflict") {
+				syncAssetTestRepo(t, local)
+				other := newAssetTestRepo(t, base, remote, "other", false)
+				syncAssetTestRepo(t, other)
+				writeAssetTestFile(t, other, rule, resource, 3)
+				other.IgnoreLines = []string{resource}
+				syncAssetTestRepo(t, other)
+			} else {
+				writeAssetTestFile(t, local, rule, resource, 3)
+				local.IgnoreLines = []string{resource}
+				syncAssetTestRepo(t, local)
+			}
+			writeAssetTestFile(t, local, rule, "/other.txt", 4)
+			local.IgnoreLines = []string{"/other.txt"}
+			syncAssetTestRepo(t, local)
+			requireSyncText(t, local, rule, "/other.txt")
+			requireSyncText(t, local, resource, "local resource")
+			reader := newAssetTestRepo(t, base, remote, "reader", false)
+			syncAssetTestRepo(t, reader)
+			requireSyncText(t, reader, rule, "/other.txt")
+			requireSyncText(t, reader, resource, "local resource")
+		})
 	}
 }
 

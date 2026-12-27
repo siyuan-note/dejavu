@@ -116,10 +116,11 @@ func (repo *Repo) unlockCloud(context map[string]interface{}) {
 }
 
 func (repo *Repo) tryLockCloud(currentDeviceID string, context map[string]interface{}) (err error) {
-	for i := 0; i < 3; i++ {
+	const attempts = 3
+	for i := 0; i < attempts; i++ {
 		err = repo.lockCloud(currentDeviceID, context)
 		if nil != err {
-			if errors.Is(err, ErrCloudLocked) {
+			if errors.Is(err, ErrCloudLocked) && i+1 < attempts {
 				logging.LogInfof("cloud repo is locked, retry after 5s")
 				ctx := repo.checkoutHooks.Context
 				if ctx == nil {

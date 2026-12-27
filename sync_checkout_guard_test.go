@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/siyuan-note/dejavu/cloud"
@@ -241,6 +242,21 @@ func TestSyncCheckoutFixesSnapshotBeforeResumingUpload(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSyncCheckoutCloudLockWaitsOnlyBetweenAttempts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		attempts := 0
+		repo := &Repo{cloud: &checkoutGuardCloud{download: func(string) ([]byte, error) {
+			attempts++
+			return []byte(fmt.Sprintf(`{"deviceID":"other-device","time":%d}`, time.Now().UnixMilli())), nil
+		}}}
+		start := time.Now()
+		err := repo.tryLockCloud("current-device", nil)
+		if !errors.Is(err, ErrCloudLocked) || attempts != 3 || time.Since(start) != 10*time.Second {
+			t.Fatalf("held lock: attempts=%d elapsed=%s error=%v", attempts, time.Since(start), err)
+		}
+	})
 }
 
 func TestSyncCheckoutCancelsCloudLockRetryWait(t *testing.T) {
