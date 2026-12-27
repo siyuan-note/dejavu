@@ -72,6 +72,7 @@ type Repo struct {
 
 	syncDirectoryFromConfig        func(string) string
 	syncConfigForDocument          func(string) string
+	syncDirectoryMetadata          func(string) bool
 	onSyncDirectoryRemoved         func(string, string)
 	repairWidgetPathsOnDownload    bool
 	preferCanonicalPathsOnDownload bool

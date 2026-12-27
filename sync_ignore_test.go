@@ -94,7 +94,7 @@ func TestSyncRemovedDirsOnlyCompleteHistory(t *testing.T) {
 	files := append([]*entity.File{local}, removes...)
 	archived := map[string]bool{whole.Path: true, modified.Path: true, partial.Path: true, kept.Path: true, retry.Path: true}
 	interrupted := syncCheckoutBase{"/retry/removed.sy": nil}
-	if err := (&Repo{}).saveSyncRemovedDirs(history, files, []*entity.File{cloud}, &MergeResult{Removes: removes}, archived, interrupted); err != nil {
+	if err := (&Repo{}).saveSyncRemovedDirs(history, files, []*entity.File{cloud}, &MergeResult{Removes: removes}, archived, interrupted, nil); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(filepath.Join(history, SyncRemovedDirsFile))
@@ -128,6 +128,7 @@ func TestSyncDirectoryRemovalPreservesLocalFiles(t *testing.T) {
 						return ""
 					}
 					reader.IgnoreLines = []string{ignored}
+					reader.syncDirectoryMetadata = func(p string) bool { return strings.HasPrefix(p, "/db/") }
 					var archived, edited string
 					reader.onSyncDirectoryRemoved = func(dataDir, historyDir string) {
 						if _, err := os.Stat(reader.absPath(config)); !os.IsNotExist(err) {
@@ -140,6 +141,11 @@ func TestSyncDirectoryRemovalPreservesLocalFiles(t *testing.T) {
 					}
 					files := []string{config, first, second}
 					writeAssetTestFile(t, writer, "/.siyuan/syncignore", ignored, 2)
+					if scenario == "ignored" {
+						for _, p := range []string{"/db/changed", "/db/removed", "/db/stable", "/unrelated"} {
+							writeAssetTestFile(t, writer, p, "before", 2)
+						}
+					}
 					for _, p := range files {
 						writeAssetTestFile(t, writer, p, p, 2)
 					}
@@ -147,6 +153,12 @@ func TestSyncDirectoryRemovalPreservesLocalFiles(t *testing.T) {
 					syncAssetTestRepo(t, reader)
 					for _, p := range files {
 						must(os.Remove(writer.absPath(p)))
+					}
+					if scenario == "ignored" {
+						must(os.Remove(writer.absPath("/db/removed")))
+						for _, p := range []string{"/db/changed", "/db/added", "/unrelated"} {
+							writeAssetTestFile(t, writer, p, "after", 4)
+						}
 					}
 					syncAssetTestRepo(t, writer)
 					if scenario == "ignored" {
@@ -190,11 +202,21 @@ func TestSyncDirectoryRemovalPreservesLocalFiles(t *testing.T) {
 						}
 						return
 					}
-					if scenario == "ignored" {
-						requireSyncText(t, reader, ignored, "local")
-					}
 					if archived == "" {
 						t.Fatal("no complete archive")
+					}
+					if scenario == "ignored" {
+						requireSyncText(t, reader, ignored, "local")
+						requireSyncText(t, reader, "/db/changed", "after")
+						for _, p := range []string{"/db/changed", "/db/removed"} {
+							data, err := os.ReadFile(filepath.Join(filepath.Dir(archived), p))
+							if err != nil || string(data) != "before" {
+								t.Errorf("shared history %s = %q: %v", p, data, err)
+							}
+						}
+						if len(merge.HistoryPaths) != len(files)+2 || merge.ConflictCount() != 0 {
+							t.Fatalf("unexpected shared history: %v", merge.HistoryPaths)
+						}
 					}
 					for _, p := range files {
 						want := p

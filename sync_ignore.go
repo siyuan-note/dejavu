@@ -240,7 +240,7 @@ func (repo *Repo) archiveUncertainSyncRemovals(base, local, cloud []*entity.File
 	for _, file := range files {
 		archived[file.Path] = true
 	}
-	if err = repo.saveSyncRemovedDirs(history, local, cloud, merge, archived, interrupted); err != nil {
+	if err = repo.saveSyncRemovedDirs(history, local, cloud, merge, archived, interrupted, context); err != nil {
 		return fmt.Errorf("%w: %w", ErrCloudGenerateConflictHistory, err)
 	}
 	return nil
@@ -310,7 +310,8 @@ func (repo *Repo) writeSyncHistoryFiles(merge *MergeResult, files []*entity.File
 const SyncRemovedDirsFile = ".sync-removed-dirs.json"
 
 // 归档全部成功后再登记。保留了本地修改或云端仍有文件的目录不能作为完整备份。
-func (repo *Repo) saveSyncRemovedDirs(history string, local, cloud []*entity.File, merge *MergeResult, archived map[string]bool, interrupted syncCheckoutBase) error {
+func (repo *Repo) saveSyncRemovedDirs(history string, local, cloud []*entity.File, merge *MergeResult, archived map[string]bool,
+	interrupted syncCheckoutBase, context map[string]interface{}) error {
 	removes := merge.Removes
 	dirs := map[string]bool{}
 	configured := map[string]string{}
@@ -363,6 +364,15 @@ func (repo *Repo) saveSyncRemovedDirs(history string, local, cloud []*entity.Fil
 			}
 		}
 	}
+	// 删除目录可能同时清理目录外的共享记录。先保存变更前的版本，再把目录标记为可恢复。
+	for dir := range configured {
+		if dirs[dir] && repo.syncDirectoryMetadata != nil {
+			if err := repo.archiveDirectoryMetadata(local, merge, archived, context); err != nil {
+				return err
+			}
+			break
+		}
+	}
 	data, err := json.Marshal(slices.Sorted(maps.Keys(dirs)))
 	if err != nil {
 		return err
@@ -379,6 +389,33 @@ func (repo *Repo) saveSyncRemovedDirs(history string, local, cloud []*entity.Fil
 		}
 	}
 	return nil
+}
+
+func (repo *Repo) archiveDirectoryMetadata(local []*entity.File, merge *MergeResult, archived map[string]bool, context map[string]interface{}) error {
+	var originals []*entity.File
+	for _, file := range merge.Removes {
+		if !archived[file.Path] && repo.syncDirectoryMetadata(file.Path) {
+			originals = append(originals, file)
+		}
+	}
+	updates := map[string]*entity.File{}
+	for _, file := range merge.Upserts {
+		if !archived[file.Path] && repo.syncDirectoryMetadata(file.Path) {
+			updates[file.Path] = file
+		}
+	}
+	if len(updates) > 0 {
+		for _, file := range local {
+			if next := updates[file.Path]; next != nil && !equalFileContent(file, next) {
+				originals = append(originals, file)
+			}
+		}
+	}
+	if len(originals) == 0 {
+		return nil
+	}
+	_, err := repo.writeSyncHistoryFiles(merge, originals, context)
+	return err
 }
 
 // 不知道调用方如何组合本机规则时，不能用旧过滤条件产生的清单决定删除或上传。
