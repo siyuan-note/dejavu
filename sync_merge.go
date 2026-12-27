@@ -207,7 +207,7 @@ func (repo *Repo) retainSyncConfigs(removes, cloud []*entity.File) []*entity.Fil
 // 配置文件和所在目录一起删除、另一端却有新内容时，逐文件合并会留下无法打开的孤立文档。
 // 仅处理整目录冲突，普通文件增删和显式忽略仍按各自规则合并。
 func (repo *Repo) syncDirectoryConflicts(versions []*syncFileVersions, links syncLinkView, rules syncIgnoreRules,
-	interrupted syncCheckoutBase, legacy legacySyncConflicts, inherited map[string]bool) map[string]bool {
+	interrupted syncCheckoutBase, restoring map[string]bool, legacy legacySyncConflicts, inherited map[string]bool) map[string]bool {
 	if repo.syncDirectoryFromConfig == nil {
 		return nil
 	}
@@ -220,7 +220,7 @@ func (repo *Repo) syncDirectoryConflicts(versions []*syncFileVersions, links syn
 			continue
 		}
 		resuming := v.Local != nil && v.Cloud != nil
-		if resuming && interrupted[v.Path] == nil {
+		if resuming && !restoring[v.Path] {
 			continue
 		}
 		dir := repo.syncDirectoryFromConfig(v.Path)
@@ -239,9 +239,7 @@ func (repo *Repo) syncDirectoryConflicts(versions []*syncFileVersions, links syn
 		if c == nil {
 			continue
 		}
-		// 续传时允许用户在已经恢复的目录内新增或改写文件。这些路径仍由普通合并保护。
-		localContent := v.Local != nil && !(c.resuming && (interrupted[v.Path] != nil || v.LocalDelta == syncFileUpsert))
-		if links.paths[v.Path] || c.removedLocally && localContent ||
+		if links.paths[v.Path] || c.removedLocally && repo.hasLocalSyncContent(v, c.resuming, interrupted) ||
 			!c.removedLocally && v.Cloud != nil {
 			delete(dirs, dir)
 			continue
@@ -259,6 +257,11 @@ func (repo *Repo) syncDirectoryConflicts(versions []*syncFileVersions, links syn
 		}
 	}
 	return ret
+}
+
+// 未下载的附件不能证明本机目录仍在。续传时已写入或新增的文件由普通合并保护。
+func (repo *Repo) hasLocalSyncContent(v *syncFileVersions, resuming bool, interrupted syncCheckoutBase) bool {
+	return v.Local != nil && !repo.deferredVersion(v.Local) && !(resuming && (interrupted[v.Path] != nil || v.LocalDelta == syncFileUpsert))
 }
 
 // 云端已删除时先归档本地整份目录，反向冲突则下载完整云端版本。续传不覆盖已落盘后的新编辑。

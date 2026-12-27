@@ -34,7 +34,14 @@ func (repo *Repo) checkoutScope(baseline string) string {
 	return util.Hash([]byte(repo.syncSource + "\x00" + baseline))
 }
 
-func (repo *Repo) trackSyncCheckout(baseline string, moved map[string]syncMoveTarget) (func(), error) {
+func (merge *MergeResult) restoreTree(p string) {
+	if merge.restoreTrees == nil {
+		merge.restoreTrees = map[string]bool{}
+	}
+	merge.restoreTrees[p] = true
+}
+
+func (repo *Repo) trackSyncCheckout(baseline string, moved map[string]syncMoveTarget, restoreTrees map[string]bool) (func(), error) {
 	log, err := os.OpenFile(repo.checkoutLogPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		return nil, err
@@ -50,7 +57,13 @@ func (repo *Repo) trackSyncCheckout(baseline string, moved map[string]syncMoveTa
 				version = target.cloud
 			}
 			if recordErr == nil && version != nil {
-				_, recordErr = log.WriteString("\n" + scope + op + version.ID + version.ContentID())
+				content := version.ContentID()
+				record := "\n" + scope + op + version.ID + content
+				if op == "+" && restoreTrees[file.Path] {
+					// 只有从整目录删除冲突中恢复的父项才需要继续补齐子项。保留普通写入记录供旧版读取。
+					record += "\n" + scope + "=" + version.ID + content
+				}
+				_, recordErr = log.WriteString(record)
 			}
 			if notify != nil {
 				notify(file)
@@ -69,6 +82,10 @@ func (repo *Repo) trackSyncCheckout(baseline string, moved map[string]syncMoveTa
 }
 
 func (store *Store) visitSyncCheckout(scope string, visit func(*entity.File, bool)) error {
+	return store.visitSyncCheckoutTrees(scope, nil, visit)
+}
+
+func (store *Store) visitSyncCheckoutTrees(scope string, restoring map[string]bool, visit func(*entity.File, bool)) error {
 	data, err := os.ReadFile(filepath.Join(store.Path, checkoutLogName))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -84,7 +101,7 @@ func (store *Store) visitSyncCheckout(scope string, visit func(*entity.File, boo
 		}
 		op := line[idLen]
 		id := string(line[idLen+1 : 2*idLen+1])
-		if (op != '+' && op != '-') || !util.IsValidID(id) {
+		if (op != '+' && op != '-' && !(op == '=' && restoring != nil)) || !util.IsValidID(id) {
 			continue
 		}
 		// 旧 ID 只含路径和整秒时间，必须同时核对落盘时的内容版本。
@@ -98,13 +115,29 @@ func (store *Store) visitSyncCheckout(scope string, visit func(*entity.File, boo
 		if file.ID != id || file.ContentID() != string(line[2*idLen+1:]) {
 			continue
 		}
+		if op == '=' {
+			restoring[file.Path] = true
+			continue
+		}
+		if op == '-' {
+			delete(restoring, file.Path)
+		}
 		visit(file, op == '-')
 	}
 	return nil
 }
 
 func (repo *Repo) interruptedCheckout(baseline string) (ret syncCheckoutBase, removed map[string]*entity.File, err error) {
-	err = repo.store.visitSyncCheckout(repo.checkoutScope(baseline), func(file *entity.File, deleted bool) {
+	return repo.interruptedCheckoutTrees(baseline, nil)
+}
+
+func (repo *Repo) interruptedCheckoutTrees(baseline string, restoring map[string]bool) (ret syncCheckoutBase, removed map[string]*entity.File, err error) {
+	err = repo.store.visitSyncCheckoutTrees(repo.checkoutScope(baseline), restoring, func(file *entity.File, deleted bool) {
+		// 按需附件只有在整批提交后才移出延期清单。中断重算时磁盘上并未删除这份内容，
+		// 不能把仍在清单里的旧版本当成本机刚刚添加的附件再次上传。
+		if deleted && repo.deferredVersion(file) {
+			return
+		}
 		if ret == nil {
 			ret = syncCheckoutBase{}
 		}
@@ -192,7 +225,7 @@ func (repo *Repo) trackAssetCheckout(pending *assetApply) (syncCheckoutBase, fun
 		}
 		repo.fileStateMu.Unlock()
 	}
-	finish, err := repo.trackSyncCheckout(scope, pending.moved)
+	finish, err := repo.trackSyncCheckout(scope, pending.moved, pending.restoreTrees)
 	if err != nil {
 		return nil, nil, err
 	}

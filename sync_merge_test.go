@@ -110,6 +110,7 @@ func TestSyncDirectoryConflicts(t *testing.T) {
 		name                     string
 		local, cloud             []*entity.File
 		interrupted              syncCheckoutBase
+		restoring                map[string]bool
 		linked                   string
 		conflict, removedLocally bool
 	}{
@@ -121,13 +122,14 @@ func TestSyncDirectoryConflicts(t *testing.T) {
 		{name: "cloud removal", local: changed, conflict: true},
 		{name: "local removal", cloud: changed, conflict: true, removedLocally: true},
 		{name: "new file only", local: []*entity.File{meta, first, last, add}, conflict: true},
+		{name: "ordinary config update", local: []*entity.File{meta}, cloud: base, interrupted: syncCheckoutBase{meta.Path: meta}},
 		{name: "resume restore", local: []*entity.File{meta, edit}, cloud: changed,
-			interrupted: syncCheckoutBase{meta.Path: meta, edit.Path: edit}, conflict: true, removedLocally: true},
+			interrupted: syncCheckoutBase{meta.Path: meta, edit.Path: edit}, restoring: map[string]bool{meta.Path: true}, conflict: true, removedLocally: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			versions := classifySyncFileVersions(tc.interrupted.overlay(base), tc.local, tc.cloud)
 			links := syncLinkView{paths: map[string]bool{tc.linked: true}}
-			dirs := repo.syncDirectoryConflicts(versions, links, syncIgnoreRules{}, tc.interrupted, nil, nil)
+			dirs := repo.syncDirectoryConflicts(versions, links, syncIgnoreRules{}, tc.interrupted, tc.restoring, nil, nil)
 			removedLocally, conflict := dirs["book"]
 			if conflict != tc.conflict || removedLocally != tc.removedLocally {
 				t.Fatalf("unexpected directory conflicts: %v", dirs)

@@ -25,7 +25,7 @@ type Options struct {
 	SyncConfigForDocument func(path string) string
 	// AllowCrossDirectoryMove 核对配置是否允许文档跨顶层目录移动。两端都允许时才归并跨目录的文档位置。
 	AllowCrossDirectoryMove func(config []byte) bool
-	// SyncDirectoryMetadata 识别目录外的共享数据。整目录归档时，同时保存本轮将被替换或删除的本机版本。
+	// SyncDirectoryMetadata 识别文档关联的数据。文档或整目录归档时，同时保存本轮将被替换或删除的本机版本。
 	SyncDirectoryMetadata func(path string) bool
 	// OnSyncDirectoryRemoved 在整目录同步历史写入且配置删除后通知应用，可将未参与同步的本地文件与该历史一起保留。
 	// 两个参数分别是工作区和本次历史中的目录绝对路径。回调不得重入仓库操作。

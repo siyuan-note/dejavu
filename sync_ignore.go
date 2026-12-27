@@ -29,25 +29,30 @@ func (repo *Repo) syncIgnoreFile(files []*entity.File) *entity.File {
 	return nil
 }
 
-// 配置最后删除，取消后剩余内容仍可打开。自动合并和单向下载都需要为冲突保留完整目录。
-func (repo *Repo) prepareDirectoryRemovals(merge *MergeResult) map[string]bool {
+// 子项先于父文档删除，配置最后删除。中断后剩余文档仍有完整的父级和笔记本配置。
+func (repo *Repo) orderDirectoryRemovals(files []*entity.File) (configs []*entity.File) {
 	if repo.syncDirectoryFromConfig == nil {
 		return nil
 	}
-	var configs []*entity.File
-	others := merge.Removes[:0]
-	for _, file := range merge.Removes {
+	others := files[:0]
+	for _, file := range files {
 		if repo.syncDirectoryFromConfig(file.Path) != "" {
 			configs = append(configs, file)
 		} else {
 			others = append(others, file)
 		}
 	}
-	if len(configs) == 0 {
-		return nil
+	if repo.syncConfigForDocument != nil {
+		slices.SortFunc(others, func(a, b *entity.File) int { return strings.Compare(b.Path, a.Path) })
 	}
-	merge.Removes = append(others, configs...)
-	if len(merge.Conflicts) == 0 {
+	copy(files[len(others):], configs)
+	return
+}
+
+// 自动合并和单向下载都需要为冲突保留完整目录。
+func (repo *Repo) prepareDirectoryRemovals(merge *MergeResult) map[string]bool {
+	configs := repo.orderDirectoryRemovals(merge.Removes)
+	if len(configs) == 0 || len(merge.Conflicts) == 0 {
 		return nil
 	}
 	changed := map[string]bool{}
@@ -157,7 +162,8 @@ func (repo *Repo) replacedSyncConfigs(base, local, upserts []*entity.File) []*en
 func (repo *Repo) archiveUncertainSyncRemovals(base, local, cloud []*entity.File, interrupted syncCheckoutBase,
 	removed map[string]*entity.File, unconfigured []*entity.File, merge *MergeResult, context map[string]interface{}) error {
 	originals := repo.replacedSyncConfigs(base, local, merge.Upserts)
-	if len(merge.Removes) == 0 && len(unconfigured) == 0 && len(originals) == 0 {
+	archiveExtra := len(unconfigured) > 0 || len(originals) > 0 || len(merge.HistoryPaths) > 0
+	if len(merge.Removes) == 0 && !archiveExtra {
 		return nil
 	}
 	dirs := repo.prepareDirectoryRemovals(merge)
@@ -188,7 +194,7 @@ func (repo *Repo) archiveUncertainSyncRemovals(base, local, cloud []*entity.File
 			}
 		}
 	}
-	if !uncertain && len(dirs) == 0 && len(unconfigured) == 0 && len(originals) == 0 {
+	if !uncertain && len(dirs) == 0 && len(merge.removedTreeFiles) == 0 && !archiveExtra {
 		return nil
 	}
 	archived := make(map[string]bool, len(merge.HistoryPaths))
@@ -226,7 +232,7 @@ func (repo *Repo) archiveUncertainSyncRemovals(base, local, cloud []*entity.File
 		}
 	}
 	for _, file := range merge.Removes {
-		if (uncertain || dirs[syncRootDir(file.Path)]) && !archived[file.Path] && !repo.deferredVersion(file) {
+		if (uncertain || dirs[syncRootDir(file.Path)] || merge.removedTreeFiles[file.Path]) && !archived[file.Path] && !repo.deferredVersion(file) {
 			files = append(files, file)
 		}
 	}
@@ -323,6 +329,13 @@ func (repo *Repo) saveSyncRemovedDirs(history string, local, cloud []*entity.Fil
 			}
 		}
 	}
+	// 整本和单篇文档的删除都可能清理绑定行和单向关联。只保存本轮即将变更的数据库，
+	// 在标记完整目录前完成归档，文档冲突没有删除配置时也能按同一份历史回滚。
+	if repo.syncDirectoryMetadata != nil && (len(configured) > 0 || repo.archivedSyncDocument(archived)) {
+		if err := repo.archiveDirectoryMetadata(local, merge, archived, context); err != nil {
+			return err
+		}
+	}
 	if len(dirs) == 0 {
 		return nil
 	}
@@ -369,15 +382,6 @@ func (repo *Repo) saveSyncRemovedDirs(history string, local, cloud []*entity.Fil
 			maps.Copy(historyAssets, files)
 		}
 	}
-	// 删除目录可能同时清理目录外的共享记录。先保存变更前的版本，再把目录标记为可恢复。
-	for dir := range configured {
-		if dirs[dir] && repo.syncDirectoryMetadata != nil {
-			if err := repo.archiveDirectoryMetadata(local, merge, archived, context); err != nil {
-				return err
-			}
-			break
-		}
-	}
 	if len(historyAssets) > 0 {
 		// 仓库只登记本机产生的延期归档。清理和切换来源时不扫描工作区全部历史。
 		state := &assetDownloadState{Version: 1, Scope: repo.assetDownloads.state.Scope, Deferred: historyAssets}
@@ -401,6 +405,17 @@ func (repo *Repo) saveSyncRemovedDirs(history string, local, cloud []*entity.Fil
 		}
 	}
 	return nil
+}
+
+func (repo *Repo) archivedSyncDocument(archived map[string]bool) bool {
+	if repo.syncConfigForDocument != nil {
+		for p := range archived {
+			if strings.HasSuffix(p, ".sy") && repo.syncConfigForDocument(p) != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (repo *Repo) archiveDirectoryMetadata(local []*entity.File, merge *MergeResult, archived map[string]bool, context map[string]interface{}) error {

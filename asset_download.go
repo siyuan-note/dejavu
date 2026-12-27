@@ -88,6 +88,7 @@ type assetApply struct {
 	Before       map[string]*entity.File   `json:"before"`
 	ReplanMoves  bool                      `json:"replanMoves,omitempty"` // 新版的移动计划中断后需要补入在旧位置新增的文件，旧版计划按原流程继续执行。
 	moved        map[string]syncMoveTarget // 仅首次执行时用于记录实际接收的云端版本。
+	restoreTrees map[string]bool           // 整目录恢复的父项在首次落盘时写入进度。
 	archivedDirs map[string]string         // 只在本轮使用，配置仍在的中断任务恢复时会重新计算整目录归档。
 }
 
@@ -1099,7 +1100,7 @@ func (repo *Repo) finishAssetSync(merge *MergeResult, localChanged, publish bool
 	// 单向下载也可能只需清理旧位置。取消后新位置可能又被编辑，不能复用过期的复查记录。
 	retained := repo.retainedSyncDocuments(merge, files)
 	pending := &assetApply{Source: repo.syncSource, Index: target, Base: cloudLatest, archivedDirs: merge.archivedDirs,
-		ReplanMoves: merge.replanMoves || len(retained) != 0, moved: merge.moved, retained: retained,
+		ReplanMoves: merge.replanMoves || len(retained) != 0, moved: merge.moved, retained: retained, restoreTrees: merge.restoreTrees,
 		Deferred: map[string]*entity.File{}, Before: map[string]*entity.File{}}
 	// 只对本轮接收的文件判断是否延期。其余资源沿用索引时的状态，避免把后台传输期间的删除
 	// 当成未下载，或把刚出现、尚未索引的本地副本当成已下载。
@@ -1213,6 +1214,14 @@ func (repo *Repo) applyAssetChanges(context map[string]interface{}, resuming boo
 			if file.Path == repo.ignoreRulePath || repo.syncDirectoryFromConfig(file.Path) != "" {
 				pending.Upserts[i], pending.Upserts[next] = pending.Upserts[next], file
 				next++
+			}
+		}
+		if repo.syncConfigForDocument != nil {
+			// 同步生成的移动目标、单向下载和旧计划都可能先列出子文档。配置就位后按路径写入，
+			// 让父文档 .sy 排在同名目录 / 之前，避免中断时索引器自动补出一个空白父文档。
+			slices.SortFunc(pending.Upserts[next:], func(a, b *entity.File) int { return strings.Compare(a.Path, b.Path) })
+			if resuming {
+				repo.orderDirectoryRemovals(pending.Removes)
 			}
 		}
 	}

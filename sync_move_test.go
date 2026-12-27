@@ -132,6 +132,242 @@ func TestSyncDocumentMove(t *testing.T) {
 	}
 }
 
+func TestSyncDocumentMoveParentOrder(t *testing.T) {
+	const parent = moveBook + "/20260915000009-abcdefg"
+	const dest = parent + moveDoc
+	for _, deferred := range []bool{false, true} {
+		for _, manual := range []bool{false, true} {
+			t.Run(fmt.Sprintf("on-demand=%t/download=%t", deferred, manual), func(t *testing.T) {
+				_, a, b := prepareDocumentMove(t, deferred)
+				must := func(err error) {
+					t.Helper()
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				must(os.Remove(a.absPath(moveFrom + ".sy")))
+				writeAssetTestFile(t, a, parent+".sy", "new parent", 3)
+				writeAssetTestFile(t, a, dest+".sy", "base", 3)
+				if !manual {
+					writeAssetTestFile(t, b, moveFrom+".sy", "edit", 3)
+				}
+				pull := func() {
+					t.Helper()
+					syncAssetTestRepo(t, a)
+					_, err := b.Index("refresh", true, nil)
+					must(err)
+					if manual {
+						_, _, err = b.SyncDownload(nil)
+					} else {
+						_, _, err = b.Sync(nil)
+					}
+					must(err)
+				}
+				// 每次写入和删除后都可能中断。索引器看到子文档时不能缺少父文档。
+				checkedWrite, checkedRemoval := false, false
+				b.SetCheckoutHooks(CheckoutHooks{Committed: func(file *entity.File) {
+					if file.Path == dest+".sy" {
+						requireMovedFile(t, b, parent+".sy", "new parent")
+						checkedWrite = true
+					}
+				}, Removed: func(file *entity.File) {
+					if file.Path == parent+".sy" {
+						requireMovedFile(t, b, dest+".sy", "")
+						checkedRemoval = true
+					}
+				}})
+				pull()
+				syncAssetTestRepo(t, a)
+				must(os.Remove(a.absPath(dest + ".sy")))
+				must(os.Remove(a.absPath(parent + ".sy")))
+				pull()
+				if !checkedWrite || !checkedRemoval {
+					t.Fatalf("missing checkout callbacks: write=%t removal=%t", checkedWrite, checkedRemoval)
+				}
+			})
+		}
+	}
+}
+
+func TestSyncDocumentHistoryKeepsChangedMetadata(t *testing.T) {
+	const document = moveFrom + ".sy"
+	for _, scenario := range []string{"conflict", "missing-rule", "download", "ordinary"} {
+		t.Run(scenario, func(t *testing.T) {
+			_, writer, reader := prepareDocumentMove(t, scenario == "missing-rule")
+			reader.syncDirectoryMetadata = func(p string) bool { return strings.HasPrefix(p, "/db/") }
+			for _, p := range []string{"/db/updated", "/db/stable", "/unrelated"} {
+				writeAssetTestFile(t, writer, p, "before", 3)
+			}
+			writeAssetTestFile(t, writer, "/.siyuan/syncignore", "", 3)
+			syncAssetTestRepo(t, writer)
+			syncAssetTestRepo(t, reader)
+			if err := os.Remove(writer.absPath(document)); err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "missing-rule" {
+				if err := os.Remove(writer.absPath("/.siyuan/syncignore")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, p := range []string{"/db/updated", "/db/added", "/unrelated"} {
+				writeAssetTestFile(t, writer, p, "after", 4)
+			}
+			syncAssetTestRepo(t, writer)
+			if scenario == "conflict" || scenario == "download" {
+				writeAssetTestFile(t, reader, document, "offline", 4)
+			}
+			if _, err := reader.Index("offline", true, nil); err != nil {
+				t.Fatal(err)
+			}
+			apply := reader.Sync
+			if scenario == "download" {
+				apply = reader.SyncDownload
+			}
+			merge, _, err := apply(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireMovedFile(t, reader, "/db/updated", "after")
+			if scenario == "ordinary" {
+				if len(merge.HistoryPaths) != 0 {
+					t.Fatalf("unexpected history for ordinary deletion: %v", merge.HistoryPaths)
+				}
+				return
+			}
+			requireMoveHistory(t, reader, "/db/updated", "before")
+			for _, p := range merge.HistoryPaths {
+				if p == "/db/stable" || p == "/db/added" || p == "/unrelated" {
+					t.Fatalf("unrelated history: %s", p)
+				}
+			}
+		})
+	}
+}
+
+func TestSyncDocumentMoveDeletedTree(t *testing.T) {
+	const parent = moveBook + "/20260915000001-abcdefg"
+	const sibling = moveBook + "/20260915000002-abcdefg"
+	const asset = moveFrom + "/assets/old.jpg"
+	const child = moveFrom + "/20260915000006-abcdefg.sy"
+	for _, onDemand := range []bool{false, true} {
+		for _, localDelete := range []bool{false, true} {
+			t.Run(fmt.Sprintf("on-demand=%t/local-delete=%t", onDemand, localDelete), func(t *testing.T) {
+				root, a, b := prepareDocumentMove(t, onDemand)
+				must := func(err error) {
+					t.Helper()
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				writeAssetTestFile(t, a, asset, "previous", 3)
+				syncAssetTestRepo(t, a)
+				syncAssetTestRepo(t, b)
+				deleter, editor := a, b
+				if localDelete {
+					deleter, editor = b, a
+				}
+				must(os.Remove(deleter.absPath(parent + ".sy")))
+				must(os.Remove(deleter.absPath(moveFrom + ".sy")))
+				if !localDelete || !onDemand {
+					must(os.Remove(deleter.absPath(asset)))
+				}
+				writeAssetTestFile(t, editor, moveFrom+".sy", "edited", 4)
+				writeAssetTestFile(t, editor, child, "new child", 4)
+				if !localDelete {
+					must(os.Remove(b.absPath(sibling + ".sy")))
+					writeAssetTestFile(t, b, parent+"/20260915000002-abcdefg.sy", "moved in", 4)
+				}
+				syncAssetTestRepo(t, a)
+				_, err := b.Index("before", true, nil)
+				must(err)
+				if !localDelete {
+					// 历史不可写时不能开始删除。
+					history := b.HistoryPath
+					b.HistoryPath = b.absPath(parent + ".sy")
+					_, _, err = b.Sync(nil)
+					b.HistoryPath = history
+					if !errors.Is(err, ErrCloudGenerateConflictHistory) {
+						t.Fatalf("expected history failure: %v", err)
+					}
+					requireMovedFile(t, b, moveFrom+".sy", "edited")
+					requireMovedFile(t, b, child, "new child")
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				b.SetCheckoutHooks(CheckoutHooks{Context: ctx, Committed: func(f *entity.File) {
+					if localDelete && f.Path == parent+".sy" {
+						cancel()
+					}
+				}, Removed: func(f *entity.File) {
+					if !localDelete && f.Path == moveFrom+".sy" {
+						cancel()
+					}
+				}})
+				if _, _, err = b.Sync(nil); err == nil || ctx.Err() == nil {
+					t.Fatalf("failed to interrupt: %v", err)
+				}
+				b.SetCheckoutHooks(CheckoutHooks{})
+				if localDelete {
+					writeAssetTestFile(t, b, parent+".sy", "after restart", 5)
+				} else {
+					for p, body := range map[string]string{parent + ".sy": "base", moveFrom + ".sy": "edited", child: "new child"} {
+						requireMoveHistory(t, b, p, body)
+					}
+					if !onDemand {
+						requireMoveHistory(t, b, asset, "previous")
+					}
+				}
+				id, _, err := b.RecoverAssetDownloads(nil)
+				must(err)
+				must(b.AcknowledgeAssetDownloadChanges(id))
+				syncAssetTestRepo(t, b)
+				reader := newMoveTestRepo(t, root, "observer", false)
+				syncAssetTestRepo(t, reader)
+				if localDelete {
+					requireMovedFile(t, reader, parent+".sy", "after restart")
+					requireMovedFile(t, reader, moveFrom+".sy", "edited")
+					requireMovedFile(t, reader, child, "new child")
+					requireMovedFile(t, reader, asset, "previous")
+				} else {
+					requireMovedFile(t, reader, sibling+".sy", "moved in")
+					for _, p := range []string{parent + ".sy", moveFrom + ".sy", child, asset, parent + "/20260915000002-abcdefg.sy"} {
+						requireMovedFile(t, reader, p, "")
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestSyncDocumentParentUpdateKeepsDeletion(t *testing.T) {
+	const parent = moveBook + "/20260915000001-abcdefg.sy"
+	root, a, b := prepareDocumentMove(t, false)
+	writeAssetTestFile(t, a, parent, "cloud update", 4)
+	syncAssetTestRepo(t, a)
+	if err := os.Remove(b.absPath(moveFrom + ".sy")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Index("remove child", true, nil); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b.SetCheckoutHooks(CheckoutHooks{Context: ctx, Committed: func(f *entity.File) {
+		if f.Path == parent {
+			cancel()
+		}
+	}})
+	if _, _, err := b.Sync(nil); err == nil || ctx.Err() == nil {
+		t.Fatalf("failed to interrupt: %v", err)
+	}
+	b.SetCheckoutHooks(CheckoutHooks{})
+	syncAssetTestRepo(t, b)
+	reader := newMoveTestRepo(t, root, "observer", false)
+	syncAssetTestRepo(t, reader)
+	requireMovedFile(t, reader, parent, "cloud update")
+	requireMovedFile(t, reader, moveFrom+".sy", "")
+}
+
 func TestSyncDocumentMoveCanceled(t *testing.T) {
 	const child = "/20260915000004-abcdefg.sy"
 	for _, deferred := range []bool{false, true} {

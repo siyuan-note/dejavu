@@ -114,7 +114,7 @@ func (repo *Repo) refreshRetainedDocuments(files []*entity.File) error {
 
 // 为单端存在、两端都离开原位置的文档和缺失的父文档收集候选，
 // 不为正常的未变更文档单独建表。清单按路径排列，子文档总是在对应父文档之后。
-func locateSyncDocumentMoves(versions []*syncFileVersions, previous []*entity.File) (pairs, together []*syncMovePair, missing map[string]*syncMovePair) {
+func locateSyncDocumentMoves(versions []*syncFileVersions, previous []*entity.File, restoring map[string]bool) (pairs, together, parents []*syncMovePair, missing map[string]*syncMovePair) {
 	candidates := map[string]*syncMovePair{}
 	candidate := func(name string) *syncMovePair {
 		if pair := candidates[name]; pair != nil {
@@ -126,6 +126,7 @@ func locateSyncDocumentMoves(versions []*syncFileVersions, previous []*entity.Fi
 	}
 	// 同一目录内只查询一次父文档。旧版逐路径合并会把新增的子文档和附件留在被移动的父文档原处。
 	var lastDir string
+	edited := len(restoring) != 0
 	for _, v := range versions {
 		if v.Local == nil && v.Cloud == nil {
 			if name := moveDocumentName(v.Path); name != "" {
@@ -137,6 +138,7 @@ func locateSyncDocumentMoves(versions []*syncFileVersions, previous []*entity.Fi
 			continue
 		}
 		var parent string
+		edited = edited || v.LocalDelta == syncFileUpsert || v.CloudDelta == syncFileUpsert
 		if name := moveDocumentName(v.Path); name != "" {
 			candidate(name)
 			parent = v.Path[:len(v.Path)-len(name)-1]
@@ -155,12 +157,18 @@ func locateSyncDocumentMoves(versions []*syncFileVersions, previous []*entity.Fi
 			continue
 		}
 		if p := syncVersionAt(versions, doc); p != nil && (p.Local != nil || p.Cloud != nil) {
+			if p.Base != nil && (p.Local == nil || p.Cloud == nil || restoring[doc]) {
+				parents = append(parents, candidate(name))
+			}
 			continue
 		}
 		if missing == nil {
 			missing = map[string]*syncMovePair{}
 		}
 		missing[doc] = candidate(name)
+	}
+	if !edited {
+		parents = nil
 	}
 	if len(candidates) == 0 {
 		return
@@ -309,15 +317,58 @@ type syncMovePlan struct {
 	allowed   map[string]bool
 }
 
+// 一端删除父文档及其目录，另一端仍在添加或编辑子项时，逐路径合并可能留下没有父文档的子项。
+// 仅对没有移动的完整子树沿用云端层级。实际移动的子项仍由移动计划合并两端正文。
+func (plan *syncMovePlan) deletedTrees(parents []*syncMovePair, interrupted syncCheckoutBase) map[*syncFileVersions]bool {
+	var trees map[*syncFileVersions]bool
+	var scanned string
+nextParent:
+	for _, pair := range parents {
+		parent := pair.first
+		if parent == nil || pair.second != nil || scanned != "" && strings.HasPrefix(parent.Path, scanned) || plan.blocked(parent.Path) {
+			continue
+		}
+		prefix := strings.TrimSuffix(parent.Path, ".sy") + "/"
+		first, _ := slices.BinarySearchFunc(plan.versions, prefix, func(v *syncFileVersions, p string) int { return strings.Compare(v.Path, p) })
+		resuming := parent.Local != nil && parent.Cloud != nil
+		removedLocally := parent.Local == nil || resuming
+		changed := resuming
+		end := first
+		for ; end < len(plan.versions); end++ {
+			v := plan.versions[end]
+			if !strings.HasPrefix(v.Path, prefix) {
+				break
+			}
+			if removedLocally && plan.repo.hasLocalSyncContent(v, resuming, interrupted) || !removedLocally && v.Cloud != nil || plan.blocked(v.Path) {
+				continue nextParent
+			}
+			changed = changed || v.LocalDelta == syncFileUpsert || v.CloudDelta == syncFileUpsert
+		}
+		// 即使子树没有编辑，也不需要逐层重复扫描。
+		scanned = prefix
+		if !changed {
+			continue
+		}
+		if trees == nil {
+			trees = map[*syncFileVersions]bool{}
+		}
+		trees[parent] = removedLocally
+		for _, v := range plan.versions[first:end] {
+			trees[v] = removedLocally
+		}
+	}
+	return trees
+}
+
 // 两端分别移动同一文档、或一端移动而另一端编辑时，逐路径合并会留下同 ID 的两篇文档。
 // 排除有多处候选、整本冲突和不参与同步的路径。双方分别移动时沿用云端位置。
 func (repo *Repo) planSyncDocumentMoves(versions []*syncFileVersions, previous []*entity.File, rules syncIgnoreRules, links syncLinkView,
-	directories map[string]bool, legacy legacySyncConflicts, inherited map[string]bool, merge *MergeResult) (map[string]syncFileDecision, error) {
+	directories map[string]bool, legacy legacySyncConflicts, inherited map[string]bool, interrupted syncCheckoutBase, restoring map[string]bool, merge *MergeResult) (map[string]syncFileDecision, error) {
 	if repo.syncConfigForDocument == nil {
 		return nil, nil
 	}
-	pairs, together, missing := locateSyncDocumentMoves(versions, previous)
-	if len(pairs) == 0 && len(together) == 0 && len(missing) == 0 {
+	pairs, together, parents, missing := locateSyncDocumentMoves(versions, previous, restoring)
+	if len(pairs) == 0 && len(together) == 0 && len(parents) == 0 && len(missing) == 0 {
 		return nil, nil
 	}
 
@@ -334,6 +385,7 @@ func (repo *Repo) planSyncDocumentMoves(versions []*syncFileVersions, previous [
 		blocked: blocked, allowed: map[string]bool{},
 	}
 	folders := map[string]syncMoveFolder{}
+	trees := plan.deletedTrees(parents, interrupted)
 	// 先处理原同步点已存在的文档。新子文档中断后可能在两端各出现一次，此时跟随父文档。
 	var moves []syncDocumentMove
 	for _, newDocument := range []bool{false, true} {
@@ -352,6 +404,10 @@ func (repo *Repo) planSyncDocumentMoves(versions []*syncFileVersions, previous [
 				return nil, err
 			} else if !ok {
 				continue
+			}
+			// 本机把文档移入了云端已删除的子树。保留云端原位置，并带回本机编辑。
+			if _, removed := trees[to]; removed && to.Cloud == nil && from.Cloud != nil {
+				from, to = to, from
 			}
 			m := syncDocumentMove{from: from, to: to, base: pair.base}
 			m.record(folders)
@@ -375,6 +431,10 @@ func (repo *Repo) planSyncDocumentMoves(versions []*syncFileVersions, previous [
 		if dest == nil || pair.second != nil || syncRootDir(source) != syncRootDir(dest.Path) || blocked(source) || blocked(dest.Path) {
 			continue
 		}
+		// 云端已删除整棵子树，不能把旧路径的按需附件重新挂到即将删除的父文档下面。
+		if localDelete, conflict := trees[dest]; conflict && !localDelete {
+			continue
+		}
 		d := repo.decideSyncVersion(dest, legacy, inherited)
 		if dest.Local == nil && d.Winner != syncFileWinnerCloud || dest.Cloud == nil && d.Winner == syncFileWinnerCloud {
 			continue
@@ -395,12 +455,29 @@ func (repo *Repo) planSyncDocumentMoves(versions []*syncFileVersions, previous [
 		originals[strings.TrimSuffix(doc.Path, ".sy")] = strings.TrimSuffix(pair.base.Path, ".sy")
 		decideCommonSyncMove(doc, pair.base, plan.decisions)
 	}
-	if len(folders) == 0 && len(originals) == 0 {
-		return nil, nil
+	if len(folders) != 0 || len(originals) != 0 {
+		if err := plan.moveChildren(folders, originals, legacy, inherited); err != nil {
+			return nil, err
+		}
 	}
-
-	if err := plan.moveChildren(folders, originals, legacy, inherited); err != nil {
-		return nil, err
+	for v, removedLocally := range trees {
+		if _, moved := plan.decisions[v.Path]; moved {
+			continue
+		}
+		if removedLocally && (v.Local != nil || v.Cloud == nil) || !removedLocally && v.Local == nil {
+			continue
+		}
+		plan.decisions[v.Path] = decideSyncDirectoryFile(v, removedLocally, repo.decideSyncVersion(v, legacy, inherited))
+		if removedLocally {
+			if moveDocumentName(v.Path) != "" {
+				merge.restoreTree(v.Path)
+			}
+		} else {
+			if merge.removedTreeFiles == nil {
+				merge.removedTreeFiles = map[string]bool{}
+			}
+			merge.removedTreeFiles[v.Path] = true
+		}
 	}
 	return plan.decisions, nil
 }
