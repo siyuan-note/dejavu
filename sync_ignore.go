@@ -15,24 +15,41 @@ func (repo *Repo) changesIgnoreRule(merge *MergeResult) bool {
 	return repo.ignoreRulePath != "" && (slices.ContainsFunc(merge.Upserts, isRule) || slices.ContainsFunc(merge.Removes, isRule))
 }
 
+func (repo *Repo) syncIgnoreFile(files []*entity.File) *entity.File {
+	for _, file := range files {
+		if file.Path == repo.ignoreRulePath {
+			return file
+		}
+	}
+	return nil
+}
+
 // 不知道调用方如何组合本机规则时，不能用旧过滤条件产生的清单决定删除或上传。
 func (repo *Repo) checkUnchangedIgnoreRule(previous []*entity.File, next *entity.Index) error {
-	rule := func(files []*entity.File) *entity.File {
-		for _, file := range files {
-			if file.Path == repo.ignoreRulePath {
-				return file
-			}
-		}
-		return nil
-	}
 	files, err := repo.getFiles(next.Files)
 	if err != nil {
 		return err
 	}
-	if !equalFileContent(rule(previous), rule(files)) {
+	if !equalFileContent(repo.syncIgnoreFile(previous), repo.syncIgnoreFile(files)) {
 		return ErrIndexFileChanged
 	}
 	return nil
+}
+
+// 单向下载不能擅自改变用户确认的下载范围。在保存本地输入之后、写入恢复日志之前，
+// 即使云端没有修改规则本身，也要核对本轮删除及替换所依据的本地规则。
+func (repo *Repo) checkDownloadIgnoreRule(files []*entity.File, links syncLinkView) error {
+	if repo.ignoreRulePath == "" || links.paths[repo.ignoreRulePath] {
+		return nil
+	}
+	rule := repo.syncIgnoreFile(files)
+	if rule == nil && repo.ignoreMatcher().MatchesPath(repo.ignoreRulePath) {
+		return nil
+	}
+	if err := repo.prepareCheckout(); err != nil {
+		return err
+	}
+	return repo.checkAssetBefore(repo.ignoreRulePath, rule)
 }
 
 type syncIgnoreRules struct {

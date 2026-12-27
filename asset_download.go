@@ -87,6 +87,10 @@ type assetApply struct {
 	Before   map[string]*entity.File `json:"before"`
 }
 
+func (pending *assetApply) writesFiles() bool {
+	return pending != nil && len(pending.Upserts)+len(pending.Removes) != 0
+}
+
 // IsAssetDownloadPath 仅匹配全局、笔记本和文档下的资源目录，包内资源及辅助元数据始终完整下载。
 func IsAssetDownloadPath(p string) bool {
 	p = "/" + strings.TrimPrefix(filepath.ToSlash(p), "/")
@@ -1070,6 +1074,11 @@ func (repo *Repo) finishAssetSync(merge *MergeResult, localChanged, publish bool
 		pending.Removes = append(pending.Removes, f)
 		pending.Before[f.Path] = before[f.Path]
 	}
+	if !publish && pending.writesFiles() {
+		if err = repo.checkDownloadIgnoreRule(files, links); err != nil {
+			return err
+		}
+	}
 	if err = repo.store.PutIndex(target); err != nil {
 		return err
 	}
@@ -1146,12 +1155,24 @@ func (repo *Repo) recoverAssetApply(context map[string]interface{}) error {
 	if err := repo.checkoutCanceled(); err != nil {
 		return err
 	}
-	released, cleanupErr := repo.cleanupCheckoutTemps(pending.Upserts)
-	if cleanupErr != nil {
-		return cleanupErr
+	// 纯上传及仅变更延期清单时不会写入下载临时文件，无需再次遍历整个工作区。
+	if len(pending.Upserts) != 0 {
+		released, cleanupErr := repo.cleanupCheckoutTemps(pending.Upserts)
+		if cleanupErr != nil {
+			return cleanupErr
+		}
+		if released > 0 && repo.checkoutHooks.Cleaned != nil {
+			repo.checkoutHooks.Cleaned(released)
+		}
 	}
-	if released > 0 && repo.checkoutHooks.Cleaned != nil {
-		repo.checkoutHooks.Cleaned(released)
+	var applied syncCheckoutBase
+	if pending.writesFiles() {
+		var finish func()
+		applied, finish, err = repo.trackAssetCheckout(pending)
+		if err != nil {
+			return err
+		}
+		defer finish()
 	}
 	var localChangeErr error
 	appliedRenames := make(map[string]bool, len(renames.sources))
@@ -1173,7 +1194,7 @@ func (repo *Repo) recoverAssetApply(context map[string]interface{}) error {
 		if err != nil {
 			return err
 		}
-		if !matches {
+		if !matches && applied[f.Path] == nil {
 			if err = repo.checkAssetBefore(f.Path, prior); err == nil {
 				err = repo.checkoutFile(f, repo.DataPath, index+1, len(pending.Upserts), context, prior)
 			}
@@ -1190,6 +1211,9 @@ func (repo *Repo) recoverAssetApply(context map[string]interface{}) error {
 		}
 	}
 	for _, f := range pending.Removes {
+		if previous, done := applied[f.Path]; done && previous == nil {
+			continue
+		}
 		if err := repo.prepareCheckout(); err != nil {
 			return err
 		}

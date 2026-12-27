@@ -20,7 +20,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/88250/gulu"
 	"github.com/siyuan-note/dejavu/cloud"
 	"github.com/siyuan-note/dejavu/entity"
 	"github.com/siyuan-note/logging"
@@ -149,6 +148,7 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 	}
 	localUpserts, localRemoves := repo.diffUpsertRemove(latestFiles, interrupted.overlay(latestSyncFiles))
 	localUpserts, localRemoves = links.unlinked(localUpserts), links.unlinked(localRemoves)
+	localRemoved := len(localRemoves) > 0 || len(interrupted) != 0
 	// 云端摘要中的毫秒时间不同，不能直接把该索引作为本地文件记录的快照。
 	localChanged := 0 < len(localUpserts) || 0 < len(localRemoves) || len(trafficStat.legacyTimes) > 0
 
@@ -277,9 +277,14 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 		err = repo.finishAssetSync(mergeResult, localChanged, false, latest, cloudLatest, nil, trafficStat, context, ignoredAssets, links, len(downloadPaths.targets) > 0, base, nil)
 		if err == nil {
 			go repo.cloud.AddTraffic(&cloud.Traffic{DownloadBytes: trafficStat.DownloadBytes, APIGet: trafficStat.APIGet})
-			gulu.File.RemoveEmptyDirs(repo.DataPath, removeEmptyDirExcludes...)
+			repo.cleanupSyncDirs(mergeResult, localRemoved)
 		}
 		return
+	}
+	if mergeResult.DataChanged() {
+		if err = repo.checkDownloadIgnoreRule(latestFiles, links); err != nil {
+			return
+		}
 	}
 	err = repo.restoreFiles(mergeResult, base, latestSync.ID, context)
 	if nil != err {
@@ -303,7 +308,7 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 	})
 
 	// 移除空目录
-	gulu.File.RemoveEmptyDirs(repo.DataPath, removeEmptyDirExcludes...)
+	repo.cleanupSyncDirs(mergeResult, localRemoved)
 	return
 }
 

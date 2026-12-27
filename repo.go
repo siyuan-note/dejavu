@@ -1312,6 +1312,15 @@ func (repo *Repo) index0(memo string, checkChunks bool, context map[string]inter
 	if err = repo.checkAssetState(); err != nil {
 		return
 	}
+	// 打开仓库后还可能恢复未完成的下载，首次扫描和重试都需要使用此时生效的规则。
+	reload := repo.checkoutHooks.ReloadIgnoreLines
+	if reload != nil {
+		lines, loadErr := reload()
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		repo.IgnoreLines = lines
+	}
 	var files []*entity.File
 	ignoreMatcher := repo.ignoreMatcher()
 	if _, err = repo.materializeIgnoredAssets(ignoreMatcher, context); err != nil {
@@ -1530,6 +1539,16 @@ func (repo *Repo) index0(memo string, checkChunks bool, context map[string]inter
 		return
 	}
 
+	// 扫描期间过滤条件发生变化时，不能将新规则和旧文件集合保存为同一份快照。
+	if reload != nil {
+		lines, loadErr := reload()
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		if !slices.Equal(lines, repo.IgnoreLines) {
+			return nil, ErrIndexFileChanged
+		}
+	}
 	for _, file := range files {
 		ret.Files = append(ret.Files, file.ID)
 		ret.Size += file.Size

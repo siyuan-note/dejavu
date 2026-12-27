@@ -215,6 +215,129 @@ func TestSyncCheckoutInterruptedAfterWriting(t *testing.T) {
 	}
 }
 
+func TestSyncCheckoutResumesOnlyUnfinishedAssetChanges(t *testing.T) {
+	for _, scenario := range []string{"created", "updated", "removed"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := t.TempDir()
+			remote := filepath.Join(root, "cloud")
+			writer := newAssetTestRepo(t, root, remote, "writer", false)
+			reader := newAssetTestRepo(t, root, remote, "reader", true)
+			paths := []string{"/a.txt", "/b.txt"}
+			if scenario != "created" {
+				for _, p := range paths {
+					writeAssetTestFile(t, writer, p, "base", 2)
+				}
+				syncAssetTestRepo(t, writer)
+				syncAssetTestRepo(t, reader)
+			}
+			for _, p := range paths {
+				if scenario == "removed" {
+					if err := os.Remove(writer.absPath(p)); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					writeAssetTestFile(t, writer, p, "sync", 3)
+				}
+			}
+			syncAssetTestRepo(t, writer)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var applied string
+			stop := func(file *entity.File) {
+				applied = file.Path
+				cancel()
+			}
+			reader.SetCheckoutHooks(CheckoutHooks{Context: ctx, Committed: stop, Removed: stop})
+			download := reader.Sync
+			if scenario == "created" {
+				download = reader.SyncDownload
+			}
+			if _, _, err := download(nil); !errors.Is(err, context.Canceled) || applied == "" {
+				t.Fatalf("expected cancellation after first change: %s %v", applied, err)
+			}
+			reader.SetCheckoutHooks(CheckoutHooks{})
+			// 用户在取消后恢复原文，或删除刚收到的文档。即使看起来与落盘前相同，也不能重做已完成的操作。
+			if scenario == "created" {
+				if err := os.Remove(reader.absPath(applied)); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				writeAssetTestFile(t, reader, applied, "base", 3)
+			}
+			id, _, err := reader.RecoverAssetDownloads(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = reader.AcknowledgeAssetDownloadChanges(id); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = os.Stat(reader.checkoutLogPath()); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unexpected checkout log after recovery: %v", err)
+			}
+			syncAssetTestRepo(t, reader)
+			syncAssetTestRepo(t, writer)
+			for _, repo := range []*Repo{reader, writer} {
+				for _, p := range paths {
+					switch {
+					case p == applied && scenario == "created", p != applied && scenario == "removed":
+						if _, err = os.Stat(repo.absPath(p)); !errors.Is(err, os.ErrNotExist) {
+							t.Fatalf("%s restored deleted file %s: %v", repo.DeviceID, p, err)
+						}
+					case p == applied:
+						requireSyncText(t, repo, p, "base")
+					default:
+						requireSyncText(t, repo, p, "sync")
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestSyncSkipsWorkspaceCleanupOnUpload(t *testing.T) {
+	for _, onDemand := range []bool{false, true} {
+		t.Run(fmt.Sprintf("on-demand=%t", onDemand), func(t *testing.T) {
+			root := t.TempDir()
+			remote := filepath.Join(root, "cloud")
+			writer := newAssetTestRepo(t, root, remote, "writer", onDemand)
+			reader := newAssetTestRepo(t, root, remote, "reader", onDemand)
+			const doc = "/notebook/folder/note.sy"
+			writeAssetTestFile(t, writer, doc, "content", 2)
+			syncAssetTestRepo(t, writer)
+			syncAssetTestRepo(t, reader)
+			empty := writer.absPath("/empty")
+			if err := os.MkdirAll(empty, 0755); err != nil {
+				t.Fatal(err)
+			}
+			tmp := writer.absPath("/.siyuan-checkout-0000000000000000000000000000000000000000-1.tmp")
+			if err := os.WriteFile(tmp, []byte("temp"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			writeAssetTestFile(t, writer, doc, "edited", 3)
+			syncAssetTestRepo(t, writer)
+			for _, name := range []string{empty, tmp} {
+				if _, err := os.Stat(name); err != nil {
+					t.Fatalf("unexpected workspace cleanup during upload: %v", err)
+				}
+			}
+			syncAssetTestRepo(t, reader)
+			if err := os.Remove(reader.absPath(doc)); err != nil {
+				t.Fatal(err)
+			}
+			writeAssetTestFile(t, reader, "/new.txt", "new", 4)
+			syncAssetTestRepo(t, reader)
+			if _, _, err := writer.SyncDownload(nil); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{tmp, writer.absPath("/notebook/folder"), reader.absPath("/notebook/folder")} {
+				if _, err := os.Stat(name); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("missing cleanup for %s: %v", name, err)
+				}
+			}
+		})
+	}
+}
+
 func TestSyncCheckoutSameStamp(t *testing.T) {
 	for _, scenario := range []string{"merge", "manual", "interrupted"} {
 		t.Run(scenario, func(t *testing.T) {

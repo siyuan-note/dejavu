@@ -27,8 +27,8 @@ type CheckoutHooks struct {
 	Context context.Context
 	// Apply 在改写数据目录前准备调用方；空差异和纯上传不会调用。
 	Apply func() error
-	// ReloadIgnoreLines 仅在双向同步排空本地写入后、重新索引前调用，返回含应用专属规则的完整列表。
-	// 未提供回调时，如果复查发现本地规则文件发生变化，则停止本轮合并，等待调用方按新规则索引。
+	// ReloadIgnoreLines 在扫描前和保存新快照前返回含应用专属规则的完整列表。
+	// 双向同步未提供回调时，如果排空本地写入后的复查发现规则文件变化，则停止本轮合并。
 	ReloadIgnoreLines func() ([]string, error)
 	// Applied 在本批落盘完成后恢复调用方索引，再进入后续网络阶段。
 	Applied func()

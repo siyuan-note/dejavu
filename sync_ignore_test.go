@@ -34,9 +34,57 @@ func TestIndexRechecksSameStampIgnoreRule(t *testing.T) {
 	}
 }
 
+func TestIndexRechecksIgnoreBeforeSaving(t *testing.T) {
+	for _, scenario := range []string{"changed", "read-error"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := t.TempDir()
+			repo := newAssetTestRepo(t, root, filepath.Join(root, "cloud"), "writer", false)
+			const rule, p = "/.siyuan/syncignore", "/notes.txt"
+			writeAssetTestFile(t, repo, rule, "/dummy.txt", 2)
+			writeAssetTestFile(t, repo, p, "local", 2)
+			before, err := repo.Latest()
+			if err != nil {
+				t.Fatal(err)
+			}
+			loads := 0
+			repo.SetCheckoutHooks(CheckoutHooks{ReloadIgnoreLines: func() ([]string, error) {
+				loads++
+				if loads == 2 {
+					if scenario == "read-error" {
+						return nil, os.ErrPermission
+					}
+					// 完成扫描后、更改最新快照之前保存规则，修改时间和文件大小不变。
+					writeAssetTestFile(t, repo, rule, p, 2)
+				}
+				data, err := os.ReadFile(repo.absPath(rule))
+				return []string{string(data)}, err
+			}})
+			index, err := repo.Index("changed during scan", false, nil)
+			if scenario == "read-error" {
+				after, readErr := repo.Latest()
+				if !errors.Is(err, os.ErrPermission) || readErr != nil || before.ID != after.ID {
+					t.Fatalf("snapshot advanced after reload failure: %v %v", err, readErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			files, err := repo.GetFiles(index)
+			if err != nil || loads != 4 || filesByPath(files)[p] != nil {
+				t.Fatalf("stale file selection: loads=%d err=%v", loads, err)
+			}
+			data, err := repo.OpenFile(assetTestFile(t, repo, rule))
+			if err != nil || string(data) != p {
+				t.Fatalf("stored mismatched rule: %q %v", data, err)
+			}
+		})
+	}
+}
+
 func TestSyncRechecksIgnoreAfterSavingEdits(t *testing.T) {
 	for _, scenario := range []string{"ignore", "edit", "include", "edit-on-demand", "ignore-on-demand", "include-on-demand",
-		"deferred-on-demand", "unavailable", "read-error"} {
+		"deferred-on-demand", "unavailable", "read-error", "manual", "manual-on-demand"} {
 		t.Run(scenario, func(t *testing.T) {
 			root := t.TempDir()
 			remote := filepath.Join(root, "cloud")
@@ -99,9 +147,14 @@ func TestSyncRechecksIgnoreAfterSavingEdits(t *testing.T) {
 				}
 			}
 			reader.SetCheckoutHooks(hooks)
-			result, traffic, err := reader.Sync(nil)
+			sync := reader.Sync
+			manual := strings.HasPrefix(scenario, "manual")
+			if manual {
+				sync = reader.SyncDownload
+			}
+			result, traffic, err := sync(nil)
 			requireSyncText(t, reader, p, want)
-			if scenario == "unavailable" || scenario == "read-error" {
+			if manual || scenario == "unavailable" || scenario == "read-error" {
 				expected := ErrIndexFileChanged
 				if scenario == "read-error" {
 					expected = os.ErrPermission
@@ -112,11 +165,23 @@ func TestSyncRechecksIgnoreAfterSavingEdits(t *testing.T) {
 				if _, err = os.Stat(reader.absPath("/incoming.txt")); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("applied before checking rules: %v", err)
 				}
+				if reader.assetDownloads != nil && reader.assetDownloads.state.Pending != nil {
+					t.Fatal("stale download left a pending apply")
+				}
 				reader.SetCheckoutHooks(CheckoutHooks{})
 				reader.IgnoreLines = []string{after, "/local.txt"}
-				syncAssetTestRepo(t, reader)
+				if manual {
+					if _, err = reader.Index("retry", true, nil); err != nil {
+						t.Fatal(err)
+					}
+					if _, _, err = reader.SyncDownload(nil); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					syncAssetTestRepo(t, reader)
+				}
 				requireSyncText(t, reader, p, want)
-			} else if err != nil || result.ConflictCount() != 0 || loads != 1 {
+			} else if err != nil || result.ConflictCount() != 0 || loads != 2 {
 				t.Fatalf("result=%+v loads=%d err=%v", result, loads, err)
 			}
 			requireSyncText(t, reader, "/incoming.txt", "incoming")

@@ -421,6 +421,7 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 	}
 	logSyncDiff(versionsList)
 	localChanged := len(conflicts) != 0
+	localRemoved := len(interrupted) != 0
 	var historyFiles []*entity.File
 	legacyTimes := map[string]int64{}
 	cloudFileVersions := map[string]*entity.File{}
@@ -435,6 +436,7 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 		}
 		if syncFileUnchanged != versions.LocalDelta {
 			localChanged = true
+			localRemoved = localRemoved || versions.LocalDelta == syncFileRemove
 		}
 		decision := repo.decideSyncVersion(versions, conflicts, inherited)
 		// 3.9.0 合并离线修改时可能把已忽略的文件重新发布。与同时新增本地规则的情况一样，
@@ -536,13 +538,6 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 		if err = repo.prepareCheckout(); err != nil {
 			return
 		}
-		if reload := repo.checkoutHooks.ReloadIgnoreLines; reload != nil {
-			lines, loadErr := reload()
-			if loadErr != nil {
-				return loadErr
-			}
-			repo.IgnoreLines = lines
-		}
 		// 调用方已停止输入并排空写入；基于当前磁盘快照重新计算合并，保留后台传输期间的编辑。
 		fresh, indexErr := func() (*entity.Index, error) {
 			applied := repo.checkoutHooks.Applied
@@ -590,7 +585,7 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 		if err == nil {
 			go repo.cloud.AddTraffic(&cloud.Traffic{UploadBytes: trafficStat.UploadBytes, DownloadBytes: trafficStat.DownloadBytes,
 				APIGet: trafficStat.APIGet, APIPut: trafficStat.APIPut})
-			gulu.File.RemoveEmptyDirs(repo.DataPath, removeEmptyDirExcludes...)
+			repo.cleanupSyncDirs(mergeResult, localRemoved)
 		}
 		return
 	}
@@ -617,9 +612,15 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 		APIPut:        trafficStat.APIPut,
 	})
 
-	// 移除空目录
-	gulu.File.RemoveEmptyDirs(repo.DataPath, removeEmptyDirExcludes...)
+	repo.cleanupSyncDirs(mergeResult, localRemoved)
 	return
+}
+
+// 仅新增和修改不会留下空目录。保留本机及云端删除、移动和中断恢复后的清理。
+func (repo *Repo) cleanupSyncDirs(merge *MergeResult, localRemoved bool) {
+	if localRemoved || len(merge.Removes) != 0 {
+		gulu.File.RemoveEmptyDirs(repo.DataPath, removeEmptyDirExcludes...)
+	}
 }
 
 // 旧客户端按整秒和大小识别下载。正文变化时让同一路径的发布版本时间前进，离线跨过数版也能识别。
@@ -2094,10 +2095,9 @@ func (repo *Repo) localUpsertFiles(latest *entity.Index, cloudLatest *entity.Ind
 
 func (repo *Repo) UpdateLatestSync(index *entity.Index) (err error) {
 	defer func() {
-		if err == nil {
-			if removeErr := os.Remove(repo.checkoutLogPath()); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-				logging.LogWarnf("remove sync checkout log failed: %s", removeErr)
-			}
+		// 按需下载还需保存延期清单，待整批状态落盘并关闭日志后再清理。
+		if err == nil && (repo.assetDownloads == nil || !repo.assetDownloads.state.Pending.writesFiles()) {
+			repo.clearCheckoutLog()
 		}
 	}()
 	refs := filepath.Join(repo.Path, "refs")

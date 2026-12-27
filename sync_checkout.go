@@ -13,14 +13,20 @@ import (
 	"github.com/siyuan-note/logging"
 )
 
-// 全量下载中断时已落盘的文件来自云端，不能在重试时当成本机编辑回传。
-// 记录只用于下次三方比较，不提前推进成功同步点。按需下载由 assetApply 恢复。
+// 同步中断时已落盘的文件来自云端，不能在重试时当成本机编辑回传。
+// 全量下载用记录补充下次三方比较，按需下载用记录区分已完成和待恢复的操作。
 type syncCheckoutBase map[string]*entity.File
 
 const checkoutLogName = "sync-checkout"
 
 func (repo *Repo) checkoutLogPath() string {
 	return filepath.Join(repo.Path, checkoutLogName)
+}
+
+func (repo *Repo) clearCheckoutLog() {
+	if err := os.Remove(repo.checkoutLogPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		logging.LogWarnf("remove sync checkout log failed: %s", err)
+	}
 }
 
 func (repo *Repo) checkoutScope(baseline string) string {
@@ -104,6 +110,37 @@ func (repo *Repo) interruptedCheckout(baseline string) (syncCheckoutBase, error)
 		}
 	})
 	return ret, err
+}
+
+// 按需下载在修改工作区前已保存整批计划。将进度绑定到目标快照，与全量下载的同步点分开。
+// 取消后本机可能已删除刚新增的文档，或将其改回原文，不能再次用旧计划覆盖这些编辑。
+func (repo *Repo) trackAssetCheckout(pending *assetApply) (syncCheckoutBase, func(), error) {
+	scope := "asset-apply/" + pending.Index.ID
+	applied, err := repo.interruptedCheckout(scope)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(applied) != 0 {
+		// 同一实例重试时可能仍有上次落盘的观察记录，大小和修改时间不能代表当前正文。
+		repo.fileStateMu.Lock()
+		if repo.fileState != nil {
+			for p := range applied {
+				delete(repo.fileState.Files, p)
+			}
+			repo.fileState.dirty = true
+		}
+		repo.fileStateMu.Unlock()
+	}
+	finish, err := repo.trackSyncCheckout(scope)
+	if err != nil {
+		return nil, nil, err
+	}
+	return applied, func() {
+		finish()
+		if repo.assetDownloads.state.Pending == nil {
+			repo.clearCheckoutLog()
+		}
+	}, nil
 }
 
 func (applied syncCheckoutBase) overlay(files []*entity.File) []*entity.File {
