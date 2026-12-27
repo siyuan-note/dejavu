@@ -78,14 +78,17 @@ type assetDownloadState struct {
 
 // assetApply 在修改工作空间前保存目标和前置版本，恢复时保留额外的本地修改。
 type assetApply struct {
-	Source       string                  `json:"source,omitempty"`
-	Index        *entity.Index           `json:"index"`
-	Base         *entity.Index           `json:"base"`
-	Deferred     map[string]*entity.File `json:"deferred"`
-	Upserts      []*entity.File          `json:"upserts"`
-	Removes      []*entity.File          `json:"removes"`
-	Before       map[string]*entity.File `json:"before"`
-	archivedDirs map[string]string       // 只在本轮使用，配置仍在的中断任务恢复时会重新计算整目录归档。
+	Source       string                    `json:"source,omitempty"`
+	Index        *entity.Index             `json:"index"`
+	Base         *entity.Index             `json:"base"`
+	Deferred     map[string]*entity.File   `json:"deferred"`
+	Upserts      []*entity.File            `json:"upserts"`
+	Removes      []*entity.File            `json:"removes"`
+	retained     []*entity.File            // 已在新位置的文档只刷新索引，恢复时重新从快照判断。
+	Before       map[string]*entity.File   `json:"before"`
+	ReplanMoves  bool                      `json:"replanMoves,omitempty"` // 新版的移动计划中断后需要补入在旧位置新增的文件，旧版计划按原流程继续执行。
+	moved        map[string]syncMoveTarget // 仅首次执行时用于记录实际接收的云端版本。
+	archivedDirs map[string]string         // 只在本轮使用，配置仍在的中断任务恢复时会重新计算整目录归档。
 }
 
 func (pending *assetApply) writesFiles() bool {
@@ -1093,7 +1096,10 @@ func (repo *Repo) finishAssetSync(merge *MergeResult, localChanged, publish bool
 	} else if target.ID != cloudLatest.ID {
 		cloudFileVersions = nil
 	}
+	// 单向下载也可能只需清理旧位置。取消后新位置可能又被编辑，不能复用过期的复查记录。
+	retained := repo.retainedSyncDocuments(merge, files)
 	pending := &assetApply{Source: repo.syncSource, Index: target, Base: cloudLatest, archivedDirs: merge.archivedDirs,
+		ReplanMoves: merge.replanMoves || len(retained) != 0, moved: merge.moved, retained: retained,
 		Deferred: map[string]*entity.File{}, Before: map[string]*entity.File{}}
 	// 只对本轮接收的文件判断是否延期。其余资源沿用索引时的状态，避免把后台传输期间的删除
 	// 当成未下载，或把刚出现、尚未索引的本地副本当成已下载。
@@ -1109,7 +1115,7 @@ func (repo *Repo) finishAssetSync(merge *MergeResult, localChanged, publish bool
 		}
 	}
 	for _, f := range merge.Upserts {
-		if logical[f.Path] != nil && repo.shouldDeferAsset(f) {
+		if logical[f.Path] != nil && !merge.moved[f.Path].keepLocal && repo.shouldDeferAsset(f) {
 			deferFile(f)
 		}
 		if pending.Deferred[f.Path] != nil {
@@ -1149,6 +1155,7 @@ func (repo *Repo) finishAssetSync(merge *MergeResult, localChanged, publish bool
 	if err = repo.applyAssetChanges(context, false); err != nil {
 		return err
 	}
+	merge.Upserts = append(merge.Upserts, retained...)
 	if publish && (cloudLatest.ID == "" || (localChanged && target.ID != cloudLatest.ID)) {
 		if target, err = repo.uploadCloud(context, target, cloudLatest, cloudFiles, traffic, links); err != nil {
 			return err
@@ -1194,7 +1201,7 @@ func (repo *Repo) applyAssetChanges(context map[string]interface{}, resuming boo
 		}
 	}
 	if resuming {
-		if replan, err := repo.replanDirectoryRemoval(pending, context); replan || err != nil {
+		if replan, err := repo.replanSyncRemoval(pending, context); replan || err != nil {
 			return err
 		}
 	}
@@ -1234,6 +1241,9 @@ func (repo *Repo) applyAssetChanges(context map[string]interface{}, resuming boo
 	}
 	var applied syncCheckoutBase
 	if pending.writesFiles() {
+		if err := repo.refreshRetainedDocuments(pending.retained); err != nil {
+			return err
+		}
 		var finish func()
 		applied, finish, err = repo.trackAssetCheckout(pending)
 		if err != nil {
@@ -1287,7 +1297,7 @@ func (repo *Repo) applyAssetChanges(context map[string]interface{}, resuming boo
 				err = repo.checkoutFile(f, repo.DataPath, index+1, len(pending.Upserts), context, prior)
 			}
 			if err != nil {
-				if errors.Is(err, ErrIndexFileChanged) {
+				if errors.Is(err, ErrIndexFileChanged) && !pending.ReplanMoves {
 					// 本机在传输或暂停期间另有修改。推进同步点前保留未能写入的云端版本，
 					// 否则下一轮只会看到本机一侧的变更。
 					history = append(history, f)
@@ -1335,7 +1345,8 @@ func (repo *Repo) applyAssetChanges(context map[string]interface{}, resuming boo
 			return os.Remove(abs)
 		}(); err != nil {
 			if errors.Is(err, ErrIndexFileChanged) {
-				if repo.syncDirectoryFromConfig != nil && repo.syncDirectoryFromConfig(f.Path) != "" {
+				// 移动过程中旧位置出现新编辑时也要保留父文档，让重试能重新定位子文档和附件。
+				if pending.ReplanMoves || repo.syncDirectoryFromConfig != nil && repo.syncDirectoryFromConfig(f.Path) != "" {
 					return err
 				}
 				localChangeErr = err

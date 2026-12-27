@@ -223,6 +223,9 @@ func (repo *Repo) recordAssetRecovery(pending *assetApply) error {
 		}
 	}
 	repo.recordIncomingConfigs(recovery, pending.Upserts)
+	for _, file := range pending.retained {
+		files[file.Path] = file
+	}
 	for _, file := range pending.Upserts {
 		files[file.Path] = file
 	}

@@ -60,6 +60,8 @@ type MergeResult struct {
 	RecoveryHistory             []time.Time `json:"-"` // 按需下载中断时另存的同步历史，确认恢复记录后索引
 	reincluded                  []*entity.File
 	archivedDirs                map[string]string
+	replanMoves                 bool
+	moved                       map[string]syncMoveTarget
 
 	UpsertPetals []string // storage/petal/petals.json 中变更的插件，在思源中计算并填充
 	RemovePetals []string // storage/petal/petals.json 中删除的插件，在思源中计算并填充
@@ -421,6 +423,11 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 		return err
 	}
 	directoryConflicts := repo.syncDirectoryConflicts(versionsList, links, rules, interrupted, conflicts, inherited)
+	moves, err := repo.planSyncDocumentMoves(versionsList, baseDownloadPaths.files, rules, links, directoryConflicts, conflicts, inherited, mergeResult)
+	if err != nil {
+		return err
+	}
+	localChanged = localChanged || len(mergeResult.moved) > 0
 	var missingConfigs map[string]bool
 	ignoredAssets := map[string]bool{}
 	for _, versions := range versionsList {
@@ -432,7 +439,9 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 			localRemoved = localRemoved || versions.LocalDelta == syncFileRemove
 		}
 		decision := rules.decision
-		if versions.Path != repo.ignoreRulePath {
+		if moved, ok := moves[versions.Path]; ok {
+			decision = moved
+		} else if versions.Path != repo.ignoreRulePath {
 			decision = repo.decideSyncVersion(versions, conflicts, inherited)
 			if len(directoryConflicts) > 0 {
 				if removedLocally, ok := directoryConflicts[syncRootDir(versions.Path)]; ok {
@@ -485,6 +494,11 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 			logging.LogInfof("sync merge conflict [path=%s, type=%s, winner=%s]", detail.Path, detail.Type, detail.Winner)
 		}
 
+		if decision.RemoveSource {
+			mergeResult.Removes = append(mergeResult.Removes, versions.Local)
+			localChanged = true
+			continue
+		}
 		if decision.PublishLocal {
 			recordLegacyDownloadTime(legacyTimes, versions.Local, versions.Cloud)
 			localChanged = true
@@ -516,6 +530,11 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 			upsert = &promoted
 		}
 		mergeResult.Upserts = append(mergeResult.Upserts, upsert)
+	}
+	if len(moves) > 0 {
+		// 清单按路径升序生成，反转后先删子项再删父文档。中断时仍有旧父文档可用于定位剩余文件。
+		slices.Reverse(mergeResult.Removes)
+		mergeResult.replanMoves = true
 	}
 	logSyncFiles("sync merge upsert", mergeResult.Upserts)
 	logSyncFiles("sync merge remove", mergeResult.Removes)
@@ -795,7 +814,11 @@ func (repo *Repo) restoreFiles(mergeResult *MergeResult, base cloudSyncBase, bas
 	if err = repo.checkCloudSyncBase(base, context, "before-apply"); err != nil {
 		return
 	}
-	finish, err := repo.trackSyncCheckout(baseline)
+	retained := repo.retainedSyncDocuments(mergeResult, files)
+	if err = repo.refreshRetainedDocuments(retained); err != nil {
+		return
+	}
+	finish, err := repo.trackSyncCheckout(baseline, mergeResult.moved)
 	if err != nil {
 		return err
 	}
@@ -810,6 +833,7 @@ func (repo *Repo) restoreFiles(mergeResult *MergeResult, base cloudSyncBase, bas
 		logging.LogErrorf("remove files failed: %s", err)
 		return
 	}
+	mergeResult.Upserts = append(mergeResult.Upserts, retained...)
 	return repo.checkoutCanceled()
 }
 

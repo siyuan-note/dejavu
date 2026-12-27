@@ -23,6 +23,8 @@ type Options struct {
 	SyncDirectoryFromConfig func(path string) string
 	// SyncConfigForDocument 返回正文及其附件所属的完整配置路径，其他文件返回空字符串。与 SyncDirectoryFromConfig 配合使用。
 	SyncConfigForDocument func(path string) string
+	// AllowCrossDirectoryMove 核对配置是否允许文档跨顶层目录移动。两端都允许时才归并跨目录的文档位置。
+	AllowCrossDirectoryMove func(config []byte) bool
 	// SyncDirectoryMetadata 识别目录外的共享数据。整目录归档时，同时保存本轮将被替换或删除的本机版本。
 	SyncDirectoryMetadata func(path string) bool
 	// OnSyncDirectoryRemoved 在整目录同步历史写入且配置删除后通知应用，可将未参与同步的本地文件与该历史一起保留。
@@ -54,6 +56,7 @@ func NewRepoWithOptions(options Options) (*Repo, error) {
 	repo.onCloudIndexList = options.OnCloudIndexList
 	repo.syncDirectoryFromConfig = options.SyncDirectoryFromConfig
 	repo.syncConfigForDocument = options.SyncConfigForDocument
+	repo.allowCrossDirectoryMove = options.AllowCrossDirectoryMove
 	repo.syncDirectoryMetadata = options.SyncDirectoryMetadata
 	repo.onSyncDirectoryRemoved = options.OnSyncDirectoryRemoved
 	repo.repairWidgetPathsOnDownload = options.RepairWidgetPathsOnDownload

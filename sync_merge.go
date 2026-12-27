@@ -93,6 +93,7 @@ type syncFileDecision struct {
 	ConflictType ConflictType
 	HistoryFile  *entity.File
 	PublishLocal bool
+	RemoveSource bool // 移动前的路径在两端都存在，合并选出的版本已经另存到新位置。
 }
 
 func classifySyncFileDelta(base, current *entity.File) syncFileDelta {
