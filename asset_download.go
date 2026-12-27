@@ -964,7 +964,9 @@ func (repo *Repo) cloudAssetIgnoreMatcher(files []*entity.File, context map[stri
 		if err != nil {
 			return nil, err
 		}
-		return ignore.CompileIgnoreLines(strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")...), nil
+		// 与本机快照沿用相同的去重顺序，重复规则之间可能有反向匹配。
+		lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+		return ignore.CompileIgnoreLines(gulu.Str.RemoveDuplicatedElem(lines)...), nil
 	}
 	return ignore.CompileIgnoreLines(), nil
 }

@@ -233,13 +233,18 @@ func TestWidgetSyncUsesThreeWayMergeAndPublishesRepairedObjects(t *testing.T) {
 	if len(merge.ConflictDetails) != 1 || merge.ConflictDetails[0].Path != changed || merge.ConflictDetails[0].Winner != ConflictSideLocal {
 		t.Fatalf("unexpected merge conflicts: %+v", merge.ConflictDetails)
 	}
-	if len(merge.HistoryPaths) != 1 || merge.HistoryPaths[0] != changed {
+	// 旧快照没有同步规则，单边删除的文件也保存到同步历史，沿用修复后的路径，不计为冲突。
+	if len(merge.HistoryPaths) != 2 || merge.HistoryPaths[0] != changed || merge.HistoryPaths[1] != removed {
 		t.Fatalf("unexpected merge history: %v", merge.HistoryPaths)
 	}
-	history := filepath.Join(target.HistoryPath, merge.Time.Format("2006-01-02-150405")+"-sync", changed)
-	data, err := os.ReadFile(history)
+	history := filepath.Join(target.HistoryPath, merge.Time.Format("2006-01-02-150405")+"-sync")
+	data, err := os.ReadFile(filepath.Join(history, changed))
 	if err != nil || string(data) != "remotely edited" {
 		t.Fatalf("remote conflict history = %q: %v", data, err)
+	}
+	data, err = os.ReadFile(filepath.Join(history, removed))
+	if err != nil || string(data) != "unchanged until cloud removes it" {
+		t.Fatalf("local removal history = %q: %v", data, err)
 	}
 	if _, err = os.Lstat(target.absPath(removed)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("one-sided cloud removal did not use the repaired baseline: %v", err)

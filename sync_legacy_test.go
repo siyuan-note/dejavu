@@ -48,6 +48,8 @@ func TestLegacySyncAdvancedHead(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			backend, a, b := newSyncUploadS3Repos(t)
 			for _, r := range []*Repo{a, b} {
+				// 两端都使用默认共享规则，确保这里测的是明确删除，历史副本仅由内容分歧产生。
+				writeAssetTestFile(t, r, "/.siyuan/syncignore", "", 1)
 				if err := r.ConfigureSyncSource("source"); err != nil {
 					t.Fatal(err)
 				}

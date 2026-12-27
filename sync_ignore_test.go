@@ -10,6 +10,212 @@ import (
 	"github.com/siyuan-note/dejavu/entity"
 )
 
+func TestSyncInitialEmptyIgnoreRule(t *testing.T) {
+	for _, scenario := range []string{"absent", "present", "empty", "duplicates", "local-edit"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := t.TempDir()
+			remote := filepath.Join(root, "cloud")
+			writer := newAssetTestRepo(t, root, remote, "writer", false)
+			reader := newAssetTestRepo(t, root, remote, "reader", false)
+			const rule, doc = "/.siyuan/syncignore", "/book/doc.sy"
+			content := "/book/"
+			switch scenario {
+			case "empty":
+				content = ""
+			case "duplicates":
+				content = "/book/\r\n!/book/doc.sy\r\n/book/"
+				writeAssetTestFile(t, writer, doc, "included", 3)
+			}
+			if scenario != "absent" {
+				writeAssetTestFile(t, writer, rule, content, 3)
+			}
+			if scenario == "duplicates" {
+				writer.IgnoreLines = []string{"/book/", "!/book/doc.sy"}
+			} else if scenario == "present" {
+				writer.IgnoreLines = []string{content}
+				writeAssetTestFile(t, reader, doc, "local", 4)
+			}
+			syncAssetTestRepo(t, writer)
+			if scenario == "local-edit" {
+				syncAssetTestRepo(t, reader)
+			}
+			// 新工作区可能带有时间更新的默认空文件。已有同步基点后清空规则才是用户编辑。
+			writeAssetTestFile(t, reader, rule, "", 900)
+			if _, err := reader.Index("empty", true, nil); err != nil {
+				t.Fatal(err)
+			}
+			merge, tr, err := reader.Sync(nil)
+			if err != nil || merge.ConflictCount() != 0 {
+				t.Fatalf("empty rule caused conflict: %+v %v", merge, err)
+			}
+			if scenario == "local-edit" {
+				syncAssetTestRepo(t, writer)
+				requireSyncText(t, writer, rule, "")
+				return
+			}
+			if tr.APIPut != 0 {
+				t.Fatalf("default rules changed remote: %+v", tr)
+			}
+			if scenario == "absent" {
+				if _, err = os.Stat(reader.absPath(rule)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("unexpected rule file: %v", err)
+				}
+			} else {
+				requireSyncText(t, reader, rule, content)
+			}
+			if scenario == "duplicates" {
+				requireSyncText(t, reader, doc, "included")
+			} else if scenario == "present" {
+				requireSyncText(t, reader, doc, "local")
+			}
+			reader.IgnoreLines = writer.IgnoreLines
+			if _, err = reader.Index("verify", true, nil); err != nil {
+				t.Fatal(err)
+			}
+			if m, tr, err := reader.Sync(nil); err != nil || m.DataChanged() || tr.APIPut != 0 {
+				t.Fatalf("rules did not settle: %+v %+v %v", m, tr, err)
+			}
+		})
+	}
+}
+
+func TestSyncRemovedDirsOnlyCompleteHistory(t *testing.T) {
+	whole := &entity.File{Path: "/whole/book.sy"}
+	modified := &entity.File{Path: "/edit/book.sy"}
+	local := &entity.File{Path: "/edit/local.sy"}
+	partial := &entity.File{Path: "/partial/doc.sy"}
+	deferred := &entity.File{Path: "/partial/assets/later.jpg"}
+	retry := &entity.File{Path: "/retry/book.sy"}
+	kept := &entity.File{Path: "/shared/doc.sy"}
+	cloud := &entity.File{Path: "/shared/other.sy"}
+	history := t.TempDir()
+	removes := []*entity.File{whole, modified, partial, deferred, kept, retry}
+	files := append([]*entity.File{local}, removes...)
+	archived := map[string]bool{whole.Path: true, modified.Path: true, partial.Path: true, kept.Path: true, retry.Path: true}
+	interrupted := syncCheckoutBase{"/retry/removed.sy": nil}
+	if err := saveSyncRemovedDirs(history, files, []*entity.File{cloud}, removes, archived, interrupted); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(history, SyncRemovedDirsFile))
+	if err != nil || string(data) != `["whole"]` {
+		t.Fatalf("unexpected complete directories: %s %v", data, err)
+	}
+}
+
+func TestSyncMissingSharedIgnoreRules(t *testing.T) {
+	for _, scenario := range []string{"full", "on-demand", "manual", "manual-on-demand", "kept-rule", "never-shared", "earlier", "recreated"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := t.TempDir()
+			remote := filepath.Join(root, "cloud")
+			writer := newAssetTestRepo(t, root, remote, "writer", false)
+			onDemand := strings.HasSuffix(scenario, "on-demand")
+			reader := newAssetTestRepo(t, root, remote, "reader", onDemand)
+			const rule, doc, asset = "/.siyuan/syncignore", "/book/manual.sy", "/assets/sample.bin"
+			if scenario == "recreated" {
+				writeAssetTestFile(t, writer, rule, "", 2)
+			} else if scenario != "never-shared" {
+				writeAssetTestFile(t, writer, rule, "/private", 2)
+			}
+			writeAssetTestFile(t, writer, doc, "original", 2)
+			writeAssetTestFile(t, writer, asset, "attachment", 2)
+			syncAssetTestRepo(t, writer)
+			syncAssetTestRepo(t, reader)
+			attachment := assetTestFile(t, reader, asset)
+			if reader.deferredVersion(attachment) != onDemand {
+				t.Fatal("unexpected asset state")
+			}
+			// 模拟 3.9.0 同时或分次排除规则本身和笔记本之后发布的清单。
+			if scenario == "earlier" {
+				if err := os.Remove(writer.absPath(rule)); err != nil {
+					t.Fatal(err)
+				}
+				syncAssetTestRepo(t, writer)
+				syncAssetTestRepo(t, reader)
+			}
+			archive := scenario != "kept-rule"
+			removeRule := archive && scenario != "never-shared" && scenario != "earlier" && scenario != "recreated"
+			for _, p := range []string{rule, doc, asset} {
+				if p == rule && !removeRule {
+					continue
+				}
+				if err := os.Remove(writer.absPath(p)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeAssetTestFile(t, writer, "/other.txt", "shared", 3)
+			if scenario == "recreated" {
+				// 旧设备删除规则后重新打开，会再次创建并上传空规则。接收方只看到最后一份快照。
+				if err := os.Remove(writer.absPath(rule)); err != nil {
+					t.Fatal(err)
+				}
+				syncAssetTestRepo(t, writer)
+				writeAssetTestFile(t, writer, rule, "", 4)
+			}
+			syncAssetTestRepo(t, writer)
+			sync := reader.Sync
+			if strings.HasPrefix(scenario, "manual") {
+				sync = reader.SyncDownload
+			}
+			if archive {
+				history := reader.HistoryPath
+				reader.HistoryPath = filepath.Join(reader.absPath("/seed.txt"), "history")
+				_, _, err := sync(nil)
+				reader.HistoryPath = history
+				if !errors.Is(err, ErrCloudGenerateConflictHistory) {
+					t.Fatalf("did not stop before removal when archive failed: %v", err)
+				}
+				requireSyncText(t, reader, doc, "original")
+				if removeRule {
+					requireSyncText(t, reader, rule, "/private")
+				}
+			}
+			merge, tr, err := sync(nil)
+			if err != nil || tr.APIPut != 0 || merge.ConflictCount() != 0 {
+				t.Fatalf("unexpected sync: %+v %+v %v", merge, tr, err)
+			}
+			requireSyncText(t, reader, "/other.txt", "shared")
+			for _, p := range []string{doc, asset} {
+				if _, err = os.Stat(reader.absPath(p)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("file not removed: %s %v", p, err)
+				}
+			}
+			if !archive {
+				if merge.HasHistory() {
+					t.Fatalf("normal removals were archived: %v", merge.HistoryPaths)
+				}
+				return
+			}
+			want := map[string]string{doc: "original", asset: "attachment"}
+			if removeRule {
+				want[rule] = "/private"
+			}
+			if onDemand {
+				delete(want, asset)
+				if missing, err := reader.localNotFoundChunks(attachment.Chunks); err != nil || len(missing) != len(attachment.Chunks) {
+					t.Fatalf("deferred attachment was downloaded: %v %v", missing, err)
+				}
+			}
+			if !merge.HasHistory() || len(merge.HistoryPaths) != len(want) {
+				t.Fatalf("unexpected archived files: %v", merge.HistoryPaths)
+			}
+			stamp := merge.Time.Format(syncHistoryTimeFormat)
+			for p, content := range want {
+				raw, err := os.ReadFile(filepath.Join(reader.HistoryPath, stamp+"-sync", p))
+				if err != nil || string(raw) != content {
+					t.Fatalf("history %s = %q, want %q: %v", p, raw, content, err)
+				}
+			}
+			if _, err = os.Stat(filepath.Join(reader.TempPath, "repo", "sync", "conflicts", stamp)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unnecessary conflict copies: %v", err)
+			}
+			next, tr, err := sync(nil)
+			if err != nil || tr.APIPut != 0 || next.HasHistory() || next.DataChanged() {
+				t.Fatalf("repeated archive or upload: %+v %+v %v", next, tr, err)
+			}
+		})
+	}
+}
+
 func TestIndexRechecksSameStampIgnoreRule(t *testing.T) {
 	root := t.TempDir()
 	repo := newAssetTestRepo(t, root, filepath.Join(root, "cloud"), "writer", false)

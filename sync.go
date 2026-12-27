@@ -412,7 +412,8 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 	var historyFiles []*entity.File
 	legacyTimes := map[string]int64{}
 	cloudFileVersions := map[string]*entity.File{}
-	rules, err := repo.selectSyncIgnoreRules(versionsList, links, conflicts, inherited, context)
+	joining := latestSync.ID == "" && cloudLatest.ID != ""
+	rules, err := repo.selectSyncIgnoreRules(versionsList, links, conflicts, inherited, joining, context)
 	if err != nil {
 		return err
 	}
@@ -425,7 +426,10 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 			localChanged = true
 			localRemoved = localRemoved || versions.LocalDelta == syncFileRemove
 		}
-		decision := repo.decideSyncVersion(versions, conflicts, inherited)
+		decision := rules.decision
+		if versions.Path != repo.ignoreRulePath {
+			decision = repo.decideSyncVersion(versions, conflicts, inherited)
+		}
 		// 3.9.0 合并离线修改时可能把已忽略的文件重新发布。与同时新增本地规则的情况一样，
 		// 保留工作区原件，归档不同的云端版本，并从本次发布中移除该路径。
 		if rules.selected != nil && versions.Cloud != nil && versions.Path != repo.ignoreRulePath &&
@@ -558,6 +562,9 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 		return err
 	}
 	if err = repo.archiveSyncConflicts(append(historyFiles, mergeResult.reincluded...), mergeResult, context); err != nil {
+		return
+	}
+	if err = repo.archiveUncertainSyncRemovals(latestSyncFiles, latestFiles, cloudLatestFiles, interrupted, mergeResult, context); err != nil {
 		return
 	}
 

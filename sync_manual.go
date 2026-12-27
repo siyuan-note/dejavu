@@ -255,6 +255,9 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 	if err = repo.archiveSyncConflicts(mergeResult.Conflicts, mergeResult, context); err != nil {
 		return
 	}
+	if err = repo.archiveUncertainSyncRemovals(latestSyncFiles, latestFiles, cloudLatestFiles, interrupted, mergeResult, context); err != nil {
+		return
+	}
 
 	// 数据变更后还原文件
 	if repo.usesAssetDownloads() {

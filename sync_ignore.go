@@ -1,11 +1,16 @@
 package dejavu
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
+	"github.com/88250/gulu"
 	ignore "github.com/sabhiram/go-gitignore"
 	"github.com/siyuan-note/dejavu/entity"
 )
@@ -22,6 +27,101 @@ func (repo *Repo) syncIgnoreFile(files []*entity.File) *entity.File {
 		}
 	}
 	return nil
+}
+
+// 3.9.0 可能先排除规则文件自身，再分次排除其他目录。另一台旧设备还可能在本机上线前重新上传空规则。
+// 规则缺失或被替换时，先将无法区分忽略和删除的本机原件写入同步历史，不重复写入已归档的冲突。
+func (repo *Repo) archiveUncertainSyncRemovals(base, local, cloud []*entity.File, interrupted syncCheckoutBase,
+	merge *MergeResult, context map[string]interface{}) error {
+	if len(merge.Removes) == 0 || len(base) == 0 || repo.ignoreRulePath == "" {
+		return nil
+	}
+	previous, current := repo.syncIgnoreFile(base), repo.syncIgnoreFile(cloud)
+	if previous != nil && current != nil && previous.Updated == current.Updated && equalFileContent(previous, current) {
+		return nil
+	}
+	archived := make(map[string]bool, len(merge.HistoryPaths))
+	for _, p := range merge.HistoryPaths {
+		archived[p] = true
+	}
+	var files []*entity.File
+	for _, file := range merge.Removes {
+		if !archived[file.Path] && !repo.deferredVersion(file) {
+			files = append(files, file)
+		}
+	}
+	if len(files) == 0 && len(archived) == 0 {
+		return nil
+	}
+	history, err := repo.syncHistoryDir(merge)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrCloudGenerateConflictHistory, err)
+	}
+	// 这里不生成冲突文档，复用小批量刷盘，避免在临时目录再写一份笔记本。
+	for i := 0; i < len(files); {
+		if err = repo.checkoutCanceled(); err != nil {
+			return err
+		}
+		n := syncCheckoutBatchSize(files[i:], nil)
+		if err = repo.checkoutBatch(files[i:i+n], history, i+1, len(files), context); err != nil {
+			return fmt.Errorf("%w: %w", ErrCloudGenerateConflictHistory, err)
+		}
+		for _, file := range files[i : i+n] {
+			merge.HistoryPaths = append(merge.HistoryPaths, file.Path)
+			archived[file.Path] = true
+		}
+		i += n
+	}
+	if err = saveSyncRemovedDirs(history, local, cloud, merge.Removes, archived, interrupted); err != nil {
+		return fmt.Errorf("%w: %w", ErrCloudGenerateConflictHistory, err)
+	}
+	return nil
+}
+
+// SyncRemovedDirsFile 记录本次同步历史中可以整目录恢复的顶层目录名，仅保存在本机。
+const SyncRemovedDirsFile = ".sync-removed-dirs.json"
+
+// 归档全部成功后再登记。保留了本地修改、云端仍有文件、或存在未下载资源的目录不能作为完整备份。
+func saveSyncRemovedDirs(history string, local, cloud, removes []*entity.File, archived map[string]bool, interrupted syncCheckoutBase) error {
+	root := func(p string) string {
+		dir, _, nested := strings.Cut(strings.TrimPrefix(p, "/"), "/")
+		if !nested {
+			return ""
+		}
+		return dir
+	}
+	dirs := map[string]bool{}
+	for _, file := range removes {
+		if dir := root(file.Path); dir != "" && !strings.HasPrefix(dir, ".") {
+			dirs[dir] = true
+		}
+	}
+	if len(dirs) == 0 {
+		return nil
+	}
+	removed := filesByPath(removes)
+	for _, file := range local {
+		if removed[file.Path] == nil || !archived[file.Path] {
+			delete(dirs, root(file.Path))
+		}
+	}
+	for _, file := range cloud {
+		delete(dirs, root(file.Path))
+	}
+	// 上次删除到一半时完整备份已存在，本轮只会归档工作区中剩余的部分。
+	for p, applied := range interrupted {
+		if applied == nil && !archived[p] {
+			delete(dirs, root(p))
+		}
+	}
+	if len(dirs) == 0 {
+		return nil
+	}
+	data, err := json.Marshal(slices.Sorted(maps.Keys(dirs)))
+	if err != nil {
+		return err
+	}
+	return gulu.File.WriteFileSafer(filepath.Join(history, SyncRemovedDirsFile), data, 0600)
 }
 
 // 不知道调用方如何组合本机规则时，不能用旧过滤条件产生的清单决定删除或上传。
@@ -94,11 +194,12 @@ type syncIgnoreRules struct {
 	selected   *ignore.GitIgnore
 	cloud      *entity.File
 	applyCloud bool
+	decision   syncFileDecision
 }
 
 // 先按相同的三方合并策略选定规则。只读取入库的规则正文，不把设备专属过滤条件应用到其他设备。
 func (repo *Repo) selectSyncIgnoreRules(versions []*syncFileVersions, links syncLinkView, conflicts legacySyncConflicts,
-	inherited map[string]bool, context map[string]interface{}) (rules syncIgnoreRules, err error) {
+	inherited map[string]bool, joining bool, context map[string]interface{}) (rules syncIgnoreRules, err error) {
 	if repo.ignoreRulePath == "" || links.paths[repo.ignoreRulePath] {
 		return
 	}
@@ -109,10 +210,16 @@ func (repo *Repo) selectSyncIgnoreRules(versions []*syncFileVersions, links sync
 		return
 	}
 	v := versions[i]
+	rules.decision = repo.decideSyncVersion(v, conflicts, inherited)
+	// 初次连接已有仓库时，本机自动创建的空规则不能覆盖云端规则，也不能回传给排除规则自身的旧设备。
+	// 已有同步基点后，用户主动清空规则仍按普通编辑处理。
+	if joining && v.Base == nil && v.Local != nil && v.Local.Size == 0 && conflicts[v.Path] == nil {
+		rules.decision = syncFileDecision{Winner: syncFileWinnerCloud}
+	}
 	selected := v.Local
 	if !equalSyncFileVersion(v.Local, v.Cloud) {
 		rules.cloud = v.Cloud
-		if repo.decideSyncVersion(v, conflicts, inherited).Winner == syncFileWinnerCloud {
+		if rules.decision.Winner == syncFileWinnerCloud {
 			selected = v.Cloud
 			rules.applyCloud = true
 		}
