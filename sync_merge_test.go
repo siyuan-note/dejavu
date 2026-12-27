@@ -91,6 +91,66 @@ func TestClassifySyncFileVersionsOrder(t *testing.T) {
 	}
 }
 
+func TestSyncDirectoryConflicts(t *testing.T) {
+	meta := newTestSyncFileAtPath("/book/meta", "config", 0)
+	first := newTestSyncFileAtPath("/book/first", "first", 0)
+	last := newTestSyncFileAtPath("/book/last", "last", 0)
+	edit := newTestSyncFileAtPath(first.Path, "edit", 1)
+	add := newTestSyncFileAtPath("/book/new", "new", 1)
+	touch := newTestSyncFileAtPath(first.Path, "first", 2)
+	base := []*entity.File{meta, first, last}
+	changed := []*entity.File{meta, edit, last, add}
+	repo := &Repo{syncDirectoryFromConfig: func(p string) string {
+		if p == meta.Path {
+			return "book"
+		}
+		return ""
+	}}
+	for _, tc := range []struct {
+		name                     string
+		local, cloud             []*entity.File
+		interrupted              syncCheckoutBase
+		linked                   string
+		conflict, removedLocally bool
+	}{
+		{name: "unchanged removal", local: base},
+		{name: "metadata only", cloud: []*entity.File{meta, touch, last}},
+		{name: "single file", local: changed, cloud: []*entity.File{meta, last}},
+		{name: "missing config only", local: changed, cloud: []*entity.File{first, last}},
+		{name: "linked", local: changed, linked: first.Path},
+		{name: "cloud removal", local: changed, conflict: true},
+		{name: "local removal", cloud: changed, conflict: true, removedLocally: true},
+		{name: "new file only", local: []*entity.File{meta, first, last, add}, conflict: true},
+		{name: "resume restore", local: []*entity.File{meta, edit}, cloud: changed,
+			interrupted: syncCheckoutBase{meta.Path: meta, edit.Path: edit}, conflict: true, removedLocally: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			versions := classifySyncFileVersions(tc.interrupted.overlay(base), tc.local, tc.cloud)
+			links := syncLinkView{paths: map[string]bool{tc.linked: true}}
+			dirs := repo.syncDirectoryConflicts(versions, links, syncIgnoreRules{}, tc.interrupted, nil, nil)
+			removedLocally, conflict := dirs["book"]
+			if conflict != tc.conflict || removedLocally != tc.removedLocally {
+				t.Fatalf("unexpected directory conflicts: %v", dirs)
+			}
+			if !conflict {
+				return
+			}
+			for _, v := range versions {
+				d := decideSyncDirectoryFile(v, removedLocally, decideSyncFile(v))
+				if equalSyncFileVersion(v.Local, v.Cloud) {
+					continue
+				}
+				if d.Winner != syncFileWinnerCloud || d.PublishLocal {
+					t.Fatalf("inconsistent directory winner for %s: %+v", v.Path, d)
+				}
+				if !removedLocally && v.LocalDelta == syncFileUpsert && d.HistoryFile != v.Local {
+					t.Fatalf("missing archive for %s", v.Path)
+				}
+			}
+		})
+	}
+}
+
 func TestDecideSyncFile(t *testing.T) {
 	base := newTestSyncFile("base", 0)
 	tests := []struct {

@@ -126,7 +126,7 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 	if err = repo.downloadSyncChunks(originalCloudFiles, links, trafficStat, context); err != nil {
 		return
 	}
-	interrupted, err := repo.interruptedCheckout(latestSync.ID)
+	interrupted, removed, err := repo.interruptedCheckout(latestSync.ID)
 	if err != nil {
 		return mergeResult, trafficStat, err
 	}
@@ -255,7 +255,7 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 	if err = repo.archiveSyncConflicts(mergeResult.Conflicts, mergeResult, context); err != nil {
 		return
 	}
-	if err = repo.archiveUncertainSyncRemovals(latestSyncFiles, latestFiles, cloudLatestFiles, interrupted, mergeResult, context); err != nil {
+	if err = repo.archiveUncertainSyncRemovals(latestSyncFiles, latestFiles, cloudLatestFiles, interrupted, removed, mergeResult, context); err != nil {
 		return
 	}
 

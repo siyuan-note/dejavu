@@ -19,6 +19,8 @@ type Options struct {
 	Cloud                                     cloud.Cloud
 	// HiddenDirectoryNames 显式保留应用允许遍历的点前缀目录名称。
 	HiddenDirectoryNames []string
+	// SyncDirectoryFromConfig 从配置文件路径识别必须与内容一起合并的顶层目录，其他路径返回空字符串。
+	SyncDirectoryFromConfig func(path string) string
 	// PathFilter 返回是否忽略当前条目，目录剪枝通过 filepath.SkipDir 表示。
 	PathFilter func(os.FileInfo, string) (bool, error)
 	// OnCloudIndexList 接收 refs/ 列举及 S3 面板清单读取结果，nil 表示成功（含空列表），不改变同步的回退行为。
@@ -43,6 +45,7 @@ func NewRepoWithOptions(options Options) (*Repo, error) {
 		return nil, err
 	}
 	repo.onCloudIndexList = options.OnCloudIndexList
+	repo.syncDirectoryFromConfig = options.SyncDirectoryFromConfig
 	repo.repairWidgetPathsOnDownload = options.RepairWidgetPathsOnDownload
 	repo.preferCanonicalPathsOnDownload = options.PreferCanonicalPathsOnDownload
 	repo.ignoreRulePath = ""

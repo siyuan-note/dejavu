@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/88250/gulu"
 	"github.com/siyuan-note/dejavu/entity"
 	"github.com/siyuan-note/dejavu/util"
 	"github.com/siyuan-note/logging"
@@ -97,26 +98,77 @@ func (store *Store) visitSyncCheckout(scope string, visit func(*entity.File, boo
 	return nil
 }
 
-func (repo *Repo) interruptedCheckout(baseline string) (syncCheckoutBase, error) {
-	var ret syncCheckoutBase
-	err := repo.store.visitSyncCheckout(repo.checkoutScope(baseline), func(file *entity.File, removed bool) {
+func (repo *Repo) interruptedCheckout(baseline string) (ret syncCheckoutBase, removed map[string]*entity.File, err error) {
+	err = repo.store.visitSyncCheckout(repo.checkoutScope(baseline), func(file *entity.File, deleted bool) {
 		if ret == nil {
 			ret = syncCheckoutBase{}
 		}
-		if removed {
+		if deleted {
 			ret[file.Path] = nil
+			if removed == nil {
+				removed = map[string]*entity.File{}
+			}
+			removed[file.Path] = file
 		} else {
 			ret[file.Path] = file
+			delete(removed, file.Path)
 		}
 	})
-	return ret, err
+	return
+}
+
+// 按需下载的旧计划只知道取消前的文件。整目录删除尚未完成时，继续删除配置可能让新文档无法打开。
+// 保留已执行的进度和原同步点，下一轮重新索引后再决定哪些文件需要一起归档。
+func (repo *Repo) replanDirectoryRemoval(pending *assetApply, context map[string]interface{}) (bool, error) {
+	if repo.syncDirectoryFromConfig == nil {
+		return false, nil
+	}
+	for _, file := range pending.Removes {
+		if repo.syncDirectoryFromConfig(file.Path) == "" {
+			continue
+		}
+		if _, err := os.Lstat(repo.absPath(file.Path)); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return false, err
+		}
+		base, err := repo.latestSync(context)
+		if err != nil {
+			return false, err
+		}
+		data, err := os.ReadFile(repo.checkoutLogPath())
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+		from := repo.checkoutScope("asset-apply/" + pending.Index.ID)
+		to := repo.checkoutScope(base.ID)
+		changed := false
+		for line := range bytes.SplitSeq(data, []byte("\n")) {
+			if bytes.HasPrefix(line, []byte(from)) {
+				copy(line, to)
+				changed = true
+			}
+		}
+		if changed {
+			if err = gulu.File.WriteFileSafer(repo.checkoutLogPath(), data, 0600); err != nil {
+				return false, err
+			}
+		}
+		repo.assetDownloads.state.Pending = nil
+		if err = repo.saveAssetState(); err != nil {
+			repo.assetDownloads.state.Pending = pending
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 // 按需下载在修改工作区前已保存整批计划。将进度绑定到目标快照，与全量下载的同步点分开。
 // 取消后本机可能已删除刚新增的文档，或将其改回原文，不能再次用旧计划覆盖这些编辑。
 func (repo *Repo) trackAssetCheckout(pending *assetApply) (syncCheckoutBase, func(), error) {
 	scope := "asset-apply/" + pending.Index.ID
-	applied, err := repo.interruptedCheckout(scope)
+	applied, _, err := repo.interruptedCheckout(scope)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -70,6 +70,7 @@ type Repo struct {
 	fileStateMu      sync.Mutex
 	fileState        *localFileState
 
+	syncDirectoryFromConfig        func(string) string
 	repairWidgetPathsOnDownload    bool
 	preferCanonicalPathsOnDownload bool
 

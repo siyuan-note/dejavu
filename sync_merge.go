@@ -152,6 +152,86 @@ func classifySyncFileVersions(baseFiles, localFiles, cloudFiles []*entity.File) 
 	return ret
 }
 
+func syncRootDir(p string) string {
+	dir, _, nested := strings.Cut(strings.TrimPrefix(p, "/"), "/")
+	if !nested {
+		return ""
+	}
+	return dir
+}
+
+// 配置文件和所在目录一起删除、另一端却有新内容时，逐文件合并会留下无法打开的孤立文档。
+// 仅处理整目录冲突，普通文件增删和显式忽略仍按各自规则合并。
+func (repo *Repo) syncDirectoryConflicts(versions []*syncFileVersions, links syncLinkView, rules syncIgnoreRules,
+	interrupted syncCheckoutBase, legacy legacySyncConflicts, inherited map[string]bool) map[string]bool {
+	if repo.syncDirectoryFromConfig == nil {
+		return nil
+	}
+	type candidate struct {
+		removedLocally, resuming, edited bool
+	}
+	dirs := map[string]*candidate{}
+	for _, v := range versions {
+		if v.Base == nil || v.Local == nil && v.Cloud == nil {
+			continue
+		}
+		resuming := v.Local != nil && v.Cloud != nil
+		if resuming && interrupted[v.Path] == nil {
+			continue
+		}
+		dir := repo.syncDirectoryFromConfig(v.Path)
+		if dir == "" || rules.selected != nil && rules.selected.MatchesPath(v.Path) {
+			continue
+		}
+		// 全量恢复时配置先落盘，取消后要继续补齐尚未下载的旧文档。
+		dirs[dir] = &candidate{removedLocally: v.Local == nil || resuming, resuming: resuming}
+	}
+	if len(dirs) == 0 {
+		return nil
+	}
+	for _, v := range versions {
+		dir := syncRootDir(v.Path)
+		c := dirs[dir]
+		if c == nil {
+			continue
+		}
+		// 续传时允许用户在已经恢复的目录内新增或改写文件。这些路径仍由普通合并保护。
+		localContent := v.Local != nil && !(c.resuming && (interrupted[v.Path] != nil || v.LocalDelta == syncFileUpsert))
+		if links.paths[v.Path] || c.removedLocally && localContent ||
+			!c.removedLocally && v.Cloud != nil {
+			delete(dirs, dir)
+			continue
+		}
+		if c.removedLocally {
+			c.edited = c.edited || v.CloudDelta == syncFileUpsert || legacy[v.Path] != nil
+		} else {
+			c.edited = c.edited || v.LocalDelta == syncFileUpsert || inherited[v.Path]
+		}
+	}
+	ret := make(map[string]bool, len(dirs))
+	for dir, c := range dirs {
+		if c.edited || c.resuming {
+			ret[dir] = c.removedLocally
+		}
+	}
+	return ret
+}
+
+// 云端已删除时先归档本地整份目录，反向冲突则下载完整云端版本。续传不覆盖已落盘后的新编辑。
+func decideSyncDirectoryFile(v *syncFileVersions, removedLocally bool, decision syncFileDecision) syncFileDecision {
+	if removedLocally {
+		if v.Local != nil || v.Cloud == nil {
+			return decision
+		}
+		if v.CloudDelta == syncFileUpsert || decision.ConflictType != "" {
+			return syncFileDecision{Winner: syncFileWinnerCloud, ConflictType: ConflictTypeLocalRemoveCloudUpsert}
+		}
+	} else if v.LocalDelta == syncFileUpsert || decision.ConflictType != "" {
+		return syncFileDecision{Winner: syncFileWinnerCloud, HistoryFile: v.Local, ConflictType: ConflictTypeLocalUpsertCloudRemove}
+	}
+	return syncFileDecision{Winner: syncFileWinnerCloud}
+}
+
 func (repo *Repo) decideSyncVersion(v *syncFileVersions, conflicts legacySyncConflicts, inherited map[string]bool) syncFileDecision {
 	if original := conflicts[v.Path]; original != nil {
 		return decideLegacySyncFile(v, original)

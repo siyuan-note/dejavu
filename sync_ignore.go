@@ -29,15 +29,54 @@ func (repo *Repo) syncIgnoreFile(files []*entity.File) *entity.File {
 	return nil
 }
 
+// 配置最后删除，取消后剩余内容仍可打开。自动合并和单向下载都需要为冲突保留完整目录。
+func (repo *Repo) prepareDirectoryRemovals(merge *MergeResult) map[string]bool {
+	if repo.syncDirectoryFromConfig == nil {
+		return nil
+	}
+	var configs []*entity.File
+	others := merge.Removes[:0]
+	for _, file := range merge.Removes {
+		if repo.syncDirectoryFromConfig(file.Path) != "" {
+			configs = append(configs, file)
+		} else {
+			others = append(others, file)
+		}
+	}
+	if len(configs) == 0 {
+		return nil
+	}
+	merge.Removes = append(others, configs...)
+	if len(merge.Conflicts) == 0 {
+		return nil
+	}
+	changed := map[string]bool{}
+	for _, file := range merge.Conflicts {
+		changed[syncRootDir(file.Path)] = true
+	}
+	dirs := map[string]bool{}
+	for _, file := range configs {
+		if dir := repo.syncDirectoryFromConfig(file.Path); changed[dir] {
+			dirs[dir] = true
+		}
+	}
+	return dirs
+}
+
 // 3.9.0 可能先排除规则文件自身，再分次排除其他目录。另一台旧设备还可能在本机上线前重新上传空规则。
 // 规则缺失或被替换时，先将无法区分忽略和删除的本机原件写入同步历史，不重复写入已归档的冲突。
 func (repo *Repo) archiveUncertainSyncRemovals(base, local, cloud []*entity.File, interrupted syncCheckoutBase,
-	merge *MergeResult, context map[string]interface{}) error {
-	if len(merge.Removes) == 0 || len(base) == 0 || repo.ignoreRulePath == "" {
+	removed map[string]*entity.File, merge *MergeResult, context map[string]interface{}) error {
+	if len(merge.Removes) == 0 {
 		return nil
 	}
-	previous, current := repo.syncIgnoreFile(base), repo.syncIgnoreFile(cloud)
-	if previous != nil && current != nil && previous.Updated == current.Updated && equalFileContent(previous, current) {
+	dirs := repo.prepareDirectoryRemovals(merge)
+	uncertain := false
+	if len(base) > 0 && repo.ignoreRulePath != "" {
+		previous, current := repo.syncIgnoreFile(base), repo.syncIgnoreFile(cloud)
+		uncertain = previous == nil || current == nil || previous.Updated != current.Updated || !equalFileContent(previous, current)
+	}
+	if !uncertain && len(dirs) == 0 {
 		return nil
 	}
 	archived := make(map[string]bool, len(merge.HistoryPaths))
@@ -45,8 +84,18 @@ func (repo *Repo) archiveUncertainSyncRemovals(base, local, cloud []*entity.File
 		archived[p] = true
 	}
 	var files []*entity.File
+	// 取消后再次编辑或新增的文件需要一份新的整目录历史。用上次实际删除的版本补齐，
+	// 同名文件已经重新创建时保留当前原件，不重复归档未发生冲突的目录。
+	if len(dirs) > 0 && len(removed) > 0 {
+		current := filesByPath(local)
+		for p, file := range removed {
+			if dirs[syncRootDir(p)] && current[p] == nil && !archived[p] && !repo.deferredVersion(file) {
+				files = append(files, file)
+			}
+		}
+	}
 	for _, file := range merge.Removes {
-		if !archived[file.Path] && !repo.deferredVersion(file) {
+		if (uncertain || dirs[syncRootDir(file.Path)]) && !archived[file.Path] && !repo.deferredVersion(file) {
 			files = append(files, file)
 		}
 	}
@@ -83,16 +132,9 @@ const SyncRemovedDirsFile = ".sync-removed-dirs.json"
 
 // 归档全部成功后再登记。保留了本地修改、云端仍有文件、或存在未下载资源的目录不能作为完整备份。
 func saveSyncRemovedDirs(history string, local, cloud, removes []*entity.File, archived map[string]bool, interrupted syncCheckoutBase) error {
-	root := func(p string) string {
-		dir, _, nested := strings.Cut(strings.TrimPrefix(p, "/"), "/")
-		if !nested {
-			return ""
-		}
-		return dir
-	}
 	dirs := map[string]bool{}
 	for _, file := range removes {
-		if dir := root(file.Path); dir != "" && !strings.HasPrefix(dir, ".") {
+		if dir := syncRootDir(file.Path); dir != "" && !strings.HasPrefix(dir, ".") {
 			dirs[dir] = true
 		}
 	}
@@ -102,16 +144,16 @@ func saveSyncRemovedDirs(history string, local, cloud, removes []*entity.File, a
 	removed := filesByPath(removes)
 	for _, file := range local {
 		if removed[file.Path] == nil || !archived[file.Path] {
-			delete(dirs, root(file.Path))
+			delete(dirs, syncRootDir(file.Path))
 		}
 	}
 	for _, file := range cloud {
-		delete(dirs, root(file.Path))
+		delete(dirs, syncRootDir(file.Path))
 	}
 	// 上次删除到一半时完整备份已存在，本轮只会归档工作区中剩余的部分。
 	for p, applied := range interrupted {
 		if applied == nil && !archived[p] {
-			delete(dirs, root(p))
+			delete(dirs, syncRootDir(p))
 		}
 	}
 	if len(dirs) == 0 {

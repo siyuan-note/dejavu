@@ -1149,6 +1149,11 @@ func (repo *Repo) applyAssetChanges(context map[string]interface{}, resuming boo
 			return invalidAssetFileError("recover apply current or previous entry", f)
 		}
 	}
+	if resuming {
+		if replan, err := repo.replanDirectoryRemoval(pending, context); replan || err != nil {
+			return err
+		}
+	}
 	if err := repo.preflightCheckout(pending.Upserts, pending.Removes, context); err != nil {
 		return err
 	}

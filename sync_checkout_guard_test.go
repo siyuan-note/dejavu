@@ -195,7 +195,7 @@ func TestSyncCheckoutInterruptedAfterWriting(t *testing.T) {
 				syncAssetTestRepo(t, writer)
 			}
 			reader = reopen()
-			if other, err := reader.interruptedCheckout("unrelated"); err != nil || len(other) != 0 {
+			if other, _, err := reader.interruptedCheckout("unrelated"); err != nil || len(other) != 0 {
 				t.Fatalf("unrelated baseline used partial changes: %v %v", other, err)
 			}
 			merged, traffic, err := reader.Sync(nil)
@@ -211,6 +211,90 @@ func TestSyncCheckoutInterruptedAfterWriting(t *testing.T) {
 			requireSyncText(t, reader, applied, want)
 			syncAssetTestRepo(t, writer)
 			requireSyncText(t, writer, applied, want)
+		})
+	}
+}
+
+func TestSyncDirectoryRecoveryAfterEdit(t *testing.T) {
+	for _, scenario := range []string{"remove", "remove-on-demand", "restore"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := t.TempDir()
+			remote := filepath.Join(root, "cloud")
+			writer := newAssetTestRepo(t, root, remote, "writer", false)
+			reader := newAssetTestRepo(t, root, remote, "reader", scenario == "remove-on-demand")
+			const config = "/book/0-config"
+			reader.syncDirectoryFromConfig = func(path string) string {
+				if path == config {
+					return "book"
+				}
+				return ""
+			}
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			files := map[string]string{config: "config", "/book/a.sy": "before", "/book/b.sy": "unchanged"}
+			writeAssetTestFile(t, writer, "/.siyuan/syncignore", "", 2)
+			for p, body := range files {
+				writeAssetTestFile(t, writer, p, body, 2)
+			}
+			syncAssetTestRepo(t, writer)
+			syncAssetTestRepo(t, reader)
+			deleted, edited := writer, reader
+			if scenario == "restore" {
+				deleted, edited = reader, writer
+			}
+			for p := range files {
+				must(os.Remove(deleted.absPath(p)))
+			}
+			files["/book/a.sy"] = "offline"
+			writeAssetTestFile(t, edited, "/book/a.sy", "offline", 3)
+			syncAssetTestRepo(t, writer)
+			_, err := reader.Index("before", true, nil)
+			must(err)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			stop := func(*entity.File) { cancel() }
+			reader.SetCheckoutHooks(CheckoutHooks{Context: ctx, Committed: stop, Removed: stop})
+			if _, _, err = reader.Sync(nil); !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected cancellation: %v", err)
+			}
+			reader.SetCheckoutHooks(CheckoutHooks{})
+			requireSyncText(t, reader, config, "config")
+			files["/book/new.sy"] = "after cancellation"
+			writeAssetTestFile(t, reader, "/book/new.sy", files["/book/new.sy"], 4)
+			_, _, err = reader.RecoverAssetDownloads(nil)
+			must(err)
+			_, err = reader.Index("after cancellation", true, nil)
+			must(err)
+			merge, _, err := reader.Sync(nil)
+			must(err)
+			if scenario == "restore" {
+				syncAssetTestRepo(t, writer)
+				for p, body := range files {
+					requireSyncText(t, reader, p, body)
+					requireSyncText(t, writer, p, body)
+				}
+				return
+			}
+			history := filepath.Join(reader.HistoryPath, merge.Time.Format(syncHistoryTimeFormat)+"-sync")
+			dirs, err := os.ReadFile(filepath.Join(history, SyncRemovedDirsFile))
+			must(err)
+			if string(dirs) != `["book"]` {
+				t.Fatalf("incomplete history: %s", dirs)
+			}
+			for p, body := range files {
+				if _, err = os.Stat(reader.absPath(p)); !os.IsNotExist(err) {
+					t.Errorf("not removed: %s %v", p, err)
+				}
+				data, err := os.ReadFile(filepath.Join(history, p))
+				must(err)
+				if string(data) != body {
+					t.Errorf("history %s = %q, want %q", p, data, body)
+				}
+			}
 		})
 	}
 }

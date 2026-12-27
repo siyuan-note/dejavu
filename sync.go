@@ -386,7 +386,7 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 		// 云端仓库尚未初始化时使用当前本地版本，避免将缺失的云端 latest 误判为云端删除。
 		cloudMergeFiles = latestFiles
 	}
-	interrupted, err := repo.interruptedCheckout(latestSync.ID)
+	interrupted, removed, err := repo.interruptedCheckout(latestSync.ID)
 	if err != nil {
 		return err
 	}
@@ -417,6 +417,7 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 	if err != nil {
 		return err
 	}
+	directoryConflicts := repo.syncDirectoryConflicts(versionsList, links, rules, interrupted, conflicts, inherited)
 	ignoredAssets := map[string]bool{}
 	for _, versions := range versionsList {
 		if links.paths[versions.Path] {
@@ -429,6 +430,11 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 		decision := rules.decision
 		if versions.Path != repo.ignoreRulePath {
 			decision = repo.decideSyncVersion(versions, conflicts, inherited)
+			if len(directoryConflicts) > 0 {
+				if removedLocally, ok := directoryConflicts[syncRootDir(versions.Path)]; ok {
+					decision = decideSyncDirectoryFile(versions, removedLocally, decision)
+				}
+			}
 		}
 		// 3.9.0 合并离线修改时可能把已忽略的文件重新发布。与同时新增本地规则的情况一样，
 		// 保留工作区原件，归档不同的云端版本，并从本次发布中移除该路径。
@@ -564,7 +570,7 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 	if err = repo.archiveSyncConflicts(append(historyFiles, mergeResult.reincluded...), mergeResult, context); err != nil {
 		return
 	}
-	if err = repo.archiveUncertainSyncRemovals(latestSyncFiles, latestFiles, cloudLatestFiles, interrupted, mergeResult, context); err != nil {
+	if err = repo.archiveUncertainSyncRemovals(latestSyncFiles, latestFiles, cloudLatestFiles, interrupted, removed, mergeResult, context); err != nil {
 		return
 	}
 
