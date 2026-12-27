@@ -215,6 +215,84 @@ func TestSyncCheckoutInterruptedAfterWriting(t *testing.T) {
 	}
 }
 
+func TestSyncCheckoutRecoveryUsesCurrentIgnoreRules(t *testing.T) {
+	for _, scenario := range []string{"replace", "delete", "reinclude"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := t.TempDir()
+			remote := filepath.Join(root, "cloud")
+			writer := newAssetTestRepo(t, root, remote, "writer", false)
+			reader := newAssetTestRepo(t, root, remote, "reader", true)
+			const keep = "/z.txt"
+			const rule = "/.siyuan/syncignore"
+			writeAssetTestFile(t, writer, rule, "/unused.txt", 2)
+			writeAssetTestFile(t, writer, keep, "base", 2)
+			syncAssetTestRepo(t, writer)
+			syncAssetTestRepo(t, reader)
+			if scenario == "reinclude" {
+				writeAssetTestFile(t, reader, rule, keep, 3)
+				reader.IgnoreLines = []string{keep}
+				if _, err := reader.Index("ignore", true, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeAssetTestFile(t, writer, "/a.txt", "first", 4)
+			if scenario == "delete" {
+				if err := os.Remove(writer.absPath(keep)); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				writeAssetTestFile(t, writer, keep, "sync", 4)
+			}
+			syncAssetTestRepo(t, writer)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			reader.SetCheckoutHooks(CheckoutHooks{Context: ctx, Preflight: func(*CheckoutPlan) error {
+				cancel()
+				return ctx.Err()
+			}})
+			download := reader.Sync
+			if scenario != "replace" {
+				download = reader.SyncDownload
+			}
+			if _, _, err := download(nil); !errors.Is(err, context.Canceled) || reader.assetDownloads.state.Pending == nil {
+				t.Fatalf("expected interrupted download with pending writes: %v", err)
+			}
+			if scenario != "reinclude" {
+				writeAssetTestFile(t, reader, rule, keep, 5)
+			}
+			reader.SetCheckoutHooks(CheckoutHooks{ReloadIgnoreLines: func() ([]string, error) {
+				data, err := os.ReadFile(reader.absPath(rule))
+				return []string{string(data)}, err
+			}})
+			id, _, err := reader.RecoverAssetDownloads(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = reader.AcknowledgeAssetDownloadChanges(id); err != nil {
+				t.Fatal(err)
+			}
+			requireSyncText(t, reader, "/a.txt", "first")
+			if scenario == "reinclude" {
+				requireSyncText(t, reader, rule, "/unused.txt")
+				requireSyncText(t, reader, keep, "sync")
+				return
+			}
+			requireSyncText(t, reader, keep, "base")
+			if scenario == "replace" {
+				history, err := filepath.Glob(filepath.Join(reader.HistoryPath, "*-sync", "z.txt"))
+				if err != nil || len(history) != 1 {
+					t.Fatalf("missing alternate version: %v %v", history, err)
+				}
+				if data, err := os.ReadFile(history[0]); err != nil || string(data) != "sync" {
+					t.Fatalf("unexpected alternate version: %q %v", data, err)
+				}
+			}
+			syncAssetTestRepo(t, reader)
+			requireSyncText(t, reader, keep, "base")
+		})
+	}
+}
+
 func TestSyncCheckoutResumesOnlyUnfinishedAssetChanges(t *testing.T) {
 	for _, scenario := range []string{"created", "updated", "removed"} {
 		t.Run(scenario, func(t *testing.T) {

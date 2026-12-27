@@ -59,7 +59,7 @@ func TestAssetDownloadErrorContext(t *testing.T) {
 		t.Fatal("rejected state was changed")
 	}
 	repo.assetDownloads.state.Pending = &assetApply{}
-	err = repo.recoverAssetApply(nil)
+	err = repo.applyAssetChanges(nil, true)
 	if !errors.Is(err, ErrAssetDownloadState) || !strings.Contains(err.Error(), "recover apply: incomplete pending record") {
 		t.Fatalf("missing recovery context: %v", err)
 	}

@@ -52,6 +52,34 @@ func (repo *Repo) checkDownloadIgnoreRule(files []*entity.File, links syncLinkVi
 	return repo.checkAssetBefore(repo.ignoreRulePath, rule)
 }
 
+// 取消按需下载后用户可能新增忽略规则。恢复未完成的操作前核对当前规则，
+// 但计划自身将替换旧规则时，不能因此跳过原本要重新纳入的文件。
+func (repo *Repo) resumedIgnoreRules(pending *assetApply, applied syncCheckoutBase) (*ignore.GitIgnore, error) {
+	if repo.ignoreRulePath == "" {
+		return nil, nil
+	}
+	if err := repo.prepareCheckout(); err != nil {
+		return nil, err
+	}
+	if before, changes := pending.Before[repo.ignoreRulePath]; changes {
+		if _, done := applied[repo.ignoreRulePath]; !done {
+			if err := repo.checkAssetBefore(repo.ignoreRulePath, before); err == nil {
+				return nil, nil
+			} else if !errors.Is(err, ErrIndexFileChanged) {
+				return nil, err
+			}
+		}
+	}
+	if reload := repo.checkoutHooks.ReloadIgnoreLines; reload != nil {
+		lines, err := reload()
+		if err != nil {
+			return nil, err
+		}
+		return ignore.CompileIgnoreLines(lines...), nil
+	}
+	return repo.ignoreMatcher(), nil
+}
+
 type syncIgnoreRules struct {
 	selected   *ignore.GitIgnore
 	cloud      *entity.File

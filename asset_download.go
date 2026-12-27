@@ -1095,7 +1095,7 @@ func (repo *Repo) finishAssetSync(merge *MergeResult, localChanged, publish bool
 		repo.assetDownloads.state.Pending = nil
 		return err
 	}
-	if err = repo.recoverAssetApply(context); err != nil {
+	if err = repo.applyAssetChanges(context, false); err != nil {
 		return err
 	}
 	if publish && (cloudLatest.ID == "" || (localChanged && target.ID != cloudLatest.ID)) {
@@ -1114,7 +1114,7 @@ func (repo *Repo) finishAssetSync(merge *MergeResult, localChanged, publish bool
 	return nil
 }
 
-func (repo *Repo) recoverAssetApply(context map[string]interface{}) error {
+func (repo *Repo) applyAssetChanges(context map[string]interface{}, resuming bool) error {
 	pending := repo.assetDownloads.state.Pending
 	if pending == nil {
 		return nil
@@ -1174,6 +1174,17 @@ func (repo *Repo) recoverAssetApply(context map[string]interface{}) error {
 		}
 		defer finish()
 	}
+	var protected *ignore.GitIgnore
+	if resuming && pending.writesFiles() {
+		protected, err = repo.resumedIgnoreRules(pending, applied)
+		if err != nil {
+			return err
+		}
+	}
+	ignored := func(p string) bool {
+		return protected != nil && p != "" && p != repo.ignoreRulePath && protected.MatchesPath(p)
+	}
+	var history []*entity.File
 	var localChangeErr error
 	appliedRenames := make(map[string]bool, len(renames.sources))
 	for index, f := range pending.Upserts {
@@ -1182,6 +1193,12 @@ func (repo *Repo) recoverAssetApply(context map[string]interface{}) error {
 		}
 		prior := pending.Before[f.Path]
 		source := renames.sources[f.Path]
+		if ignored(f.Path) || ignored(source) {
+			if applied[f.Path] == nil && !repo.matchesIgnoredCopy(f) {
+				history = append(history, f)
+			}
+			continue
+		}
 		if source != "" {
 			prior = pending.Before[source]
 		}
@@ -1211,7 +1228,7 @@ func (repo *Repo) recoverAssetApply(context map[string]interface{}) error {
 		}
 	}
 	for _, f := range pending.Removes {
-		if previous, done := applied[f.Path]; done && previous == nil {
+		if previous, done := applied[f.Path]; done && previous == nil || ignored(f.Path) {
 			continue
 		}
 		if err := repo.prepareCheckout(); err != nil {
@@ -1250,6 +1267,12 @@ func (repo *Repo) recoverAssetApply(context map[string]interface{}) error {
 	}
 	if err := repo.checkoutCanceled(); err != nil {
 		return err
+	}
+	// 重新扫描时，新忽略的路径将从同步范围移除，先将尚未落盘的不同云端版本归档。
+	if len(history) > 0 {
+		if err := repo.archiveSyncConflicts(history, &MergeResult{Time: time.Now()}, context); err != nil {
+			return err
+		}
 	}
 	if err := repo.UpdateLatest(pending.Index); err != nil {
 		return err
