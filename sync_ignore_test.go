@@ -93,13 +93,80 @@ func TestSyncRemovedDirsOnlyCompleteHistory(t *testing.T) {
 	files := append([]*entity.File{local}, removes...)
 	archived := map[string]bool{whole.Path: true, modified.Path: true, partial.Path: true, kept.Path: true, retry.Path: true}
 	interrupted := syncCheckoutBase{"/retry/removed.sy": nil}
-	if err := saveSyncRemovedDirs(history, files, []*entity.File{cloud}, removes, archived, interrupted); err != nil {
+	if err := (&Repo{}).saveSyncRemovedDirs(history, files, []*entity.File{cloud}, removes, archived, interrupted); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(filepath.Join(history, SyncRemovedDirsFile))
 	if err != nil || string(data) != `["whole"]` {
 		t.Fatalf("unexpected complete directories: %s %v", data, err)
 	}
+}
+
+func TestSyncRemovedDirectoryDeferredAssets(t *testing.T) {
+	root := t.TempDir()
+	remote := filepath.Join(root, "cloud")
+	writer := newAssetTestRepo(t, root, remote, "writer", false)
+	reader := newAssetTestRepo(t, root, remote, "reader", true)
+	const dir = "20260807000000-abcdefg"
+	const config = "/" + dir + "/meta"
+	const doc = "/" + dir + "/body.sy"
+	const attachment = "/" + dir + "/assets/item.bin"
+	reader.syncDirectoryFromConfig = func(p string) string {
+		if p == config {
+			return dir
+		}
+		return ""
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeAssetTestFile(t, writer, "/.siyuan/syncignore", "", 2)
+	for p, body := range map[string]string{config: "config", doc: "body", attachment: "old asset"} {
+		writeAssetTestFile(t, writer, p, body, 2)
+	}
+	syncAssetTestRepo(t, writer)
+	syncAssetTestRepo(t, reader)
+	asset := assetTestFile(t, reader, attachment)
+	if !reader.deferredVersion(asset) {
+		t.Fatal("asset was not deferred")
+	}
+	for _, p := range []string{config, doc, attachment} {
+		must(os.Remove(writer.absPath(p)))
+	}
+	syncAssetTestRepo(t, writer)
+	writeAssetTestFile(t, reader, doc, "local edit", 3)
+	_, err := reader.Index("edit", true, nil)
+	must(err)
+	merge, _, err := reader.Sync(nil)
+	must(err)
+	if missing, err := reader.localNotFoundChunks(asset.Chunks); err != nil || len(missing) != len(asset.Chunks) {
+		t.Fatalf("archive downloaded the deferred asset: %v %v", missing, err)
+	}
+	history := filepath.Join(reader.HistoryPath, merge.Time.Format(syncHistoryTimeFormat)+"-sync", dir)
+	staging := t.TempDir()
+	noDownload := map[string]interface{}{CtxAssetDownloadsAllowed: false}
+	if err = reader.RestoreSyncHistoryAssets(history, staging, noDownload); !errors.Is(err, ErrAssetNotDownloaded) {
+		t.Fatalf("missing asset was not reported: %v", err)
+	}
+	// 同一路径稍后有了新版本，恢复仍须使用归档当时的分块。
+	writeAssetTestFile(t, writer, attachment, "new asset", 4)
+	syncAssetTestRepo(t, writer)
+	must(reader.RestoreSyncHistoryAssets(history, staging, nil))
+	content, err := os.ReadFile(filepath.Join(staging, "assets/item.bin"))
+	must(err)
+	if string(content) != "old asset" {
+		t.Fatalf("wrong restored asset: %q", content)
+	}
+	if _, err = os.Stat(reader.absPath(attachment)); !os.IsNotExist(err) {
+		t.Fatalf("changed live workspace before installation: %v", err)
+	}
+	if err = reader.RestoreSyncHistoryAssets(history, staging, nil); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("overwrote a staged file: %v", err)
+	}
+	must(reader.RestoreSyncHistoryAssets(history, t.TempDir(), noDownload))
 }
 
 func TestSyncMissingSharedIgnoreRules(t *testing.T) {

@@ -121,7 +121,7 @@ func (repo *Repo) archiveUncertainSyncRemovals(base, local, cloud []*entity.File
 		}
 		i += n
 	}
-	if err = saveSyncRemovedDirs(history, local, cloud, merge.Removes, archived, interrupted); err != nil {
+	if err = repo.saveSyncRemovedDirs(history, local, cloud, merge.Removes, archived, interrupted); err != nil {
 		return fmt.Errorf("%w: %w", ErrCloudGenerateConflictHistory, err)
 	}
 	return nil
@@ -130,21 +130,36 @@ func (repo *Repo) archiveUncertainSyncRemovals(base, local, cloud []*entity.File
 // SyncRemovedDirsFile 记录本次同步历史中可以整目录恢复的顶层目录名，仅保存在本机。
 const SyncRemovedDirsFile = ".sync-removed-dirs.json"
 
-// 归档全部成功后再登记。保留了本地修改、云端仍有文件、或存在未下载资源的目录不能作为完整备份。
-func saveSyncRemovedDirs(history string, local, cloud, removes []*entity.File, archived map[string]bool, interrupted syncCheckoutBase) error {
+// 归档全部成功后再登记。保留了本地修改或云端仍有文件的目录不能作为完整备份。
+func (repo *Repo) saveSyncRemovedDirs(history string, local, cloud, removes []*entity.File, archived map[string]bool, interrupted syncCheckoutBase) error {
 	dirs := map[string]bool{}
+	configured := map[string]bool{}
 	for _, file := range removes {
 		if dir := syncRootDir(file.Path); dir != "" && !strings.HasPrefix(dir, ".") {
 			dirs[dir] = true
+			if repo.syncDirectoryFromConfig != nil && repo.syncDirectoryFromConfig(file.Path) == dir {
+				configured[dir] = true
+			}
 		}
 	}
 	if len(dirs) == 0 {
 		return nil
 	}
 	removed := filesByPath(removes)
+	deferred := map[string]map[string]*entity.File{}
 	for _, file := range local {
-		if removed[file.Path] == nil || !archived[file.Path] {
-			delete(dirs, syncRootDir(file.Path))
+		dir := syncRootDir(file.Path)
+		if removed[file.Path] == nil {
+			delete(dirs, dir)
+		} else if !archived[file.Path] {
+			if !configured[dir] || !repo.deferredVersion(file) {
+				delete(dirs, dir)
+				continue
+			}
+			if deferred[dir] == nil {
+				deferred[dir] = map[string]*entity.File{}
+			}
+			deferred[dir][file.Path] = file
 		}
 	}
 	for _, file := range cloud {
@@ -152,12 +167,21 @@ func saveSyncRemovedDirs(history string, local, cloud, removes []*entity.File, a
 	}
 	// 上次删除到一半时完整备份已存在，本轮只会归档工作区中剩余的部分。
 	for p, applied := range interrupted {
-		if applied == nil && !archived[p] {
+		if applied == nil && !archived[p] && deferred[syncRootDir(p)][p] == nil {
 			delete(dirs, syncRootDir(p))
 		}
 	}
 	if len(dirs) == 0 {
 		return nil
+	}
+	// 未下载的附件只保存原来源和分块清单。整本恢复时按归档版本补齐，避免删除时批量下载。
+	for dir, files := range deferred {
+		if dirs[dir] {
+			state := &assetDownloadState{Version: 1, Scope: repo.assetDownloads.state.Scope, Deferred: files}
+			if err := repo.writeAssetState(SyncHistoryAssetsPath(filepath.Join(history, dir)), state); err != nil {
+				return err
+			}
+		}
 	}
 	data, err := json.Marshal(slices.Sorted(maps.Keys(dirs)))
 	if err != nil {

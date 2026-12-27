@@ -449,19 +449,23 @@ func (repo *Repo) snapshotFiles() ([]*entity.File, error) {
 }
 
 func (repo *Repo) saveAssetState() error {
+	return repo.writeAssetState(repo.assetDownloads.path, &repo.assetDownloads.state)
+}
+
+func (repo *Repo) writeAssetState(name string, state *assetDownloadState) error {
 	assetStateFileMu.Lock()
 	defer assetStateFileMu.Unlock()
-	data, err := json.Marshal(repo.assetDownloads.state)
+	data, err := json.Marshal(state)
 	if err != nil {
 		return err
 	}
 	if data, err = repo.store.encodeData(data); err != nil {
 		return err
 	}
-	if err = os.MkdirAll(filepath.Dir(repo.assetDownloads.path), 0700); err != nil {
+	if err = os.MkdirAll(filepath.Dir(name), 0700); err != nil {
 		return err
 	}
-	return gulu.File.WriteFileSafer(repo.assetDownloads.path, data, 0600)
+	return gulu.File.WriteFileSafer(name, data, 0600)
 }
 
 func (repo *Repo) checkAssetState() error {
@@ -474,19 +478,27 @@ func (repo *Repo) checkAssetState() error {
 	return nil
 }
 
+func (repo *Repo) readAssetState(name string) (assetDownloadState, error) {
+	var state assetDownloadState
+	data, err := readAssetStateFile(name)
+	if err != nil || len(data) < 28 {
+		return state, fmt.Errorf("%w: state unavailable", ErrAssetDownloadState)
+	}
+	data, err = repo.store.decodeData(data)
+	if err != nil {
+		return state, fmt.Errorf("%w: %v", ErrAssetDownloadState, err)
+	}
+	if err = json.Unmarshal(data, &state); err != nil {
+		return state, fmt.Errorf("%w: reload: decode state: %v", ErrAssetDownloadState, err)
+	}
+	return state, nil
+}
+
 func (repo *Repo) reloadAssetState() error {
 	if repo.assetDownloads != nil {
-		data, err := readAssetStateFile(repo.assetDownloads.path)
-		if err != nil || len(data) < 28 {
-			return fmt.Errorf("%w: state unavailable", ErrAssetDownloadState)
-		}
-		data, err = repo.store.decodeData(data)
+		state, err := repo.readAssetState(repo.assetDownloads.path)
 		if err != nil {
-			return fmt.Errorf("%w: %v", ErrAssetDownloadState, err)
-		}
-		state := assetDownloadState{}
-		if err = json.Unmarshal(data, &state); err != nil {
-			return fmt.Errorf("%w: reload: decode state: %v", ErrAssetDownloadState, err)
+			return err
 		}
 		if state.Version != 1 || state.Deferred == nil || state.Scope != repo.assetDownloads.state.Scope {
 			return fmt.Errorf("%w: reload: state mismatch [version=%d, deferredMissing=%t, sourceChanged=%t]",

@@ -3,12 +3,66 @@ package dejavu
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/siyuan-note/dejavu/entity"
 	"github.com/siyuan-note/dejavu/util"
 )
+
+// SyncHistoryAssetsPath 返回整目录历史对应的延期资源清单路径。清单与归档目录并列，不会复制回工作空间。
+func SyncHistoryAssetsPath(historyDir string) string {
+	return filepath.Join(filepath.Dir(historyDir), ".sync-assets-"+filepath.Base(historyDir))
+}
+
+// RestoreSyncHistoryAssets 将同步历史中延期的资源补齐到调用方的恢复暂存目录，不修改工作空间和当前延期清单。
+func (repo *Repo) RestoreSyncHistoryAssets(historyDir, staging string, context map[string]interface{}) error {
+	lock.Lock()
+	defer lock.Unlock()
+	if err := repo.checkAssetState(); err != nil {
+		return err
+	}
+	state, err := repo.readAssetState(SyncHistoryAssetsPath(historyDir))
+	if err != nil {
+		return err
+	}
+	if state.Version != 1 || state.Scope == "" || len(state.Deferred) == 0 || state.Pending != nil || state.Recovery != nil {
+		return ErrAssetDownloadState
+	}
+	if repo.assetDownloads == nil || repo.assetDownloads.state.Scope != state.Scope {
+		// 换源后仍可从本地仓库恢复已经补齐的历史版本，不向其他来源请求缺失分块。
+		context = map[string]interface{}{CtxAssetDownloadsAllowed: false}
+	}
+	prefix := "/" + filepath.Base(historyDir) + "/"
+	var files []*entity.File
+	for p, file := range state.Deferred {
+		if !validAssetFile(file) || file.Path != p || !strings.HasPrefix(p, prefix) || !isStoredAssetDownloadPath(p) {
+			return ErrAssetDownloadState
+		}
+		if err = repo.fetchMissingFileChunks(file, context); err != nil {
+			return err
+		}
+		relative := *file
+		relative.Path = p[len(prefix)-1:]
+		if _, statErr := os.Lstat(filepath.Join(staging, relative.Path)); !errors.Is(statErr, os.ErrNotExist) {
+			if statErr == nil {
+				return os.ErrExist
+			}
+			return statErr
+		}
+		files = append(files, &relative)
+	}
+	for i := 0; i < len(files); {
+		n := syncCheckoutBatchSize(files[i:], nil)
+		if err = repo.checkoutBatch(files[i:i+n], staging, i+1, len(files), context); err != nil {
+			return err
+		}
+		i += n
+	}
+	return nil
+}
 
 // assetRecovery 保存需要调用方更新缓存和索引的路径，确认前不得丢弃
 type assetRecovery struct {
