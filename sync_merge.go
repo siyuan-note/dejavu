@@ -160,6 +160,48 @@ func syncRootDir(p string) string {
 	return dir
 }
 
+// 3.9.0 可能在收到整本删除后只发布离线编辑的文档。只有正文仍存在而配置缺失时才需要保留另一端的配置。
+func (repo *Repo) missingSyncConfigs(configs, files []*entity.File) map[string]bool {
+	missing := map[string]bool{}
+	if repo.syncDirectoryFromConfig == nil || repo.syncConfigForDocument == nil || len(configs) == 0 || len(files) == 0 {
+		return missing
+	}
+	byDir := map[string]string{}
+	for _, file := range configs {
+		if dir := repo.syncDirectoryFromConfig(file.Path); dir != "" {
+			byDir[dir] = file.Path
+		}
+	}
+	for _, file := range files {
+		if len(byDir) == 0 {
+			break
+		}
+		dir := syncRootDir(file.Path)
+		config := byDir[dir]
+		if config == "" {
+			continue
+		}
+		if config == file.Path {
+			delete(byDir, dir)
+			delete(missing, config)
+		} else if !missing[config] && repo.syncConfigForDocument(file.Path) == config {
+			missing[config] = true
+		}
+	}
+	return missing
+}
+
+func (repo *Repo) retainSyncConfigs(removes, cloud []*entity.File) []*entity.File {
+	if len(removes) == 0 || repo.syncDirectoryFromConfig == nil {
+		return removes
+	}
+	keep := repo.missingSyncConfigs(removes, cloud)
+	if len(keep) == 0 {
+		return removes
+	}
+	return slices.DeleteFunc(removes, func(file *entity.File) bool { return keep[file.Path] })
+}
+
 // 配置文件和所在目录一起删除、另一端却有新内容时，逐文件合并会留下无法打开的孤立文档。
 // 仅处理整目录冲突，普通文件增删和显式忽略仍按各自规则合并。
 func (repo *Repo) syncDirectoryConflicts(versions []*syncFileVersions, links syncLinkView, rules syncIgnoreRules,

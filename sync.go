@@ -55,7 +55,8 @@ type MergeResult struct {
 	Time                        time.Time
 	Upserts, Removes, Conflicts []*entity.File
 	ConflictDetails             []*ConflictDetail
-	HistoryPaths                []string // 已生成同步历史的文件路径
+	HistoryPaths                []string  // 已生成同步历史的文件路径
+	AdditionalHistoryTime       time.Time `json:"-"` // 同一路径两个版本分别归档时，另一份历史所在的时间目录
 	reincluded                  []*entity.File
 
 	UpsertPetals []string // storage/petal/petals.json 中变更的插件，在思源中计算并填充
@@ -418,6 +419,7 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 		return err
 	}
 	directoryConflicts := repo.syncDirectoryConflicts(versionsList, links, rules, interrupted, conflicts, inherited)
+	var missingConfigs map[string]bool
 	ignoredAssets := map[string]bool{}
 	for _, versions := range versionsList {
 		if links.paths[versions.Path] {
@@ -434,6 +436,15 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 				if removedLocally, ok := directoryConflicts[syncRootDir(versions.Path)]; ok {
 					decision = decideSyncDirectoryFile(versions, removedLocally, decision)
 				}
+			}
+		}
+		if versions.LocalDelta == syncFileRemove && versions.Cloud != nil && repo.syncDirectoryFromConfig != nil &&
+			repo.syncDirectoryFromConfig(versions.Path) != "" && (rules.selected == nil || !rules.selected.MatchesPath(versions.Path)) {
+			if missingConfigs == nil {
+				missingConfigs = repo.missingSyncConfigs(cloudLatestFiles, latestFiles)
+			}
+			if missingConfigs[versions.Path] {
+				decision = syncFileDecision{Winner: syncFileWinnerCloud}
 			}
 		}
 		// 3.9.0 合并离线修改时可能把已忽略的文件重新发布。与同时新增本地规则的情况一样，
@@ -531,6 +542,9 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 			}
 		}
 	}
+	beforeConfigs := len(mergeResult.Removes)
+	mergeResult.Removes = repo.retainSyncConfigs(mergeResult.Removes, cloudLatestFiles)
+	localChanged = localChanged || len(mergeResult.Removes) != beforeConfigs
 	if mergeResult.DataChanged() && repo.checkoutHooks.Apply != nil && previous == nil {
 		previousRules := repo.IgnoreLines
 		if err = repo.prepareCheckout(); err != nil {
@@ -598,7 +612,7 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 	}
 
 	// 处理合并
-	rebuild := len(conflicts) > 0 || mergeResult.DataChanged() && (localChanged || len(links.cloud) > 0)
+	rebuild := len(conflicts) > 0 || mergeResult.DataChanged() && (localChanged || len(links.paths) > 0)
 	applied := repo.appliedSyncIndex(downloadPaths, latestFiles, mergeResult, ignoredAssets, rebuild)
 	err = repo.mergeSync(mergeResult, localChanged, true, latest, cloudLatest, applied, originalCloudFiles, trafficStat, context, links, base, cloudFileVersions)
 	if nil != err {
@@ -901,7 +915,7 @@ func (repo *Repo) mergeSync(mergeResult *MergeResult, localChanged, needSyncClou
 	}
 	repo.completeCheckout()
 	if publish {
-		if latest, err = repo.uploadCloud(context, latest, cloudLatest, cloudFiles, trafficStat); err != nil {
+		if latest, err = repo.uploadCloud(context, latest, cloudLatest, cloudFiles, trafficStat, links); err != nil {
 			return
 		}
 		return repo.updateCloudIndexes(latest, trafficStat, context, links, base)
@@ -2139,11 +2153,12 @@ func (repo *Repo) UpdateLatestSync(index *entity.Index) (err error) {
 }
 
 func (repo *Repo) uploadCloud(context map[string]interface{},
-	latest, cloudLatest *entity.Index, cloudFiles []*entity.File, trafficStat *TrafficStat) (*entity.Index, error) {
+	latest, cloudLatest *entity.Index, cloudFiles []*entity.File, trafficStat *TrafficStat, links syncLinkView) (*entity.Index, error) {
 	upserts, err := repo.localUpsertFiles(latest, cloudLatest)
 	if err != nil {
 		return nil, err
 	}
+	upserts = links.unlinked(upserts)
 	replacements := map[string]*entity.File{}
 	if err = repo.uploadSyncObjects(upserts, trafficStat, context, syncUploadOptions{cloudFiles: cloudFiles, replacements: replacements, initial: cloudLatest.ID == ""}); err != nil {
 		return nil, err

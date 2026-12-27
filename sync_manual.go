@@ -172,6 +172,10 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 		mergeResult.Removes = removes
 	}
 
+	beforeConfigs := len(mergeResult.Removes)
+	mergeResult.Removes = repo.retainSyncConfigs(mergeResult.Removes, cloudLatestFiles)
+	localChanged = localChanged || len(mergeResult.Removes) != beforeConfigs
+
 	// 计算冲突的 upsert
 	// 冲突的文件以云端 upsert 和 remove 为准
 	mergeUpsertsByID := map[string]bool{}
@@ -280,7 +284,7 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 	}
 
 	// 处理合并
-	rebuild := mergeResult.DataChanged() && (localChanged || len(links.cloud) > 0)
+	rebuild := mergeResult.DataChanged() && (localChanged || len(links.paths) > 0)
 	applied := repo.appliedSyncIndex(downloadPaths, latestFiles, mergeResult, ignoredAssets, rebuild)
 	err = repo.mergeSync(mergeResult, localChanged, false, latest, cloudLatest, applied, nil, trafficStat, context, links, base, nil)
 	if nil != err {
@@ -417,6 +421,14 @@ func (repo *Repo) SyncUpload(context map[string]interface{}) (trafficStat *Traff
 	linked, err := repo.syncLinkedPaths(localFiles, cloudFiles)
 	if err != nil {
 		return
+	}
+	if missing := repo.missingSyncConfigs(cloudFiles, localFiles); len(missing) > 0 {
+		matcher := repo.ignoreMatcher()
+		for p := range missing {
+			if !matcher.MatchesPath(p) {
+				linked[p] = true
+			}
+		}
 	}
 	links := buildSyncLinkView(cloudFiles, linked)
 

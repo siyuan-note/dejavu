@@ -1050,7 +1050,7 @@ func (repo *Repo) finishAssetSync(merge *MergeResult, localChanged, publish bool
 	}
 	target := latest
 	if merge.DataChanged() || len(ignoredAssets) != 0 {
-		if !localChanged && len(links.cloud) == 0 && !repairedPaths {
+		if !localChanged && len(links.paths) == 0 && !repairedPaths {
 			target = cloudLatest
 		} else {
 			target = repo.newSyncMergeIndex(logical)
@@ -1118,7 +1118,7 @@ func (repo *Repo) finishAssetSync(merge *MergeResult, localChanged, publish bool
 		return err
 	}
 	if publish && (cloudLatest.ID == "" || (localChanged && target.ID != cloudLatest.ID)) {
-		if target, err = repo.uploadCloud(context, target, cloudLatest, cloudFiles, traffic); err != nil {
+		if target, err = repo.uploadCloud(context, target, cloudLatest, cloudFiles, traffic, links); err != nil {
 			return err
 		}
 		if err = repo.updateCloudIndexes(target, traffic, context, links, base); err != nil {

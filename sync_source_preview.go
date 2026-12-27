@@ -47,6 +47,7 @@ func (repo *Repo) PreviewSyncSource(remote *entity.Index, context map[string]int
 		}
 	}
 	upserts, removes := repo.diffUpsertRemove(remoteFiles, localFiles)
+	removes = repo.retainSyncConfigs(removes, remoteFiles)
 	ret.RemoveFiles = len(removes)
 	if len(upserts) > 0 || len(removes) > 0 {
 		matcher, matcherErr := repo.cloudAssetIgnoreMatcher(remoteFiles, context)

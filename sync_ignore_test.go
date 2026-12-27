@@ -102,6 +102,168 @@ func TestSyncRemovedDirsOnlyCompleteHistory(t *testing.T) {
 	}
 }
 
+func TestSyncPartialDirectoryConfig(t *testing.T) {
+	for _, scenario := range []string{"auto", "auto-on-demand", "download", "download-on-demand", "hidden", "hidden-on-demand", "local", "upload",
+		"explicit", "conflict", "conflict-remote", "download-conflict"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := t.TempDir()
+			remote := filepath.Join(root, "cloud")
+			writer := newAssetTestRepo(t, root, remote, "writer", false)
+			reader := newAssetTestRepo(t, root, remote, "reader", strings.HasSuffix(scenario, "on-demand"))
+			const rule, config, doc = "/.siyuan/syncignore", "/book/meta", "/book/body.sy"
+			reader.syncDirectoryFromConfig = func(p string) string {
+				if p == config {
+					return "book"
+				}
+				return ""
+			}
+			reader.syncConfigForDocument = func(p string) string {
+				if p == doc {
+					return config
+				}
+				return ""
+			}
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeAssetTestFile(t, writer, rule, "", 2)
+			writeAssetTestFile(t, writer, config, "config", 2)
+			writeAssetTestFile(t, writer, doc, "original", 2)
+			syncAssetTestRepo(t, writer)
+			syncAssetTestRepo(t, reader)
+
+			hidden := strings.HasPrefix(scenario, "hidden")
+			download := strings.HasPrefix(scenario, "download")
+			conflict := strings.Contains(scenario, "conflict")
+			expected, primary := "edited", "edited"
+			if conflict {
+				writeAssetTestFile(t, reader, doc, "local edit", 5)
+				_, err := reader.Index("offline edit", true, nil)
+				must(err)
+				if scenario == "conflict" {
+					expected = "local edit"
+				} else {
+					primary = "local edit"
+				}
+			}
+			if scenario == "local" || scenario == "upload" {
+				// 旧版曾经移除本机配置，单向上传也不能把云端仍可用的配置一起删除。
+				must(os.Remove(reader.absPath(config)))
+				writeAssetTestFile(t, reader, doc, "edited", 3)
+				_, err := reader.Index("edit", true, nil)
+				must(err)
+				if scenario == "upload" {
+					_, err = reader.SyncUpload(nil)
+					must(err)
+				} else {
+					syncAssetTestRepo(t, reader)
+				}
+			} else {
+				// 模拟旧版收到整本删除后只发布离线编辑的正文，或同时隐藏规则和配置。
+				must(os.Remove(writer.absPath(config)))
+				if hidden {
+					must(os.Remove(writer.absPath(rule)))
+				} else if scenario == "explicit" {
+					writeAssetTestFile(t, writer, rule, config, 3)
+					writer.IgnoreLines = []string{config}
+				}
+				tick := int64(3)
+				if scenario == "conflict-remote" {
+					tick = 500
+				}
+				writeAssetTestFile(t, writer, doc, "edited", tick)
+				syncAssetTestRepo(t, writer)
+				head, err := reader.GetCloudLatest(nil)
+				must(err)
+				preview, err := reader.PreviewSyncSource(head, nil)
+				must(err)
+				if hidden && preview.RemoveFiles != 1 || !hidden && preview.RemoveFiles != 0 {
+					t.Fatalf("unexpected preview: %+v", preview)
+				}
+				apply := reader.Sync
+				if download {
+					apply = reader.SyncDownload
+				}
+				merge, traffic, err := apply(nil)
+				must(err)
+				for _, f := range merge.Removes {
+					if f.Path == config {
+						t.Fatal("removed configuration of a live directory")
+					}
+				}
+				if (hidden || download || scenario == "explicit") && traffic.APIPut != 0 {
+					t.Fatalf("unexpected publish: %+v", traffic)
+				}
+				history := filepath.Join(reader.HistoryPath, merge.Time.Format(syncHistoryTimeFormat)+"-sync", doc)
+				body, readErr := os.ReadFile(history)
+				if hidden || scenario == "explicit" {
+					if !os.IsNotExist(readErr) {
+						t.Fatalf("duplicated document with excluded config: %v", readErr)
+					}
+				} else if readErr != nil || string(body) != primary {
+					t.Fatalf("missing offline edits before legacy cleanup: %q %v", body, readErr)
+				}
+				if conflict {
+					second := filepath.Join(reader.HistoryPath, merge.AdditionalHistoryTime.Format(syncHistoryTimeFormat)+"-sync", doc)
+					if data, err := os.ReadFile(second); err != nil || string(data) != expected || second == history {
+						t.Fatalf("missing second version: %q %v", data, err)
+					}
+				}
+				if scenario == "explicit" {
+					reader.IgnoreLines = []string{config}
+				}
+			}
+			if scenario != "upload" {
+				requireSyncText(t, reader, config, "config")
+				if scenario != "explicit" {
+					assetTestFile(t, reader, config)
+				}
+			}
+			requireSyncText(t, reader, doc, expected)
+			writeAssetTestFile(t, reader, "/other.txt", "shared", 4)
+			syncAssetTestRepo(t, reader)
+			_, traffic, err := reader.Sync(nil)
+			must(err)
+			if traffic.APIPut != 0 {
+				t.Fatalf("repeated publish: %+v", traffic)
+			}
+			fresh := newAssetTestRepo(t, root, remote, "fresh", false)
+			syncAssetTestRepo(t, fresh)
+			requireSyncText(t, fresh, doc, expected)
+			requireSyncText(t, fresh, "/other.txt", "shared")
+			if hidden || scenario == "explicit" {
+				if _, err = os.Stat(fresh.absPath(config)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("republished excluded configuration: %v", err)
+				}
+			} else {
+				requireSyncText(t, fresh, config, "config")
+			}
+			if hidden {
+				// 隐藏期间的本机编辑已进入本地同步点，但没有发布到云端。
+				writeAssetTestFile(t, reader, config, "local settings", 6)
+				syncAssetTestRepo(t, reader)
+				writeAssetTestFile(t, writer, rule, "", 7)
+				writeAssetTestFile(t, writer, config, "remote settings", 7)
+				syncAssetTestRepo(t, writer)
+				apply := reader.Sync
+				if scenario == "hidden-on-demand" {
+					apply = reader.SyncDownload
+				}
+				merge, _, err := apply(nil)
+				must(err)
+				requireSyncText(t, reader, config, "remote settings")
+				body, err := os.ReadFile(filepath.Join(reader.HistoryPath, merge.Time.Format(syncHistoryTimeFormat)+"-sync", config))
+				if err != nil || string(body) != "local settings" {
+					t.Fatalf("lost local settings on re-inclusion: %q %v", body, err)
+				}
+			}
+		})
+	}
+}
+
 func TestSyncRemovedDirectoryDeferredAssets(t *testing.T) {
 	root := t.TempDir()
 	remote := filepath.Join(root, "cloud")

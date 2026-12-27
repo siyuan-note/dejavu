@@ -71,6 +71,7 @@ type Repo struct {
 	fileState        *localFileState
 
 	syncDirectoryFromConfig        func(string) string
+	syncConfigForDocument          func(string) string
 	repairWidgetPathsOnDownload    bool
 	preferCanonicalPathsOnDownload bool
 
