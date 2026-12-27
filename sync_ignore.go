@@ -39,15 +39,25 @@ func (repo *Repo) checkUnchangedIgnoreRule(previous []*entity.File, next *entity
 // 单向下载不能擅自改变用户确认的下载范围。在保存本地输入之后、写入恢复日志之前，
 // 即使云端没有修改规则本身，也要核对本轮删除及替换所依据的本地规则。
 func (repo *Repo) checkDownloadIgnoreRule(files []*entity.File, links syncLinkView) error {
-	if repo.ignoreRulePath == "" || links.paths[repo.ignoreRulePath] {
-		return nil
-	}
-	rule := repo.syncIgnoreFile(files)
-	if rule == nil && repo.ignoreMatcher().MatchesPath(repo.ignoreRulePath) {
+	if repo.ignoreRulePath == "" {
 		return nil
 	}
 	if err := repo.prepareCheckout(); err != nil {
 		return err
+	}
+	rule := repo.syncIgnoreFile(files)
+	if links.paths[repo.ignoreRulePath] || rule == nil && repo.ignoreMatcher().MatchesPath(repo.ignoreRulePath) {
+		// 规则本身不参与快照时，只能依靠调用方重读，不能用空文件记录核对。
+		if reload := repo.checkoutHooks.ReloadIgnoreLines; reload != nil {
+			lines, err := reload()
+			if err != nil {
+				return err
+			}
+			if !slices.Equal(lines, repo.IgnoreLines) {
+				return ErrIndexFileChanged
+			}
+		}
+		return nil
 	}
 	return repo.checkAssetBefore(repo.ignoreRulePath, rule)
 }

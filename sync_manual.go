@@ -100,27 +100,7 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 		return
 	}
 
-	// 计算本地缺失的分块
-	fetchChunkIDs, err := repo.localNotFoundChunks(repo.getChunks(repo.downloadedCloudFiles(cloudLatestFiles)))
-	if nil != err {
-		logging.LogErrorf("get local not found chunks failed: %s", err)
-		return
-	}
-
-	// 下载缺失分块并入库
-	downloadStat, downloadErr := repo.downloadCloudChunksPut(fetchChunkIDs, context)
-	err = downloadErr
-	if nil != err {
-		logging.LogErrorf("download chunks put failed: %s", err)
-		return
-	}
-	trafficStat.DownloadBytes += downloadStat.CloudBytes
-	trafficStat.DownloadChunkCount += len(fetchChunkIDs)
-	trafficStat.APIGet += len(fetchChunkIDs) - downloadStat.PeerCount
-	trafficStat.PeerDownloadBytes += downloadStat.PeerBytes
-	trafficStat.PeerDownloadChunkCount += downloadStat.PeerCount
-	trafficStat.PeerFallbackCount += downloadStat.PeerFallbackCount
-
+	originalCloudFiles := cloudLatestFiles
 	cloudLatestFiles = downloadPaths.files
 
 	// 计算本地相比上一个同步点的 upsert 和 remove 差异
@@ -141,7 +121,11 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 	if err != nil {
 		return
 	}
+	linkDownloadPathAliases(linked, downloadPaths)
 	links := buildSyncLinkView(cloudLatestFiles, linked)
+	if err = repo.downloadSyncChunks(originalCloudFiles, links, trafficStat, context); err != nil {
+		return
+	}
 	interrupted, err := repo.interruptedCheckout(latestSync.ID)
 	if err != nil {
 		return mergeResult, trafficStat, err
@@ -265,7 +249,7 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 	if err = repo.preserveReincludedFiles(latestFiles, mergeResult, false, context); err != nil {
 		return
 	}
-	if err = repo.archiveDiscardedDownloadPaths(downloadPaths.discarded, mergeResult, context); err != nil {
+	if err = repo.archiveDiscardedDownloadPaths(links.unlinked(downloadPaths.discarded), mergeResult, context); err != nil {
 		return
 	}
 	if err = repo.archiveSyncConflicts(mergeResult.Conflicts, mergeResult, context); err != nil {

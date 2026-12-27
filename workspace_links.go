@@ -92,12 +92,24 @@ func (repo *Repo) syncLinkedPaths(localFiles []*entity.File, fileGroups ...[]*en
 			linked[file.Path] = true
 		}
 	}
+	// 如果规则文件自身被排除，其他设备收不到这些规则。此时与本机联接一样保留云端原件，
+	// 避免把未扫描的笔记本发布为删除。正常入库的规则仍由同步合并决定。
+	var excluded func(string) bool
+	if repo.ignoreRulePath != "" && !seen[repo.ignoreRulePath] && len(repo.IgnoreLines) != 0 {
+		if matcher := repo.ignoreMatcher(); matcher.MatchesPath(repo.ignoreRulePath) {
+			excluded = matcher.MatchesPath
+		}
+	}
 	for _, files := range fileGroups {
 		for _, file := range files {
 			if seen[file.Path] {
 				continue
 			}
 			seen[file.Path] = true
+			if excluded != nil && excluded(file.Path) {
+				linked[file.Path] = true
+				continue
+			}
 			blocked, err := probe.linked(repo.absPath(file.Path))
 			if err != nil {
 				return nil, fmt.Errorf("check sync path [%s]: %w", file.Path, err)

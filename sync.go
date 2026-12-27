@@ -292,7 +292,7 @@ func (repo *Repo) sync(context map[string]interface{}, pendingHistory string) (m
 				return mergeResult, trafficStat, fetchErr
 			}
 			if len(conflicts) > 0 {
-				err = repo.sync0(context, base, cloudLatest, latest, files, conflicts, mergeResult, trafficStat, false)
+				err = repo.sync0(context, base, cloudLatest, latest, files, conflicts, mergeResult, trafficStat, nil)
 				return
 			}
 			err = repo.updateVerifiedSyncSource(latest, cloudLatest)
@@ -314,36 +314,17 @@ func (repo *Repo) sync(context map[string]interface{}, pendingHistory string) (m
 	if err != nil {
 		return
 	}
-	err = repo.sync0(context, base, cloudLatest, latest, cloudFiles, conflicts, mergeResult, trafficStat, false)
+	err = repo.sync0(context, base, cloudLatest, latest, cloudFiles, conflicts, mergeResult, trafficStat, nil)
 	return
 }
 
 // sync0 在应用前重新索引时，复用本轮锁内已经核对的云端文件。
 func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, cloudLatest, latest *entity.Index, cloudLatestFiles []*entity.File,
-	conflicts legacySyncConflicts, mergeResult *MergeResult, trafficStat *TrafficStat, rechecked bool) (err error) {
+	conflicts legacySyncConflicts, mergeResult *MergeResult, trafficStat *TrafficStat, previous *syncLinkView) (err error) {
 	originalCloudFiles := cloudLatestFiles
 	downloadPaths, err := repo.planDownloadPaths(cloudLatestFiles)
 	if err != nil {
 		return err
-	}
-
-	if !rechecked {
-		fetchChunkIDs, err := repo.localNotFoundChunks(repo.getChunks(repo.downloadedCloudFiles(cloudLatestFiles)))
-		if err != nil {
-			logging.LogErrorf("get local not found chunks failed: %s", err)
-			return err
-		}
-		downloadStat, err := repo.downloadCloudChunksPut(fetchChunkIDs, context)
-		if err != nil {
-			logging.LogErrorf("download cloud chunks put failed: %s", err)
-			return err
-		}
-		trafficStat.DownloadBytes += downloadStat.CloudBytes
-		trafficStat.DownloadChunkCount += len(fetchChunkIDs)
-		trafficStat.APIGet += len(fetchChunkIDs) - downloadStat.PeerCount
-		trafficStat.PeerDownloadBytes += downloadStat.PeerBytes
-		trafficStat.PeerDownloadChunkCount += downloadStat.PeerCount
-		trafficStat.PeerFallbackCount += downloadStat.PeerFallbackCount
 	}
 
 	// 计算本地相比上一个同步点的 upsert 和 remove 差异
@@ -391,6 +372,12 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 	}
 	if err = baseDownloadPaths.checkLocalTargets(latestFiles, links); err != nil {
 		return err
+	}
+	// 先确定本机保留的云端路径。复查时仅此前跳过了云端文件才需再检查缺失分块。
+	if previous == nil || len(previous.cloud) > 0 {
+		if err = repo.downloadSyncChunks(cloudLatestFiles, links, trafficStat, context); err != nil {
+			return err
+		}
 	}
 	cloudLatestFiles = downloadPaths.files
 
@@ -534,7 +521,8 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 			}
 		}
 	}
-	if mergeResult.DataChanged() && repo.checkoutHooks.Apply != nil && !rechecked {
+	if mergeResult.DataChanged() && repo.checkoutHooks.Apply != nil && previous == nil {
+		previousRules := repo.IgnoreLines
 		if err = repo.prepareCheckout(); err != nil {
 			return
 		}
@@ -548,14 +536,15 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 		if indexErr != nil {
 			return indexErr
 		}
-		if fresh.ID != latest.ID {
+		// 规则文件自身被排除时，规则可能变更而本机快照 ID 不变。
+		if fresh.ID != latest.ID || !slices.Equal(previousRules, repo.IgnoreLines) {
 			if repo.checkoutHooks.ReloadIgnoreLines == nil && repo.ignoreRulePath != "" {
 				if err = repo.checkUnchangedIgnoreRule(latestFiles, fresh); err != nil {
 					return err
 				}
 			}
 			next := &MergeResult{Time: mergeResult.Time, RecoveredPublication: mergeResult.RecoveredPublication}
-			err = repo.sync0(context, base, cloudLatest, fresh, originalCloudFiles, conflicts, next, trafficStat, true)
+			err = repo.sync0(context, base, cloudLatest, fresh, originalCloudFiles, conflicts, next, trafficStat, &links)
 			*mergeResult = *next
 			return
 		}
@@ -565,7 +554,7 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 	if err = repo.preserveReincludedFiles(latestFiles, mergeResult, true, context); err != nil {
 		return err
 	}
-	if err = repo.archiveDiscardedDownloadPaths(downloadPaths.discarded, mergeResult, context); err != nil {
+	if err = repo.archiveDiscardedDownloadPaths(links.unlinked(downloadPaths.discarded), mergeResult, context); err != nil {
 		return err
 	}
 	if err = repo.archiveSyncConflicts(append(historyFiles, mergeResult.reincluded...), mergeResult, context); err != nil {
@@ -941,7 +930,7 @@ func (repo *Repo) updateCloudIndexes(latest *entity.Index, trafficStat *TrafficS
 		return
 	}
 
-	// 云端索引保留本机联接路径下已有的云端文件，本地快照仍只描述可扫描内容。
+	// 云端索引保留本机联接和未共享规则排除的云端文件，本地快照仍只描述可扫描内容。
 	local := latest
 	latest, files = links.publishedIndex(local, files)
 	if len(files) == 0 {
@@ -1111,6 +1100,25 @@ func (repo *Repo) getSyncCloudFiles(cloudLatest *entity.Index, preview bool, con
 	check.addTraffic(traffic)
 	go repo.cloud.AddTraffic(&cloud.Traffic{DownloadBytes: traffic.DownloadBytes, APIGet: traffic.APIGet})
 	return
+}
+
+func (repo *Repo) downloadSyncChunks(files []*entity.File, links syncLinkView, traffic *TrafficStat, context map[string]interface{}) error {
+	downloads := repo.downloadedCloudFiles(links.unlinked(files))
+	ids, err := repo.localNotFoundChunks(repo.getChunks(downloads))
+	if err != nil {
+		return err
+	}
+	stat, err := repo.downloadCloudChunksPut(ids, context)
+	if err != nil {
+		return err
+	}
+	traffic.DownloadBytes += stat.CloudBytes
+	traffic.DownloadChunkCount += len(ids)
+	traffic.APIGet += len(ids) - stat.PeerCount
+	traffic.PeerDownloadBytes += stat.PeerBytes
+	traffic.PeerDownloadChunkCount += stat.PeerCount
+	traffic.PeerFallbackCount += stat.PeerFallbackCount
+	return nil
 }
 
 func (repo *Repo) downloadCloudChunksPut(chunkIDs []string, context map[string]interface{}) (stat *chunkDownloadStat, err error) {

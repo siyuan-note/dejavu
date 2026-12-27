@@ -922,6 +922,9 @@ func (repo *Repo) promoteIndexedAssets(files []*entity.File, stamps map[string]f
 }
 
 func (repo *Repo) downloadedCloudFiles(files []*entity.File) []*entity.File {
+	if repo.assetDownloads == nil || !repo.assetDownloads.onDemand {
+		return files
+	}
 	var ret []*entity.File
 	for _, f := range files {
 		if !repo.shouldDeferAsset(f) {

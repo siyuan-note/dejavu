@@ -201,6 +201,136 @@ func TestSyncRechecksIgnoreAfterSavingEdits(t *testing.T) {
 	}
 }
 
+func TestSyncSelfExcludedRulesKeepCloudFiles(t *testing.T) {
+	for _, mode := range []string{"sync", "initial", "download", "upload"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			remote := filepath.Join(root, "cloud")
+			peer := newAssetTestRepo(t, root, remote, "peer", false)
+			local := newAssetTestRepo(t, root, remote, "local", mode == "initial" || mode == "upload")
+			const rule, doc = "/.siyuan/syncignore", "/notebook/doc.sy"
+			writeAssetTestFile(t, peer, rule, "", 2)
+			writeAssetTestFile(t, peer, doc, "original", 2)
+			syncAssetTestRepo(t, peer)
+			if mode != "initial" {
+				syncAssetTestRepo(t, local)
+			}
+			const rules = "/.siyuan/\n/notebook/"
+			writeAssetTestFile(t, local, rule, rules, 3)
+			local.IgnoreLines = strings.Split(rules, "\n")
+			writeAssetTestFile(t, local, "/other.txt", "new", 3)
+			if _, err := local.Index("exclude", true, nil); err != nil {
+				t.Fatal(err)
+			}
+			head, err := local.GetCloudLatest(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			preview, err := local.PreviewSyncSource(head, nil)
+			if err != nil || preview.OverwriteFiles != 0 || preview.UploadFiles != 1 || preview.RemoveFiles != 1 {
+				t.Fatalf("unexpected preview: %+v %v", preview, err)
+			}
+			switch mode {
+			case "upload":
+				_, err = local.SyncUpload(nil)
+			case "download":
+				_, _, err = local.SyncDownload(nil)
+			default:
+				syncAssetTestRepo(t, local)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			syncAssetTestRepo(t, peer)
+			requireSyncText(t, peer, doc, "original")
+			requireSyncText(t, peer, rule, "")
+			if mode == "download" {
+				if _, err = os.Stat(local.absPath("/other.txt")); !os.IsNotExist(err) {
+					t.Fatalf("unexcluded file was not removed: %v", err)
+				}
+			} else {
+				requireSyncText(t, peer, "/other.txt", "new")
+			}
+			writeAssetTestFile(t, peer, doc, "changed by peer", 4)
+			syncAssetTestRepo(t, peer)
+			syncAssetTestRepo(t, local)
+			requireSyncText(t, local, rule, rules)
+			if _, err = local.store.Stat(assetTestFile(t, peer, doc).Chunks[0]); !os.IsNotExist(err) {
+				t.Fatalf("downloaded excluded content: %v", err)
+			}
+			if mode == "initial" {
+				if _, err = os.Stat(local.absPath(doc)); !os.IsNotExist(err) {
+					t.Fatalf("unexpected local document: %v", err)
+				}
+				writeAssetTestFile(t, local, rule, "", 5)
+				local.IgnoreLines = nil
+				syncAssetTestRepo(t, local)
+				requireSyncText(t, local, doc, "changed by peer")
+			} else {
+				requireSyncText(t, local, doc, "original")
+			}
+		})
+	}
+}
+
+func TestSyncSelfExcludedRulesChangedDuringTransfer(t *testing.T) {
+	for _, mode := range []string{"include", "exclude", "manual"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			remote := filepath.Join(root, "cloud")
+			peer := newAssetTestRepo(t, root, remote, "peer", false)
+			local := newAssetTestRepo(t, root, remote, "local", mode == "manual")
+			const rule, doc = "/.siyuan/syncignore", "/notebook/doc.sy"
+			writeAssetTestFile(t, peer, rule, "", 2)
+			writeAssetTestFile(t, peer, doc, "incoming", 2)
+			writeAssetTestFile(t, peer, "/other.txt", "other", 2)
+			syncAssetTestRepo(t, peer)
+			before, after := "/.siyuan/\n/notebook/", "/.siyuan/\n/another1/"
+			if mode != "include" {
+				before, after = after, before
+			}
+			writeAssetTestFile(t, local, rule, before, 3)
+			local.IgnoreLines = strings.Split(before, "\n")
+			if _, err := local.Index("before", true, nil); err != nil {
+				t.Fatal(err)
+			}
+			// 只有云端存在这个文档，规则变更前后本地快照完全相同。
+			flushed := false
+			local.SetCheckoutHooks(CheckoutHooks{
+				Apply: func() error {
+					if !flushed {
+						writeAssetTestFile(t, local, rule, after, 3)
+						flushed = true
+					}
+					return nil
+				},
+				ReloadIgnoreLines: func() ([]string, error) {
+					data, err := os.ReadFile(local.absPath(rule))
+					return strings.Split(string(data), "\n"), err
+				},
+			})
+			if mode == "manual" {
+				if _, _, err := local.SyncDownload(nil); !errors.Is(err, ErrIndexFileChanged) || local.assetDownloads.state.Pending != nil {
+					t.Fatalf("stale download plan survived rule change: %v", err)
+				}
+				if _, err := os.Stat(local.absPath("/other.txt")); !os.IsNotExist(err) {
+					t.Fatalf("manual download already applied: %v", err)
+				}
+			} else {
+				if _, _, err := local.Sync(nil); err != nil {
+					t.Fatal(err)
+				}
+				requireSyncText(t, local, "/other.txt", "other")
+			}
+			if mode == "include" {
+				requireSyncText(t, local, doc, "incoming")
+			} else if _, err := os.Stat(local.absPath(doc)); !os.IsNotExist(err) {
+				t.Fatalf("ignored document was downloaded: %v", err)
+			}
+		})
+	}
+}
+
 func TestSyncNewIgnoreAndRemoteAddition(t *testing.T) {
 	for _, scenario := range []string{"local", "absent", "matching", "local-on-demand", "absent-on-demand", "matching-on-demand"} {
 		t.Run(scenario, func(t *testing.T) {
