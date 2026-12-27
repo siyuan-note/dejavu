@@ -248,12 +248,11 @@ func (plan downloadPathPlan) applyDownloadDiff(merge *MergeResult, localFiles []
 }
 
 func (repo *Repo) appliedSyncIndex(plan downloadPathPlan, localFiles []*entity.File, merge *MergeResult,
-	ignored map[string]bool, conflicts legacySyncConflicts) *entity.Index {
-	if len(ignored) == 0 && len(conflicts) == 0 && (len(plan.targets) == 0 || !merge.DataChanged()) {
+	ignored map[string]bool, rebuild bool) *entity.Index {
+	if len(ignored) == 0 && !rebuild && (len(plan.targets) == 0 || !merge.DataChanged()) {
 		return nil
 	}
-	// 使用实际采用的对象，避免同大小、同时间的旧文件命中索引缓存。
-	// 工作区仍保留刚被忽略的文件，按合并前的忽略规则重新扫描会将它们重新上传。
+	// 使用实际落盘的对象。重新扫描既可能复用同大小、同时间的旧记录，也会用合并前的规则漏掉刚取消忽略的文件。
 	files := appliedSyncFiles(localFiles, merge)
 	for p := range ignored {
 		delete(files, p)

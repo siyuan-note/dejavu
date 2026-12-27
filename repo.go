@@ -1321,14 +1321,7 @@ func (repo *Repo) index0(memo string, checkChunks bool, context map[string]inter
 	if err != nil {
 		return
 	}
-	if files, err = repo.appendDeferredAssets(files); err != nil {
-		return
-	}
-	//sort.Slice(files, func(i, j int) bool { return files[i].Updated > files[j].Updated })
-	//for _, f := range files {
-	//	logging.LogInfof("walked data [file=%s]", f.Path)
-	//}
-	if 1 > len(files) {
+	if len(files) == 0 && (repo.assetDownloads == nil || len(repo.assetDownloads.state.Deferred) == 0) {
 		// 如果没有文件，则不创建快照 Abandon snapshot if file does not exist when creating snapshot https://github.com/siyuan-note/siyuan/issues/9948
 		err = ErrEmptyIndex
 		logging.LogErrorf("empty index [%s]", repo.DataPath)
@@ -1421,8 +1414,16 @@ func (repo *Repo) index0(memo string, checkChunks bool, context map[string]inter
 		}
 	}
 
+	if err == nil {
+		err = repo.alignDeferredVersions(latestFiles)
+	}
 	if err == nil && checkChunks {
 		err = repo.checkIndexObjects(latestFiles)
+		if errors.Is(err, ErrMissingSnapshotChunk) && repo.assetDownloads != nil {
+			if err = repo.recoverLocalAssetChunks(latestFiles, stamps, context); err == nil {
+				err = repo.checkIndexObjects(latestFiles)
+			}
+		}
 	}
 	// 旧版缺失记录可能仍在缓存中。无论在哪一步发现缺失，都只从本机上次同步的快照恢复。
 	if errors.Is(err, ErrMissingSnapshotFile) {
@@ -1440,6 +1441,7 @@ func (repo *Repo) index0(memo string, checkChunks bool, context map[string]inter
 	if err = repo.loadFileState(latest.ID); err != nil {
 		return
 	}
+	files = repo.appendDeferredAssets(files, stamps)
 	upserts, removes, err = repo.diffLocalFiles(files, latestFiles, stamps, fullCheck)
 	if err != nil {
 		return
@@ -1449,7 +1451,7 @@ func (repo *Repo) index0(memo string, checkChunks bool, context map[string]inter
 	}
 	if !recovered && 1 > len(upserts) && 1 > len(removes) {
 		ret = latest
-		err = repo.promoteIndexedAssets()
+		err = repo.promoteIndexedAssets(files, stamps, context)
 		if err == nil {
 			err = repo.saveFileState(latest, latestFiles)
 		}
@@ -1542,7 +1544,7 @@ func (repo *Repo) index0(memo string, checkChunks bool, context map[string]inter
 	if recovered {
 		logging.LogInfof("rebuilt snapshot [%s] with legacy file references as [%s]", latest.ID, ret.ID)
 	}
-	err = repo.promoteIndexedAssets()
+	err = repo.promoteIndexedAssets(files, stamps, context)
 	return
 }
 

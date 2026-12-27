@@ -143,7 +143,11 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 		return
 	}
 	links := buildSyncLinkView(cloudLatestFiles, linked)
-	localUpserts, localRemoves := repo.diffUpsertRemove(latestFiles, latestSyncFiles)
+	interrupted, err := repo.interruptedCheckout(latestSync.ID)
+	if err != nil {
+		return mergeResult, trafficStat, err
+	}
+	localUpserts, localRemoves := repo.diffUpsertRemove(latestFiles, interrupted.overlay(latestSyncFiles))
 	localUpserts, localRemoves = links.unlinked(localUpserts), links.unlinked(localRemoves)
 	// 云端摘要中的毫秒时间不同，不能直接把该索引作为本地文件记录的快照。
 	localChanged := 0 < len(localUpserts) || 0 < len(localRemoves) || len(trafficStat.legacyTimes) > 0
@@ -158,7 +162,7 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 	}
 	var ignoredAssets map[string]bool
 	// 全量和按需下载都保留云端新忽略的本地文件。预览与实际删除使用同一份规则。
-	if repo.usesAssetDownloads() || len(mergeResult.Removes) > 0 {
+	if repo.usesAssetDownloads() || len(mergeResult.Removes) > 0 || len(mergeResult.Upserts) > 0 {
 		matcher, matcherErr := repo.cloudAssetIgnoreMatcher(cloudLatestFiles, context)
 		if matcherErr != nil {
 			return mergeResult, trafficStat, matcherErr
@@ -166,12 +170,12 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 		if ignoredAssets, err = repo.materializeIgnoredAssets(matcher, context); err != nil {
 			return
 		}
-		candidates := mergeResult.Removes
-		if repo.usesAssetDownloads() {
-			candidates = latestFiles
-		}
-		for _, file := range candidates {
-			if matcher.MatchesPath(file.Path) {
+		before := len(mergeResult.Upserts)
+		mergeResult.Upserts = repo.filterIgnoredUpserts(mergeResult.Upserts, matcher)
+		// 目标清单不同于旧云端清单；没有其他变化时仍可沿用现有本地快照。
+		localChanged = localChanged || len(mergeResult.Upserts) != before
+		for _, file := range latestFiles {
+			if file.Path != repo.ignoreRulePath && matcher.MatchesPath(file.Path) {
 				ignoredAssets[file.Path] = true
 			}
 		}
@@ -222,7 +226,7 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 			// 本机可能已为相同内容重建内容 ID。核对旧同步点引用的对象，归档时仍使用当前本地文件。
 			var pending []*entity.File
 			for _, file := range latestSyncFiles {
-				if atRisk[file.Path] != nil && file.ID != file.ContentID() {
+				if _, applied := interrupted[file.Path]; !applied && atRisk[file.Path] != nil && file.ID != file.ContentID() {
 					pending = append(pending, file)
 				}
 			}
@@ -258,6 +262,9 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 	}
 
 	// 冲突文件复制到数据历史文件夹
+	if err = repo.preserveReincludedFiles(latestFiles, mergeResult, false, context); err != nil {
+		return
+	}
 	if err = repo.archiveDiscardedDownloadPaths(downloadPaths.discarded, mergeResult, context); err != nil {
 		return
 	}
@@ -274,14 +281,15 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 		}
 		return
 	}
-	err = repo.restoreFiles(mergeResult, base, context)
+	err = repo.restoreFiles(mergeResult, base, latestSync.ID, context)
 	if nil != err {
 		logging.LogErrorf("restore files failed: %s", err)
 		return
 	}
 
 	// 处理合并
-	applied := repo.appliedSyncIndex(downloadPaths, latestFiles, mergeResult, ignoredAssets, nil)
+	rebuild := mergeResult.DataChanged() && (localChanged || len(links.cloud) > 0)
+	applied := repo.appliedSyncIndex(downloadPaths, latestFiles, mergeResult, ignoredAssets, rebuild)
 	err = repo.mergeSync(mergeResult, localChanged, false, latest, cloudLatest, applied, nil, trafficStat, context, links, base, nil)
 	if nil != err {
 		logging.LogErrorf("merge sync failed: %s", err)

@@ -1,0 +1,147 @@
+package dejavu
+
+import (
+	"errors"
+	"os"
+	"slices"
+	"strings"
+
+	ignore "github.com/sabhiram/go-gitignore"
+	"github.com/siyuan-note/dejavu/entity"
+)
+
+func (repo *Repo) changesIgnoreRule(merge *MergeResult) bool {
+	isRule := func(file *entity.File) bool { return file.Path == repo.ignoreRulePath }
+	return repo.ignoreRulePath != "" && (slices.ContainsFunc(merge.Upserts, isRule) || slices.ContainsFunc(merge.Removes, isRule))
+}
+
+type syncIgnoreRules struct {
+	selected   *ignore.GitIgnore
+	cloud      *entity.File
+	applyCloud bool
+}
+
+// 先按相同的三方合并策略选定规则。只读取入库的规则正文，不把设备专属过滤条件应用到其他设备。
+func (repo *Repo) selectSyncIgnoreRules(versions []*syncFileVersions, links syncLinkView, conflicts legacySyncConflicts,
+	inherited map[string]bool, context map[string]interface{}) (rules syncIgnoreRules, err error) {
+	if repo.ignoreRulePath == "" || links.paths[repo.ignoreRulePath] {
+		return
+	}
+	i, ok := slices.BinarySearchFunc(versions, repo.ignoreRulePath, func(v *syncFileVersions, p string) int {
+		return strings.Compare(v.Path, p)
+	})
+	if !ok {
+		return
+	}
+	v := versions[i]
+	selected := v.Local
+	if !equalSyncFileVersion(v.Local, v.Cloud) {
+		rules.cloud = v.Cloud
+		if repo.decideSyncVersion(v, conflicts, inherited).Winner == syncFileWinnerCloud {
+			selected = v.Cloud
+			rules.applyCloud = true
+		}
+	}
+	if selected != nil && selected.Size != 0 {
+		rules.selected, err = repo.cloudAssetIgnoreMatcher([]*entity.File{selected}, context)
+	}
+	return
+}
+
+// 单向下载与预览都遵循远端快照中的规则，不用旧快照中误收录的文件覆盖本地副本。
+func (repo *Repo) filterIgnoredUpserts(upserts []*entity.File, matcher *ignore.GitIgnore) []*entity.File {
+	return slices.DeleteFunc(upserts, func(file *entity.File) bool {
+		return file.Path != repo.ignoreRulePath && matcher.MatchesPath(file.Path)
+	})
+}
+
+// 已忽略的本地副本没有快照记录。只在确认内容相同时省去冲突副本，无法核对时仍归档云端版本。
+func (repo *Repo) matchesIgnoredCopy(file *entity.File) bool {
+	abs := repo.absPath(file.Path)
+	info, err := os.Lstat(abs)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != file.Size || repo.rejectWorkspaceLink(file.Path) != nil {
+		return false
+	}
+	matches, err := repo.matchesObservedContent(file, stampFile(abs, info))
+	return err == nil && matches
+}
+
+// 取消忽略后，云端新增路径可能对应一份从未进入本地快照的文件。
+// 只处理本次规则变更明确恢复的常规文件，其他未索引的写入仍由落盘前检查阻止。
+func (repo *Repo) visitReincludedFiles(local []*entity.File, merge *MergeResult, context map[string]interface{},
+	visit func(*entity.File, os.FileInfo) error) error {
+	if len(merge.Upserts) == 0 || !repo.changesIgnoreRule(merge) {
+		return nil
+	}
+	previous := filesByPath(local)
+	if previous[repo.ignoreRulePath] == nil {
+		return nil
+	}
+	oldRules, err := repo.cloudAssetIgnoreMatcher(local, context)
+	if err != nil {
+		return err
+	}
+	newRules, err := repo.cloudAssetIgnoreMatcher(merge.Upserts, context)
+	if err != nil {
+		return err
+	}
+	for _, file := range merge.Upserts {
+		if previous[file.Path] != nil || !oldRules.MatchesPath(file.Path) || newRules.MatchesPath(file.Path) {
+			continue
+		}
+		abs := repo.absPath(file.Path)
+		info, err := os.Lstat(abs)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if ignored, checkErr := repo.builtInIgnore(info, abs); checkErr != nil {
+			return checkErr
+		} else if ignored {
+			continue
+		}
+		if err = repo.rejectWorkspaceLink(file.Path); err != nil {
+			return err
+		}
+		if matches, matchErr := repo.matchesAssetFile(file); matchErr != nil {
+			return matchErr
+		} else if matches {
+			continue
+		}
+		if err = visit(file, info); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// 采用云端规则和内容时先将原有本地副本存入同步历史，并在实际替换前再次验证。
+func (repo *Repo) preserveReincludedFiles(local []*entity.File, merge *MergeResult, automatic bool, context map[string]interface{}) error {
+	return repo.visitReincludedFiles(local, merge, context, func(incoming *entity.File, info os.FileInfo) error {
+		file := entity.NewFile(incoming.Path, info.Size(), info.ModTime().UnixMilli())
+		if err := repo.putFileChunks(file, stampFile(repo.absPath(file.Path), info), context, 1, 1); err != nil {
+			return err
+		}
+		merge.reincluded = append(merge.reincluded, file)
+		merge.Conflicts = append(merge.Conflicts, file)
+		if automatic {
+			merge.ConflictDetails = append(merge.ConflictDetails, &ConflictDetail{
+				Path: file.Path, Type: ConflictTypeLocalUpsertCloudUpsert, Local: file, Cloud: incoming, Winner: ConflictSideCloud,
+			})
+		}
+		return nil
+	})
+}
+
+func (merge *MergeResult) beforeCheckout(files []*entity.File) map[string]*entity.File {
+	before := filesByPath(files)
+	for _, file := range merge.reincluded {
+		before[file.Path] = file
+	}
+	return before
+}

@@ -10,6 +10,64 @@ import (
 	"github.com/siyuan-note/dejavu/entity"
 )
 
+func TestAssetUploadDeferredTimestamp(t *testing.T) {
+	root := t.TempDir()
+	remote := filepath.Join(root, "cloud")
+	writer := newAssetTestRepo(t, root, remote, "writer", false)
+	reader := newAssetTestRepo(t, root, remote, "reader", true)
+	const p = "/assets/shared.txt"
+	writeAssetTestFile(t, writer, p, "aaaa", 10)
+	syncAssetTestRepo(t, writer)
+	syncAssetTestRepo(t, reader)
+	original := assetTestFile(t, reader, p)
+	writeAssetTestFile(t, writer, p, "bbbb", 11)
+	syncAssetTestRepo(t, writer)
+	remoteFile := assetTestFile(t, writer, p)
+	if _, err := reader.SyncUpload(nil); err != nil {
+		t.Fatal(err)
+	}
+	published := assetTestFile(t, reader, p)
+	if published.SecUpdated() <= remoteFile.SecUpdated() || !equalFileContent(published, original) {
+		t.Fatalf("unexpected upload version: %+v", published)
+	}
+	latest, err := reader.Latest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func() {
+		t.Helper()
+		files, err := reader.DeferredAssets()
+		if err != nil || len(files) != 1 || !sameAssetVersion(files[0], published) {
+			t.Fatalf("deferred version differs from upload: %v %v", files, err)
+		}
+		if _, err = os.Stat(reader.absPath(p)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unexpected materialization: %v", err)
+		}
+		index, err := reader.Index("verify", true, nil)
+		if err != nil || index.ID != latest.ID {
+			t.Fatalf("unchanged snapshot advanced or failed: %v %v", index, err)
+		}
+	}
+	check()
+	// 模拟快照已经写入、更新延期清单前退出。重启后首次索引需要恢复时间差。
+	reader.assetDownloads.state.Deferred[p] = original
+	if err = reader.saveAssetState(); err != nil {
+		t.Fatal(err)
+	}
+	reader = newAssetTestRepo(t, root, remote, "reader", true)
+	check()
+	_, traffic, err := reader.Sync(nil)
+	if err != nil || traffic.APIPut != 0 {
+		t.Fatalf("unexpected republish: %v %v", traffic, err)
+	}
+	if _, err = reader.EnsureAsset(p, nil); err != nil {
+		t.Fatal(err)
+	}
+	requireSyncText(t, reader, p, "aaaa")
+	syncAssetTestRepo(t, writer)
+	requireSyncText(t, writer, p, "aaaa")
+}
+
 func TestAssetSyncSameContentTimestamp(t *testing.T) {
 	base := t.TempDir()
 	remote := filepath.Join(base, "cloud")

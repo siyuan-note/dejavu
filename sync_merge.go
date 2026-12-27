@@ -152,6 +152,26 @@ func classifySyncFileVersions(baseFiles, localFiles, cloudFiles []*entity.File) 
 	return ret
 }
 
+func (repo *Repo) decideSyncVersion(v *syncFileVersions, conflicts legacySyncConflicts, inherited map[string]bool) syncFileDecision {
+	if original := conflicts[v.Path]; original != nil {
+		return decideLegacySyncFile(v, original)
+	}
+	if inherited[v.Path] {
+		// 沿用云端已推进的版本，在覆盖或删除前归档本机分歧，避免把碰撞的旧 ID 再发布到云端。
+		kind := ConflictTypeLocalUpsertCloudUpsert
+		if v.Cloud == nil {
+			kind = ConflictTypeLocalUpsertCloudRemove
+		}
+		return syncFileDecision{Winner: syncFileWinnerCloud, HistoryFile: v.Local, ConflictType: kind}
+	}
+	decision := decideSyncFile(v)
+	if decision.ConflictType == ConflictTypeLocalUpsertCloudUpsert && repo.onlyLocalFoldChanged(v.Local, v.Base) {
+		// 本地仅变更了折叠属性，使用云端内容进行合并。
+		return syncFileDecision{Winner: syncFileWinnerCloud, HistoryFile: v.Local}
+	}
+	return decision
+}
+
 func decideSyncFile(versions *syncFileVersions) syncFileDecision {
 	if equalFileContent(versions.Local, versions.Cloud) {
 		return decideSameContentSyncFile(versions)

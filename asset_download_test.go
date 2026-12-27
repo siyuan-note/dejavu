@@ -335,6 +335,128 @@ func TestAssetDownloadsBatchSaveFailureCanRetry(t *testing.T) {
 	}
 }
 
+func TestAssetDownloadsChangesDuringUpload(t *testing.T) {
+	for _, scenario := range []string{"remove", "appear"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := t.TempDir()
+			remote := filepath.Join(root, "cloud")
+			writer := newAssetTestRepo(t, root, remote, "writer", false)
+			reader := newAssetTestRepo(t, root, remote, "reader", true)
+			const p = "/assets/late.txt"
+			writeAssetTestFile(t, writer, p, "cloud", 10)
+			syncAssetTestRepo(t, writer)
+			syncAssetTestRepo(t, reader)
+			if scenario == "remove" {
+				if _, err := reader.EnsureAsset(p, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			indexSyncUploadFile(t, reader, "/other.txt", "publish this", 12)
+			// 纯上传不阻塞编辑，索引后发生的本地变更应在下次索引中识别。
+			if scenario == "remove" {
+				if err := os.Remove(reader.absPath(p)); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				writeAssetTestFile(t, reader, p, "local", 14)
+			}
+			if _, _, err := reader.Sync(nil); err != nil {
+				t.Fatal(err)
+			}
+			pending, err := reader.DeferredAssets()
+			if err != nil || (len(pending) == 0) != (scenario == "remove") {
+				t.Fatalf("late local change misclassified: %v %v", pending, err)
+			}
+			syncAssetTestRepo(t, reader)
+			syncAssetTestRepo(t, writer)
+			requireSyncText(t, writer, "/other.txt", "publish this")
+			if scenario == "remove" {
+				if _, err = os.Stat(writer.absPath(p)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("deleted file was resurrected: %v", err)
+				}
+			} else {
+				requireSyncText(t, writer, p, "local")
+			}
+		})
+	}
+}
+
+func TestAssetDownloadsImportedCopies(t *testing.T) {
+	for _, scenario := range []string{"same", "different-time", "late", "previous-import", "different-content"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := t.TempDir()
+			remote := filepath.Join(root, "cloud")
+			writer := newAssetTestRepo(t, root, remote, "writer", false)
+			reader := newAssetTestRepo(t, root, remote, "reader", true)
+			const p = "/assets/physical.txt"
+			writeAssetTestFile(t, writer, p, "same original", 10)
+			syncAssetTestRepo(t, writer)
+			syncAssetTestRepo(t, reader)
+			expected := assetTestFile(t, reader, p)
+			if _, err := reader.store.Stat(expected.Chunks[0]); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected undownloaded chunk: %v", err)
+			}
+			reader.cloud = nil
+			filter := reader.pathFilter
+			want := "same original"
+			switch scenario {
+			case "late":
+				// 目录已经枚举完，不能根据索引结束时的文件状态追认新文件。
+				want = "other version"
+				reader.pathFilter = func(info os.FileInfo, abs string) (bool, error) {
+					if info.Name() == "seed.txt" {
+						writeAssetTestFile(t, reader, p, want, 10)
+					}
+					return filter(info, abs)
+				}
+			case "previous-import", "different-content":
+				// 旧版已经移除了延期记录，必须验证完整内容才能从本地恢复分块。
+				delete(reader.assetDownloads.state.Deferred, p)
+				if err := reader.saveAssetState(); err != nil {
+					t.Fatal(err)
+				}
+				if scenario == "different-content" {
+					writeAssetTestFile(t, reader, p, "other version", 10)
+					if _, err := reader.Index("check", true, nil); !errors.Is(err, ErrMissingSnapshotChunk) {
+						t.Fatalf("different content accepted: %v", err)
+					}
+					requireSyncText(t, reader, p, "other version")
+					return
+				}
+				writeAssetTestFile(t, reader, p, want, 10)
+			case "different-time":
+				writeAssetTestFile(t, reader, p, want, 20)
+			default:
+				writeAssetTestFile(t, reader, p, want, 10)
+			}
+			for attempt := range 2 {
+				if _, err := reader.Index("import", true, map[string]interface{}{CtxAssetDownloadsAllowed: false}); err != nil {
+					t.Fatalf("index %d: %v", attempt, err)
+				}
+				reader.pathFilter = filter
+				pending, err := reader.DeferredAssets()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if scenario == "late" && attempt == 0 {
+					if len(pending) != 1 {
+						t.Fatal("dropped an asset before scanning its physical copy")
+					}
+					continue
+				}
+				if len(pending) != 0 {
+					t.Fatal("imported asset still marked as deferred")
+				}
+				file := assetTestFile(t, reader, p)
+				data, err := reader.OpenFile(file)
+				if err != nil || string(data) != want || scenario != "late" && file.ID != expected.ID {
+					t.Fatalf("wrong local version after import: %v content=%q err=%v", file, data, err)
+				}
+			}
+		})
+	}
+}
+
 func TestAssetDownloadsConcurrentHydrationAndLocalWrite(t *testing.T) {
 	base := t.TempDir()
 	remote := filepath.Join(base, "cloud")

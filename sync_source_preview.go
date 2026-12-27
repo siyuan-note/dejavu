@@ -1,6 +1,10 @@
 package dejavu
 
-import "github.com/siyuan-note/dejavu/entity"
+import (
+	"os"
+
+	"github.com/siyuan-note/dejavu/entity"
+)
 
 type SyncSourcePreview struct {
 	LocalID                                              string
@@ -43,22 +47,30 @@ func (repo *Repo) PreviewSyncSource(remote *entity.Index, context map[string]int
 		}
 	}
 	upserts, removes := repo.diffUpsertRemove(remoteFiles, localFiles)
+	ret.RemoveFiles = len(removes)
+	if len(upserts) > 0 || len(removes) > 0 {
+		matcher, matcherErr := repo.cloudAssetIgnoreMatcher(remoteFiles, context)
+		if matcherErr != nil {
+			return ret, matcherErr
+		}
+		upserts = repo.filterIgnoredUpserts(upserts, matcher)
+		for _, f := range removes {
+			if f.Path != repo.ignoreRulePath && matcher.MatchesPath(f.Path) {
+				ret.RemoveFiles--
+			}
+		}
+	}
 	for _, f := range upserts {
 		if localPaths[f.Path] {
 			ret.OverwriteFiles++
 		}
 	}
-	ret.RemoveFiles = len(removes)
-	if len(removes) > 0 {
-		matcher, matcherErr := repo.cloudAssetIgnoreMatcher(remoteFiles, context)
-		if matcherErr != nil {
-			return ret, matcherErr
-		}
-		for _, f := range removes {
-			if matcher.MatchesPath(f.Path) {
-				ret.RemoveFiles--
-			}
-		}
+	if err = repo.visitReincludedFiles(localFiles, &MergeResult{Upserts: upserts, Removes: removes}, context,
+		func(*entity.File, os.FileInfo) error {
+			ret.OverwriteFiles++
+			return nil
+		}); err != nil {
+		return ret, err
 	}
 	return
 }

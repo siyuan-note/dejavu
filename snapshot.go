@@ -48,9 +48,8 @@ func (repo *Repo) CheckSnapshot() (bool, error) {
 	// 正式索引会先物化被忽略的资源，再停止跟踪；预检查仅排除这些逻辑资源。
 	matcher := repo.ignoreMatcher()
 	if repo.assetDownloads != nil {
-		physical := filesByPath(files)
 		for p, file := range repo.assetDownloads.state.Deferred {
-			if physical[p] == nil && !matcher.MatchesPath(p) {
+			if _, onDisk := stamps[p]; !onDisk && !matcher.MatchesPath(p) {
 				files = append(files, file)
 			}
 		}

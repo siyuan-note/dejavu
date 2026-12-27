@@ -120,6 +120,14 @@ func (repo *Repo) loadFileState(indexID string) error {
 			logging.LogInfof("rebuild local file observations")
 		}
 	}
+	// 全量同步中断后，持久化的观察记录仍属于写入前的版本。大小和修改时间都可能与新内容完全一致。
+	if len(state.Files) != 0 {
+		if err = repo.store.visitSyncCheckout("", func(file *entity.File, _ bool) {
+			delete(state.Files, file.Path)
+		}); err != nil {
+			return err
+		}
+	}
 	repo.fileStateMu.Lock()
 	repo.fileState = state
 	repo.fileStateMu.Unlock()
@@ -264,7 +272,8 @@ func (repo *Repo) diffLocalFiles(files, previous []*entity.File, stamps map[stri
 			}
 			continue
 		}
-		if !fullCheck && repo.observedFile(old, stamp) {
+		// 忽略规则决定整个快照的文件范围。外部替换可能保留原有时间及大小，必须核对规则正文。
+		if !fullCheck && (file.Path != repo.ignoreRulePath || file.Size == 0) && repo.observedFile(old, stamp) {
 			files[i] = old
 			continue
 		}

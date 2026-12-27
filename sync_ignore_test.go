@@ -1,0 +1,262 @@
+package dejavu
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/siyuan-note/dejavu/entity"
+)
+
+func TestIndexRechecksSameStampIgnoreRule(t *testing.T) {
+	root := t.TempDir()
+	repo := newAssetTestRepo(t, root, filepath.Join(root, "cloud"), "writer", false)
+	const rule = "/.siyuan/syncignore"
+	for _, ignored := range []string{"/one.txt", "/two.txt"} {
+		repo.IgnoreLines = []string{ignored}
+		writeAssetTestFile(t, repo, rule, ignored, 10)
+		changed, err := repo.CheckSnapshot()
+		if err != nil || !changed {
+			t.Fatalf("missed ignore rule change: %t %v", changed, err)
+		}
+		if _, err = repo.Index("changed ignore rule", false, nil); err != nil {
+			t.Fatal(err)
+		}
+		body, err := repo.OpenFile(assetTestFile(t, repo, rule))
+		if err != nil || string(body) != ignored {
+			t.Fatalf("snapshot stored %q, expected %q: %v", body, ignored, err)
+		}
+		if changed, err = repo.CheckSnapshot(); err != nil || changed {
+			t.Fatalf("unchanged ignore rule: %t %v", changed, err)
+		}
+	}
+}
+
+func TestSyncNewIgnoreAndRemoteAddition(t *testing.T) {
+	for _, scenario := range []string{"local", "absent", "matching", "local-on-demand", "absent-on-demand", "matching-on-demand"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := t.TempDir()
+			remote := filepath.Join(root, "cloud")
+			writer := newAssetTestRepo(t, root, remote, "writer", false)
+			reader := newAssetTestRepo(t, root, remote, "reader", strings.HasSuffix(scenario, "-on-demand"))
+			const p = "/assets/hidden.txt"
+			const rule = "/.siyuan/syncignore"
+			writeAssetTestFile(t, writer, rule, "/unused.txt", 2)
+			syncAssetTestRepo(t, writer)
+			syncAssetTestRepo(t, reader)
+			writeAssetTestFile(t, writer, p, "from cloud", 3)
+			syncAssetTestRepo(t, writer)
+			local := strings.HasPrefix(scenario, "local")
+			matching := strings.HasPrefix(scenario, "matching")
+			if local {
+				writeAssetTestFile(t, reader, p, "from local", 4)
+			} else if matching {
+				writeAssetTestFile(t, reader, p, "from cloud", 4)
+			}
+			writeAssetTestFile(t, reader, rule, p, 5)
+			reader.IgnoreLines = []string{p}
+			if _, err := reader.Index("ignore shared file", true, nil); err != nil {
+				t.Fatal(err)
+			}
+			result, _, err := reader.Sync(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if local {
+				requireSyncText(t, reader, p, "from local")
+			} else if matching {
+				requireSyncText(t, reader, p, "from cloud")
+			} else if _, err = os.Stat(reader.absPath(p)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("ignored path unexpectedly installed: %v", err)
+			}
+			if !matching {
+				requireLegacyHistory(t, reader, result, p, "from cloud")
+			} else if result.ConflictCount() != 0 || len(result.HistoryPaths) != 0 {
+				t.Fatalf("matching copy produced a conflict: %+v", result)
+			}
+			head, err := reader.Latest()
+			if err != nil {
+				t.Fatal(err)
+			}
+			files, err := reader.GetFiles(head)
+			if err != nil || filesByPath(files)[p] != nil {
+				t.Fatalf("ignored file in merged snapshot: %v %v", files, err)
+			}
+			if next, err := reader.Index("verify", true, nil); err != nil || next.ID != head.ID {
+				t.Fatalf("second index changed or failed: %v %v", next, err)
+			}
+			_, traffic, err := reader.Sync(nil)
+			if err != nil || traffic.APIPut != 0 {
+				t.Fatalf("second sync uploaded: %v %v", traffic, err)
+			}
+			syncAssetTestRepo(t, writer)
+			requireSyncText(t, writer, p, "from cloud")
+			requireSyncText(t, writer, rule, p)
+		})
+	}
+}
+
+func TestSyncLegacyRepublishedIgnoredFile(t *testing.T) {
+	for _, scenario := range []string{"unchanged", "adopt", "manual", "manual-on-demand"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := t.TempDir()
+			remote := filepath.Join(root, "cloud")
+			writer := newAssetTestRepo(t, root, remote, "writer", false)
+			reader := newAssetTestRepo(t, root, remote, "reader", strings.HasSuffix(scenario, "-on-demand"))
+			const rule = "/.siyuan/syncignore"
+			const p = "/assets/ignored.txt"
+			overwrites := 1
+			if scenario == "unchanged" {
+				writeAssetTestFile(t, writer, rule, p, 2)
+				writer.IgnoreLines, reader.IgnoreLines = []string{p}, []string{p}
+				overwrites = 0
+			} else {
+				writeAssetTestFile(t, writer, rule, "/other.txt", 2)
+				writeAssetTestFile(t, writer, p, "first", 2)
+			}
+			syncAssetTestRepo(t, writer)
+			syncAssetTestRepo(t, reader)
+			if _, err := reader.EnsureAsset(p, nil); err != nil {
+				t.Fatal(err)
+			}
+			writeAssetTestFile(t, reader, p, "local", 3)
+			if _, err := reader.Index("local", true, nil); err != nil {
+				t.Fatal(err)
+			}
+			// 模拟 3.9.0 的合并结果，快照含有已被自身规则排除的文件。
+			writer.IgnoreLines = nil
+			writeAssetTestFile(t, writer, rule, p, 4)
+			writeAssetTestFile(t, writer, p, "cloud", 4)
+			indexSyncUploadFile(t, writer, "/added.txt", "new", 4)
+			if _, err := writer.SyncUpload(nil); err != nil {
+				t.Fatal(err)
+			}
+			head, err := reader.GetCloudLatest(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if preview, err := reader.PreviewSyncSource(head, nil); err != nil || preview.OverwriteFiles != overwrites || preview.RemoveFiles != 0 {
+				t.Fatalf("unexpected preview: %+v %v", preview, err)
+			}
+			if strings.HasPrefix(scenario, "manual") {
+				if _, _, err = reader.SyncDownload(nil); err != nil {
+					t.Fatal(err)
+				}
+				reader.IgnoreLines = []string{p}
+				before, err := reader.Latest()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if merged, _, err := reader.SyncDownload(nil); err != nil || merged.DataChanged() {
+					t.Fatalf("repeated download changed files: %+v %v", merged, err)
+				}
+				if next, err := reader.Latest(); err != nil || before.ID != next.ID {
+					t.Fatalf("repeated download changed snapshot: %v %v", next, err)
+				}
+			}
+			result, _, err := reader.Sync(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireSyncText(t, reader, p, "local")
+			requireSyncText(t, reader, "/added.txt", "new")
+			requireLegacyHistory(t, reader, result, p, "cloud")
+			reader.IgnoreLines = []string{p}
+			if _, err = reader.Index("verify", true, nil); err != nil {
+				t.Fatal(err)
+			}
+			if result, traffic, err := reader.Sync(nil); err != nil || result.DataChanged() || traffic.APIPut != 0 {
+				t.Fatalf("stale version reappeared: %v %v %v", result, traffic, err)
+			}
+		})
+	}
+}
+
+func TestSyncReincludedFiles(t *testing.T) {
+	for _, scenario := range []string{"offline", "different", "different-on-demand", "manual", "manual-on-demand", "matching", "edited", "edited-on-demand"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := t.TempDir()
+			remote := filepath.Join(root, "cloud")
+			writer := newAssetTestRepo(t, root, remote, "writer", false)
+			reader := newAssetTestRepo(t, root, remote, "reader", strings.HasSuffix(scenario, "-on-demand"))
+			const rule = "/.siyuan/syncignore"
+			const shared = "/assets/shared.txt"
+			writeAssetTestFile(t, writer, rule, shared, 2)
+			writer.IgnoreLines = []string{shared}
+			syncAssetTestRepo(t, writer)
+			syncAssetTestRepo(t, reader)
+			reader.IgnoreLines = []string{shared}
+
+			different := scenario != "matching" && scenario != "offline"
+			if scenario == "offline" {
+				writeAssetTestFile(t, reader, "/offline.txt", "local document", 3)
+			} else if different {
+				writeAssetTestFile(t, reader, shared, "local", 3)
+			} else {
+				writeAssetTestFile(t, reader, shared, "cloud", 3)
+			}
+			writeAssetTestFile(t, writer, rule, "/other.txt", 4)
+			writer.IgnoreLines = []string{"/other.txt"}
+			writeAssetTestFile(t, writer, shared, "cloud", 5)
+			syncAssetTestRepo(t, writer)
+			if _, err := reader.Index("local files", true, nil); err != nil {
+				t.Fatal(err)
+			}
+			head, err := reader.GetCloudLatest(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			preview, err := reader.PreviewSyncSource(head, nil)
+			wantOverwrites := 1 // 忽略规则本身
+			if different {
+				wantOverwrites++
+				requireSyncText(t, reader, shared, "local")
+			}
+			if err != nil || preview.OverwriteFiles != wantOverwrites {
+				t.Fatalf("unexpected preview: %+v %v", preview, err)
+			}
+			syncOp := reader.Sync
+			if strings.HasPrefix(scenario, "manual") {
+				syncOp = reader.SyncDownload
+			}
+			if strings.HasPrefix(scenario, "edited") {
+				// 归档后到实际替换前仍可能有其他进程写入，保留用户最后一次修改。
+				reader.SetCheckoutHooks(CheckoutHooks{Before: func(files []*entity.File) error {
+					for _, file := range files {
+						if file.Path == shared {
+							writeAssetTestFile(t, reader, shared, "last edit", 6)
+						}
+					}
+					return nil
+				}})
+				if _, _, err = syncOp(nil); !errors.Is(err, ErrIndexFileChanged) {
+					t.Fatalf("overwrote concurrent edit: %v", err)
+				}
+				requireSyncText(t, reader, shared, "last edit")
+				return
+			}
+			result, _, err := syncOp(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireSyncText(t, reader, shared, "cloud")
+			if different {
+				requireLegacyHistory(t, reader, result, shared, "local")
+			} else if result.ConflictCount() != 0 {
+				t.Fatalf("unexpected conflict: %+v", result)
+			}
+			if scenario == "offline" {
+				// 同时合并无关的本地改动时，不能按旧规则重新索引并将刚收到的文件从云端删除。
+				fresh := newAssetTestRepo(t, root, remote, "fresh", false)
+				syncAssetTestRepo(t, fresh)
+				requireSyncText(t, fresh, "/offline.txt", "local document")
+				requireSyncText(t, fresh, shared, "cloud")
+			}
+			reader.IgnoreLines = []string{"/other.txt"}
+			syncAssetTestRepo(t, reader)
+			requireSyncText(t, reader, shared, "cloud")
+		})
+	}
+}

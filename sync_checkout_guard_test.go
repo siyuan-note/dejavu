@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/siyuan-note/dejavu/cloud"
+	"github.com/siyuan-note/dejavu/entity"
 )
 
 type checkoutGuardCloud struct {
@@ -121,6 +122,154 @@ func TestSyncCheckoutGuardPreservesChangedDeletionSource(t *testing.T) {
 	}
 	if data, _ := os.ReadFile(target.absPath("/remove.txt")); string(data) != "unsynced local edit" {
 		t.Fatalf("lost local deletion source: %s", data)
+	}
+}
+
+func TestSyncCheckoutInterruptedAfterWriting(t *testing.T) {
+	for _, scenario := range []string{"automatic", "manual", "remove", "edit-after-cancel"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := t.TempDir()
+			remote := filepath.Join(root, "cloud")
+			writer := newAssetTestRepo(t, root, remote, "writer", false)
+			reopen := func() *Repo {
+				repo := newAssetTestRepo(t, root, remote, "reader", false)
+				if err := repo.ConfigureSyncSource("same-repository"); err != nil {
+					t.Fatal(err)
+				}
+				return repo
+			}
+			reader := reopen()
+			paths := []string{"/a.txt", "/b.txt"}
+			for _, p := range paths {
+				writeAssetTestFile(t, writer, p, "base", 2)
+			}
+			syncAssetTestRepo(t, writer)
+			syncAssetTestRepo(t, reader)
+			base := requireSyncBaseline(t, reader)
+			for _, p := range paths {
+				if scenario == "remove" {
+					if err := os.Remove(writer.absPath(p)); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					writeAssetTestFile(t, writer, p, "downloaded", 3)
+				}
+			}
+			syncAssetTestRepo(t, writer)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var applied string
+			var first *entity.File
+			stop := func(file *entity.File) {
+				applied, first = file.Path, file
+				cancel()
+			}
+			reader.SetCheckoutHooks(CheckoutHooks{Context: ctx, Committed: stop, Removed: stop})
+			syncOp := reader.Sync
+			if scenario == "manual" {
+				syncOp = reader.SyncDownload
+			}
+			if _, _, err := syncOp(nil); !errors.Is(err, context.Canceled) || applied == "" {
+				t.Fatalf("expected cancellation after first change, path=%q err=%v", applied, err)
+			}
+			if after := requireSyncBaseline(t, reader); after.ID != base.ID {
+				t.Fatalf("interruption advanced baseline: %s", after.ID)
+			}
+			want := "newer"
+			if scenario == "edit-after-cancel" {
+				// 中断后、下次索引前的本地清理仍需保留已应用的版本。
+				if _, err := reader.Purge(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := reader.store.Stat(first.ID); err != nil {
+					t.Errorf("purge removed the applied version: %v", err)
+				}
+				if _, err := reader.store.Stat(first.Chunks[0]); err != nil {
+					t.Errorf("purge removed an applied chunk: %v", err)
+				}
+				// 用户将刚下载的新版改回原文，这仍是需要上传的本地变更。
+				want = "base"
+				writeAssetTestFile(t, reader, applied, want, 4)
+			} else {
+				writeAssetTestFile(t, writer, applied, want, 4)
+				syncAssetTestRepo(t, writer)
+			}
+			reader = reopen()
+			if other, err := reader.interruptedCheckout("unrelated"); err != nil || len(other) != 0 {
+				t.Fatalf("unrelated baseline used partial changes: %v %v", other, err)
+			}
+			merged, traffic, err := reader.Sync(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if merged.ConflictCount() != 0 || scenario != "edit-after-cancel" && traffic.APIPut != 0 {
+				t.Fatalf("unexpected conflict or republish: conflicts=%d puts=%d", merged.ConflictCount(), traffic.APIPut)
+			}
+			if _, err = os.Stat(reader.checkoutLogPath()); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("interruption log survived successful retry: %v", err)
+			}
+			requireSyncText(t, reader, applied, want)
+			syncAssetTestRepo(t, writer)
+			requireSyncText(t, writer, applied, want)
+		})
+	}
+}
+
+func TestSyncCheckoutSameStamp(t *testing.T) {
+	for _, scenario := range []string{"merge", "manual", "interrupted"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := t.TempDir()
+			remote := filepath.Join(root, "cloud")
+			writer := newAssetTestRepo(t, root, remote, "writer", false)
+			reader := newAssetTestRepo(t, root, remote, "reader", false)
+			const p = "/same.txt"
+			if scenario != "manual" {
+				writeAssetTestFile(t, writer, p, "aaaa", 10)
+			}
+			syncAssetTestRepo(t, writer)
+			syncAssetTestRepo(t, reader)
+			writeAssetTestFile(t, writer, p, "bbbb", 11)
+			syncAssetTestRepo(t, writer)
+			// 本地旧正文的实测大小和时间与即将下载的文件一致，落盘后不能复用原内容缓存。
+			writeAssetTestFile(t, reader, p, "aaaa", 11)
+			if scenario == "merge" {
+				writeAssetTestFile(t, reader, "/local.txt", "local", 12)
+			}
+			if _, err := reader.Index("before checkout", true, nil); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			hooks := CheckoutHooks{Context: ctx, Apply: func() error { return nil }}
+			if scenario == "interrupted" {
+				hooks.Committed = func(*entity.File) { cancel() }
+			}
+			reader.SetCheckoutHooks(hooks)
+			syncOp := reader.Sync
+			if scenario == "manual" {
+				syncOp = reader.SyncDownload
+			}
+			_, _, err := syncOp(nil)
+			if scenario == "interrupted" {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("expected interruption, got %v", err)
+				}
+				reader = newAssetTestRepo(t, root, remote, "reader", false)
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			requireSyncText(t, reader, p, "bbbb")
+			data, err := reader.OpenFile(assetTestFile(t, reader, p))
+			if err != nil || string(data) != "bbbb" {
+				t.Fatalf("stale snapshot after checkout: %q %v", data, err)
+			}
+			syncAssetTestRepo(t, reader)
+			syncAssetTestRepo(t, writer)
+			requireSyncText(t, writer, p, "bbbb")
+			if scenario == "merge" {
+				requireSyncText(t, writer, "/local.txt", "local")
+			}
+		})
 	}
 }
 

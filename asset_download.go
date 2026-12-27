@@ -782,35 +782,131 @@ func (repo *Repo) shouldDeferAsset(file *entity.File) bool {
 	return errors.Is(err, os.ErrNotExist)
 }
 
-// appendDeferredAssets 将未下载版本加入逻辑扫描，实际存在的文件继续按本地变更索引。
-func (repo *Repo) appendDeferredAssets(files []*entity.File) ([]*entity.File, error) {
-	if repo.assetDownloads == nil {
-		return files, nil
+// 为兼容旧客户端而调高发布时间或替换旧 ID 后，未下载资源也必须跟随同一内容的新版本。
+// 最新快照和延期清单分别落盘，索引时再次核对以恢复中途退出或旧版本留下的时间差。
+func (repo *Repo) alignDeferredVersions(files []*entity.File) error {
+	if repo.assetDownloads == nil || len(repo.assetDownloads.state.Deferred) == 0 {
+		return nil
 	}
-	physical := filesByPath(files)
-	for p, f := range repo.assetDownloads.state.Deferred {
-		if physical[p] == nil {
-			files = append(files, f)
+	state := &repo.assetDownloads.state
+	var next map[string]*entity.File
+	for _, file := range files {
+		old := state.Deferred[file.Path]
+		if old == nil || old.ID == file.ID || file.Updated < old.Updated || !equalFileContent(old, file) || file.ID != file.ContentID() {
+			continue
 		}
+		stored, err := repo.store.readFile(file.ID)
+		if err != nil {
+			return err
+		}
+		if !sameAssetVersion(stored, file) {
+			return fmt.Errorf("%w: deferred file mismatch [%s]", ErrAssetDownloadState, file.Path)
+		}
+		if next == nil {
+			next = maps.Clone(state.Deferred)
+		}
+		next[file.Path] = file
 	}
-	return files, nil
+	if next == nil {
+		return nil
+	}
+	previous := state.Deferred
+	state.Deferred = next
+	if err := repo.saveAssetState(); err != nil {
+		state.Deferred = previous
+		return err
+	}
+	return nil
 }
 
-func (repo *Repo) promoteIndexedAssets() error {
-	if repo.assetDownloads == nil {
+// appendDeferredAssets 将未下载版本加入逻辑扫描，实际存在的文件继续按本地变更索引。
+func (repo *Repo) appendDeferredAssets(files []*entity.File, stamps map[string]fileStamp) []*entity.File {
+	if repo.assetDownloads != nil {
+		for p, f := range repo.assetDownloads.state.Deferred {
+			if _, onDisk := stamps[p]; !onDisk {
+				files = append(files, f)
+			}
+		}
+	}
+	return files
+}
+
+// 本地导入的副本可能与未下载的逻辑版本完全相同，普通索引会沿用旧文件记录。
+// 清除延期标记前需要将缺少的分块从磁盘补入仓库，仍沿用原有版本及时间。
+func (repo *Repo) storeLocalAssetChunks(file *entity.File, stamp fileStamp, context map[string]interface{}) error {
+	missing, err := repo.localNotFoundChunks(file.Chunks)
+	if err != nil || len(missing) == 0 {
+		return err
+	}
+	// 完整索引是派生缓存，恢复分块前需要核对实际保存的文件记录。
+	stored, err := repo.store.readFile(file.ID)
+	if err != nil {
+		return err
+	}
+	if !sameAssetVersion(stored, file) {
+		return ErrInconsistentIndexedFile
+	}
+	if !repo.deferredVersion(file) {
+		matched, matchErr := repo.matchesObservedContent(file, stamp)
+		if matchErr != nil {
+			return matchErr
+		}
+		if !matched {
+			return ErrMissingSnapshotChunk
+		}
+	}
+	local := entity.NewFile(file.Path, file.Size, file.Updated)
+	if err = repo.putFileChunks(local, stamp, context, 1, 1); err != nil {
+		return err
+	}
+	if !equalFileContent(local, file) {
+		return fmt.Errorf("%w: local resource changed: %s", ErrIndexFileChanged, file.Path)
+	}
+	repo.rememberFile(file, stamp)
+	return nil
+}
+
+// 旧版索引可能已将外部复制的相同资源移出延期清单，却没有保存其分块。
+// 仅在完整检查发现缺块时尝试恢复，并由调用方再次检查整个快照。
+func (repo *Repo) recoverLocalAssetChunks(files []*entity.File, stamps map[string]fileStamp, context map[string]interface{}) error {
+	for _, file := range files {
+		if err := repo.checkoutCanceled(); err != nil {
+			return err
+		}
+		stamp, ok := stamps[file.Path]
+		if !ok || stamp.Size != file.Size || !isStoredAssetDownloadPath(file.Path) || repo.deferredVersion(file) {
+			continue
+		}
+		if err := repo.storeLocalAssetChunks(file, stamp, context); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (repo *Repo) promoteIndexedAssets(files []*entity.File, stamps map[string]fileStamp, context map[string]interface{}) error {
+	if repo.assetDownloads == nil || len(repo.assetDownloads.state.Deferred) == 0 {
 		return nil
 	}
 	removed := map[string]*entity.File{}
 	for p, f := range repo.assetDownloads.state.Deferred {
-		if _, err := os.Stat(repo.absPath(p)); err == nil {
+		// 只提升本轮实际扫描的文件。扫描后才出现的文件留给下一轮，避免提前失去延期记录。
+		if _, ok := stamps[p]; ok {
 			removed[p] = f
-			delete(repo.assetDownloads.state.Deferred, p)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return err
 		}
 	}
 	if len(removed) == 0 {
 		return nil
+	}
+	for _, file := range files {
+		if original := removed[file.Path]; original != nil && sameAssetVersion(file, original) {
+			if err := repo.storeLocalAssetChunks(file, stamps[file.Path], context); err != nil {
+				return err
+			}
+		}
+	}
+	for p := range removed {
+		delete(repo.assetDownloads.state.Deferred, p)
 	}
 	if err := repo.saveAssetState(); err != nil {
 		for p, f := range removed {
@@ -924,7 +1020,7 @@ func (repo *Repo) finishAssetSync(merge *MergeResult, localChanged, publish bool
 		return err
 	}
 	logical := appliedSyncFiles(files, merge)
-	before := filesByPath(files)
+	before := merge.beforeCheckout(files)
 	for p := range ignoredAssets {
 		delete(logical, p)
 		localChanged = true
@@ -939,18 +1035,28 @@ func (repo *Repo) finishAssetSync(merge *MergeResult, localChanged, publish bool
 	}
 	if len(traffic.legacyTimes) == 0 {
 		target = reuseCloudFileVersions(target, cloudLatest, cloudFileVersions)
+	} else if target.ID != cloudLatest.ID {
+		cloudFileVersions = nil
 	}
 	pending := &assetApply{Source: repo.syncSource, Index: target, Base: cloudLatest,
 		Deferred: map[string]*entity.File{}, Before: map[string]*entity.File{}}
-	for p, f := range logical {
-		if repo.shouldDeferAsset(f) || (repo.deferredVersion(f) && !repo.assetDownloads.onDemand) {
-			if cloudFile := cloudFileVersions[f.ID]; cloudFile != nil {
-				f = cloudFile
-			}
-			pending.Deferred[p] = f
+	// 只对本轮接收的文件判断是否延期。其余资源沿用索引时的状态，避免把后台传输期间的删除
+	// 当成未下载，或把刚出现、尚未索引的本地副本当成已下载。
+	deferFile := func(f *entity.File) {
+		if cloudFile := cloudFileVersions[f.ID]; cloudFile != nil {
+			f = cloudFile
+		}
+		pending.Deferred[f.Path] = f
+	}
+	for p, previous := range repo.assetDownloads.state.Deferred {
+		if sameAssetVersion(previous, logical[p]) {
+			deferFile(previous)
 		}
 	}
 	for _, f := range merge.Upserts {
+		if logical[f.Path] != nil && repo.shouldDeferAsset(f) {
+			deferFile(f)
+		}
 		if pending.Deferred[f.Path] != nil {
 			continue
 		}

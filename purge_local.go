@@ -174,6 +174,15 @@ func (store *Store) markPurgeObjects(ctx context.Context, refs []string, latest 
 		checks:         map[string]bool{},
 		requiredChunks: map[string]bool{},
 	}
+	// 全量下载中断后，已写入工作区的版本可能尚未进入任何本地快照。重试合并仍要核对这些文件。
+	if err := store.visitSyncCheckout("", func(file *entity.File, _ bool) {
+		plan.objects[file.ID] = true
+		for _, id := range file.Chunks {
+			plan.objects[id] = true
+		}
+	}); err != nil {
+		return nil, err
+	}
 	var packed bytes.Buffer
 	files := map[string]*entity.File{}
 	seen := map[string]bool{}

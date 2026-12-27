@@ -219,6 +219,52 @@ func TestSyncLegacyS3MillisecondPrecision(t *testing.T) {
 	}
 }
 
+func TestSyncLegacyS3DeferredManual(t *testing.T) {
+	backend := &syncUploadS3{objects: map[string][]byte{}, puts: map[string]int{}}
+	server := httptest.NewServer(backend)
+	defer server.Close()
+	root := t.TempDir()
+	writer := newSyncUploadS3Repo(t, root, "writer", server, false)
+	reader := newSyncUploadS3Repo(t, root, "reader", server, true)
+	const p = "/assets/legacy.txt"
+	old := useLegacySyncUploadFile(t, writer, indexSyncUploadFile(t, writer, p, "same", 10))
+	if _, err := writer.SyncUpload(nil); err != nil {
+		t.Fatal(err)
+	}
+	syncAssetTestRepo(t, reader)
+	indexSyncUploadFile(t, reader, "/new.txt", "new", 12)
+	// 旧客户端写回内容相同、毫秒不同的记录。单向上传保留本地时间，只更换 ID。
+	remote := *old
+	remote.Updated += 123
+	head := *requireSyncBaseline(t, writer)
+	head.FileVersionsMAC, head.LegacyObjectsMAC = nil, nil
+	raw, err := json.Marshal(&head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, _ := objectKey(old.ID)
+	encoded := encodeS3LegacyFile(t, writer, &remote)
+	backend.mu.Lock()
+	backend.objects["repo/indexes/"+head.ID] = writer.store.compressEncoder.EncodeAll(raw, nil)
+	backend.objects["repo/"+key] = encoded
+	backend.mu.Unlock()
+	if _, err = reader.SyncUpload(nil); err != nil {
+		t.Fatal(err)
+	}
+	published := assetTestFile(t, reader, p)
+	deferred, err := reader.DeferredAssets()
+	if err != nil || published.ID != old.ContentID() || len(deferred) != 1 || !sameAssetVersion(deferred[0], published) {
+		t.Fatalf("deferred asset did not follow promoted ID: %v %v %v", err, deferred, published)
+	}
+	if _, err = reader.Index("check", true, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = reader.EnsureAsset(p, nil); err != nil {
+		t.Fatal(err)
+	}
+	requireSyncText(t, reader, p, "same")
+}
+
 func TestSyncLegacyS3RestoreMilliseconds(t *testing.T) {
 	b := &syncUploadS3{objects: map[string][]byte{}, puts: map[string]int{}}
 	server := httptest.NewServer(b)
