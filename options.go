@@ -66,7 +66,12 @@ func NewRepoWithOptions(options Options) (*Repo, error) {
 		repo.ignoreRulePath = "/" + rulePath
 	}
 	repo.pathFilter = func(info os.FileInfo, absPath string) (bool, error) {
-		if ignored, err := IgnorePath(info, absPath, repo.relPath(absPath), rulePath, options.HiddenDirectoryNames...); ignored || err != nil {
+		// 内置过滤只用相对路径判断隐藏目录是否包含规则文件。普通文件通过过滤后再由扫描阶段计算路径。
+		var rel string
+		if info != nil && info.IsDir() {
+			rel = repo.relPath(absPath)
+		}
+		if ignored, err := IgnorePath(info, absPath, rel, rulePath, options.HiddenDirectoryNames...); ignored || err != nil {
 			return ignored, err
 		}
 		if options.PathFilter != nil {

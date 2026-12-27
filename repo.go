@@ -62,6 +62,7 @@ type Repo struct {
 	DeviceOS         string   // 操作系统
 	IgnoreLines      []string // 忽略配置文件内容行，是用 .gitignore 语法
 	ignoreRulePath   string
+	ignoreCache      atomic.Pointer[compiledIgnoreRules]
 	pathFilter       func(os.FileInfo, string) (bool, error)
 	onCloudIndexList func(error)
 	checkoutHooks    CheckoutHooks
@@ -1621,8 +1622,21 @@ func (repo *Repo) builtInIgnore(info os.FileInfo, absPath string) (ignored bool,
 	return false, nil
 }
 
+type compiledIgnoreRules struct {
+	lines   []string
+	matcher *ignore.GitIgnore
+}
+
+// 同一次同步的扫描、删除核对和按需下载常使用相同规则。只保留当前仓库的最近一份，
+// 每次比较完整顺序及内容，调用方原地修改切片或重试时重新加载规则也会生效。
 func (repo *Repo) ignoreMatcher() *ignore.GitIgnore {
-	return ignore.CompileIgnoreLines(repo.IgnoreLines...)
+	if cached := repo.ignoreCache.Load(); cached != nil && slices.Equal(cached.lines, repo.IgnoreLines) {
+		return cached.matcher
+	}
+	lines := slices.Clone(repo.IgnoreLines)
+	matcher := ignore.CompileIgnoreLines(lines...)
+	repo.ignoreCache.Store(&compiledIgnoreRules{lines: lines, matcher: matcher})
+	return matcher
 }
 
 func (repo *Repo) absPath(relPath string) string {
