@@ -1,6 +1,7 @@
 package dejavu
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -216,7 +217,7 @@ func (repo *Repo) ConfigureAssetDownloads(onDemand bool, statePath, scope string
 			if len(state.Deferred) != 0 || state.Pending != nil || state.Recovery != nil {
 				return fmt.Errorf("%w: repository changed", ErrAssetDownloadState)
 			}
-			files, filesErr := repo.snapshotFiles()
+			files, filesErr := repo.snapshotFilesForScope(state.Scope)
 			if filesErr != nil {
 				return filesErr
 			}
@@ -404,6 +405,9 @@ func (repo *Repo) ClearAssetDownloadState() error {
 	if len(missing) != 0 {
 		return ErrAssetNotDownloaded
 	}
+	if err = repo.materializeHistoryAssets(); err != nil {
+		return err
+	}
 	assetStateFileMu.Lock()
 	defer assetStateFileMu.Unlock()
 	if err = os.Remove(repo.assetStateMarker()); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -417,11 +421,16 @@ func (repo *Repo) ClearAssetDownloadState() error {
 }
 
 func (repo *Repo) snapshotFiles() ([]*entity.File, error) {
-	entries, err := os.ReadDir(filepath.Join(repo.Path, "indexes"))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+	var scope string
+	if repo.assetDownloads != nil {
+		scope = repo.assetDownloads.state.Scope
 	}
-	if err != nil {
+	return repo.snapshotFilesForScope(scope)
+}
+
+func (repo *Repo) snapshotFilesForScope(scope string) ([]*entity.File, error) {
+	entries, err := os.ReadDir(filepath.Join(repo.Path, "indexes"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	seen := map[string]bool{}
@@ -446,7 +455,25 @@ func (repo *Repo) snapshotFiles() ([]*entity.File, error) {
 			ret = append(ret, file)
 		}
 	}
-	return ret, nil
+	if scope == "" {
+		return ret, nil
+	}
+	// 清理后旧快照可能已经不存在。切换来源前还要补齐仅由本来源的同步历史引用的版本。
+	err = repo.visitSyncHistoryAssets(context.Background(), false, func(_ string, state assetDownloadState) error {
+		if state.Scope != scope {
+			return nil
+		}
+		for _, file := range state.Deferred {
+			// 3.9.0 的文件 ID 可以对应不同正文，按含分块的版本去重。
+			id := file.ContentID()
+			if !seen[id] {
+				seen[id] = true
+				ret = append(ret, file)
+			}
+		}
+		return nil
+	})
+	return ret, err
 }
 
 func (repo *Repo) saveAssetState() error {

@@ -356,12 +356,17 @@ func (repo *Repo) saveSyncRemovedDirs(history string, local, cloud []*entity.Fil
 		return nil
 	}
 	// 未下载的附件只保存原来源和分块清单。整本恢复时按归档版本补齐，避免删除时批量下载。
+	var historyAssets map[string]*entity.File
 	for dir, files := range deferred {
 		if dirs[dir] {
 			state := &assetDownloadState{Version: 1, Scope: repo.assetDownloads.state.Scope, Deferred: files}
 			if err := repo.writeAssetState(SyncHistoryAssetsPath(filepath.Join(history, dir)), state); err != nil {
 				return err
 			}
+			if historyAssets == nil {
+				historyAssets = make(map[string]*entity.File, len(files))
+			}
+			maps.Copy(historyAssets, files)
 		}
 	}
 	// 删除目录可能同时清理目录外的共享记录。先保存变更前的版本，再把目录标记为可恢复。
@@ -371,6 +376,13 @@ func (repo *Repo) saveSyncRemovedDirs(history string, local, cloud []*entity.Fil
 				return err
 			}
 			break
+		}
+	}
+	if len(historyAssets) > 0 {
+		// 仓库只登记本机产生的延期归档。清理和切换来源时不扫描工作区全部历史。
+		state := &assetDownloadState{Version: 1, Scope: repo.assetDownloads.state.Scope, Deferred: historyAssets}
+		if err := repo.writeAssetState(syncHistoryRefPath(repo.Path, history), state); err != nil {
+			return err
 		}
 	}
 	data, err := json.Marshal(slices.Sorted(maps.Keys(dirs)))

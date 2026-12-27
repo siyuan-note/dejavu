@@ -76,10 +76,11 @@ func isCancelled(ctx context.Context) bool {
 }
 
 func (store *Store) Purge(ctx context.Context, retentionIndexIDs ...string) (ret *entity.PurgeStat, err error) {
-	return store.purge(ctx, retentionIndexIDs, nil, nil)
+	return store.purge(ctx, retentionIndexIDs, nil, nil, nil)
 }
 
-func (store *Store) purge(ctx context.Context, retentionIndexIDs []string, policy *indexRetention, deferred func(*entity.File) bool) (ret *entity.PurgeStat, err error) {
+func (store *Store) purge(ctx context.Context, retentionIndexIDs []string, policy *indexRetention, deferred func(*entity.File) bool,
+	retainHistory func(context.Context, map[string]bool) error) (ret *entity.PurgeStat, err error) {
 	objectsDir := filepath.Join(store.Path, "objects")
 	info, err := os.Stat(objectsDir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -151,6 +152,11 @@ func (store *Store) purge(ctx context.Context, retentionIndexIDs []string, polic
 	plan, err := store.markPurgeObjects(ctx, refs, latest, deferred, versions)
 	if err != nil || plan == nil {
 		return nil, err
+	}
+	if retainHistory != nil {
+		if err = retainHistory(ctx, plan.objects); err != nil || isCancelled(ctx) {
+			return nil, err
+		}
 	}
 	unused, err := plan.unreferencedObjects(ctx, objectsDir)
 	if err != nil || isCancelled(ctx) {

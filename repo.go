@@ -165,7 +165,9 @@ func (repo *Repo) Reset() (err error) {
 	if repo.assetDownloads != nil && len(repo.assetDownloads.state.Deferred) != 0 {
 		return ErrAssetNotDownloaded
 	}
-
+	if err = repo.materializeHistoryAssets(); err != nil {
+		return err
+	}
 	if err = os.RemoveAll(repo.Path); nil != err {
 		return
 	}
@@ -186,7 +188,7 @@ func (repo *Repo) purge(ctx stdcontext.Context, retentionIndexIDs []string, poli
 	if err = repo.checkAssetState(); err != nil {
 		return
 	}
-	return repo.store.purge(ctx, retentionIndexIDs, policy, repo.deferredVersion)
+	return repo.store.purge(ctx, retentionIndexIDs, policy, repo.deferredVersion, repo.retainSyncHistoryChunks)
 }
 
 var cloudProbeObject = regexp.MustCompile(`^\.s/siyuan-probe-[a-zA-Z0-9]{16}-probe$`)

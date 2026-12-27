@@ -32,6 +32,18 @@ func (repo *Repo) PurgeWithRetention(ctx context.Context, days, daily int) (*ent
 
 const dayMillis = int64(24 * time.Hour / time.Millisecond)
 
+// 各来源已经补齐的历史附件都可以离线恢复。只保护本地已有的分块，清理不触发下载。
+func (repo *Repo) retainSyncHistoryChunks(ctx context.Context, objects map[string]bool) error {
+	return repo.visitSyncHistoryAssets(ctx, true, func(_ string, state assetDownloadState) error {
+		for _, file := range state.Deferred {
+			for _, chunk := range file.Chunks {
+				objects[chunk] = true
+			}
+		}
+		return nil
+	})
+}
+
 type indexRetention struct {
 	days, daily int
 }

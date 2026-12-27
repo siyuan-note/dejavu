@@ -1,6 +1,7 @@
 package dejavu
 
 import (
+	"context"
 	"errors"
 	"maps"
 	"os"
@@ -14,9 +15,83 @@ import (
 	"github.com/siyuan-note/dejavu/util"
 )
 
+const syncHistoryAssetPrefix = ".sync-assets-"
+const syncHistoryRefs = "sync-history"
+
 // SyncHistoryAssetsPath 返回整目录历史对应的延期资源清单路径。清单与归档目录并列，不会复制回工作空间。
 func SyncHistoryAssetsPath(historyDir string) string {
-	return filepath.Join(filepath.Dir(historyDir), ".sync-assets-"+filepath.Base(historyDir))
+	return filepath.Join(filepath.Dir(historyDir), syncHistoryAssetPrefix+filepath.Base(historyDir))
+}
+
+func syncHistoryRefPath(repoPath, history string) string {
+	return filepath.Join(repoPath, syncHistoryRefs, filepath.Base(history))
+}
+
+// HasSyncHistoryAssets 检查当前目录或同批归档是否有延期附件，具体目录由恢复时的清单确定。
+func HasSyncHistoryAssets(repoPath, historyDir string) (bool, error) {
+	for _, name := range []string{SyncHistoryAssetsPath(historyDir), syncHistoryRefPath(repoPath, filepath.Dir(historyDir))} {
+		if _, err := os.Stat(name); err == nil {
+			return true, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+	}
+	return false, nil
+}
+
+func (repo *Repo) readSyncHistoryAssets(name, prefix string) (assetDownloadState, error) {
+	state, err := repo.readAssetState(name)
+	if err != nil {
+		return state, err
+	}
+	if state.Version != 1 || state.Scope == "" || len(state.Deferred) == 0 || state.Pending != nil || state.Recovery != nil {
+		return state, ErrAssetDownloadState
+	}
+	for p, file := range state.Deferred {
+		if !validAssetFile(file) || file.Path != p || !strings.HasPrefix(p, prefix) || !isStoredAssetDownloadPath(p) {
+			return state, ErrAssetDownloadState
+		}
+	}
+	return state, nil
+}
+
+func (repo *Repo) visitSyncHistoryAssets(ctx context.Context, prune bool, visit func(string, assetDownloadState) error) error {
+	dir := filepath.Join(repo.Path, syncHistoryRefs)
+	refs, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, ref := range refs {
+		if isCancelled(ctx) {
+			return nil
+		}
+		if _, err := time.Parse(syncHistoryTimeFormat+"-sync", ref.Name()); err != nil || !ref.Type().IsRegular() {
+			continue
+		}
+		history := filepath.Join(repo.HistoryPath, ref.Name())
+		if _, err = os.Stat(filepath.Join(history, SyncRemovedDirsFile)); errors.Is(err, os.ErrNotExist) {
+			// 历史已过期或归档未完成。查询不改动仓库，清理时才一并释放记录。
+			if prune {
+				if err = os.Remove(filepath.Join(dir, ref.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+			}
+			continue
+		} else if err != nil {
+			return err
+		}
+		state, readErr := repo.readSyncHistoryAssets(filepath.Join(dir, ref.Name()), "/")
+		if readErr != nil {
+			return readErr
+		}
+		if err = visit(history, state); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // RestoreSyncHistoryAssets 将同步历史中延期的资源补齐到调用方的恢复暂存目录，不修改工作空间和当前延期清单。
@@ -26,39 +101,83 @@ func (repo *Repo) RestoreSyncHistoryAssets(historyDir, staging string, context m
 	if err := repo.checkAssetState(); err != nil {
 		return err
 	}
-	state, err := repo.readAssetState(SyncHistoryAssetsPath(historyDir))
+	prefix := "/" + filepath.Base(historyDir) + "/"
+	manifest := SyncHistoryAssetsPath(historyDir)
+	state, err := repo.readSyncHistoryAssets(manifest, prefix)
 	if err != nil {
-		return err
-	}
-	if state.Version != 1 || state.Scope == "" || len(state.Deferred) == 0 || state.Pending != nil || state.Recovery != nil {
-		return ErrAssetDownloadState
+		// 单目录清单丢失时，仓库仍保有同批归档的版本。只恢复本目录，不带回同批的其他笔记本。
+		batch, readErr := repo.readSyncHistoryAssets(syncHistoryRefPath(repo.Path, filepath.Dir(historyDir)), "/")
+		if readErr != nil {
+			return err
+		}
+		maps.DeleteFunc(batch.Deferred, func(p string, _ *entity.File) bool { return !strings.HasPrefix(p, prefix) })
+		if len(batch.Deferred) == 0 {
+			if _, statErr := os.Stat(manifest); errors.Is(statErr, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		state = batch
 	}
 	if repo.assetDownloads == nil || repo.assetDownloads.state.Scope != state.Scope {
 		// 换源后仍可从本地仓库恢复已经补齐的历史版本，不向其他来源请求缺失分块。
 		context = map[string]interface{}{CtxAssetDownloadsAllowed: false}
 	}
-	prefix := "/" + filepath.Base(historyDir) + "/"
-	var files []*entity.File
-	for p, file := range state.Deferred {
-		if !validAssetFile(file) || file.Path != p || !strings.HasPrefix(p, prefix) || !isStoredAssetDownloadPath(p) {
-			return ErrAssetDownloadState
-		}
-		if err = repo.fetchMissingFileChunks(file, context); err != nil {
+	return repo.writeHistoryAssets(state, filepath.Dir(historyDir), staging, prefix, context)
+}
+
+// 重置仓库或更换密钥会使延期清单失效。先把已下载的附件还原到历史中，再撤销对仓库的依赖。
+// 所有附件写入成功后才移除清单。中途退出留下的完整文件可在下一轮复用。
+func (repo *Repo) materializeHistoryAssets() error {
+	return repo.visitSyncHistoryAssets(context.Background(), true, func(history string, state assetDownloadState) error {
+		if err := repo.writeHistoryAssets(state, history, history, "/", map[string]interface{}{CtxAssetDownloadsAllowed: false}); err != nil {
 			return err
 		}
+		dirs := map[string]bool{}
+		for p := range state.Deferred {
+			dirs[syncRootDir(p)] = true
+		}
+		for dir := range dirs {
+			err := os.Remove(SyncHistoryAssetsPath(filepath.Join(history, dir)))
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+		return os.Remove(syncHistoryRefPath(repo.Path, history))
+	})
+}
+
+func (repo *Repo) writeHistoryAssets(state assetDownloadState, history, staging, prefix string, context map[string]interface{}) error {
+	var files []*entity.File
+	for p, file := range state.Deferred {
 		relative := *file
 		relative.Path = p[len(prefix)-1:]
-		if _, statErr := os.Lstat(filepath.Join(staging, relative.Path)); !errors.Is(statErr, os.ErrNotExist) {
-			if statErr == nil {
+		dst := filepath.Join(staging, relative.Path)
+		if info, statErr := os.Lstat(dst); statErr == nil {
+			// 暂存目录内只接受已从本份历史复制且与归档版本一致的附件。
+			if !info.Mode().IsRegular() {
 				return os.ErrExist
 			}
+			if _, err := os.Stat(filepath.Join(history, p)); err != nil {
+				return os.ErrExist
+			}
+			if matches, err := repo.matchesFileAt(dst, file); err != nil {
+				return err
+			} else if !matches {
+				return os.ErrExist
+			}
+			continue
+		} else if !errors.Is(statErr, os.ErrNotExist) {
 			return statErr
+		}
+		if err := repo.fetchMissingFileChunks(file, context); err != nil {
+			return err
 		}
 		files = append(files, &relative)
 	}
 	for i := 0; i < len(files); {
 		n := syncCheckoutBatchSize(files[i:], nil)
-		if err = repo.checkoutBatch(files[i:i+n], staging, i+1, len(files), context); err != nil {
+		if err := repo.checkoutBatch(files[i:i+n], staging, i+1, len(files), context); err != nil {
 			return err
 		}
 		i += n

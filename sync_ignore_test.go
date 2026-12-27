@@ -1,6 +1,7 @@
 package dejavu
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -546,6 +547,11 @@ func TestSyncPartialDirectoryConfig(t *testing.T) {
 }
 
 func TestSyncRemovedDirectoryDeferredAssets(t *testing.T) {
+	t.Run("expire", func(t *testing.T) { testSyncRemovedDirectoryDeferredAssets(t, false) })
+	t.Run("reset", func(t *testing.T) { testSyncRemovedDirectoryDeferredAssets(t, true) })
+}
+
+func testSyncRemovedDirectoryDeferredAssets(t *testing.T, reset bool) {
 	root := t.TempDir()
 	remote := filepath.Join(root, "cloud")
 	writer := newAssetTestRepo(t, root, remote, "writer", false)
@@ -594,6 +600,20 @@ func TestSyncRemovedDirectoryDeferredAssets(t *testing.T) {
 	if err = reader.RestoreSyncHistoryAssets(history, staging, noDownload); !errors.Is(err, ErrAssetNotDownloaded) {
 		t.Fatalf("missing asset was not reported: %v", err)
 	}
+	id, _, err := reader.AssetDownloadChanges()
+	must(err)
+	must(reader.AcknowledgeAssetDownloadChanges(id))
+	// 主动清理所有未引用快照后，切换来源仍要检查这份历史，清理本身不下载附件。
+	_, err = reader.Purge(context.Background())
+	must(err)
+	incomplete, err := reader.HasIncompleteSnapshots()
+	must(err)
+	if !incomplete {
+		t.Fatal("purge dropped the only reference to the deferred version")
+	}
+	if err = reader.ConfigureAssetDownloads(true, reader.assetDownloads.path, "other"); !errors.Is(err, ErrAssetDownloadState) {
+		t.Fatalf("changed source before completing the archive: %v", err)
+	}
 	// 同一路径稍后有了新版本，恢复仍须使用归档当时的分块。
 	writeAssetTestFile(t, writer, attachment, "new asset", 4)
 	syncAssetTestRepo(t, writer)
@@ -609,7 +629,55 @@ func TestSyncRemovedDirectoryDeferredAssets(t *testing.T) {
 	if err = reader.RestoreSyncHistoryAssets(history, staging, nil); !errors.Is(err, os.ErrExist) {
 		t.Fatalf("overwrote a staged file: %v", err)
 	}
+	// 换源后也保留已下载的分块，历史过期后才允许清理。
+	must(reader.ConfigureAssetDownloads(true, reader.assetDownloads.path, "other"))
+	_, err = reader.Purge(context.Background())
+	must(err)
+	// 单本清单不可用时使用同批记录，不能把同一批次中的附件恢复到不相关的笔记本。
+	must(os.Rename(SyncHistoryAssetsPath(history), filepath.Join(t.TempDir(), "manifest")))
+	if tracked, err := HasSyncHistoryAssets(reader.Path, history); err != nil || !tracked {
+		t.Fatalf("missing repository history reference: %v", err)
+	}
 	must(reader.RestoreSyncHistoryAssets(history, t.TempDir(), noDownload))
+	unrelated := t.TempDir()
+	must(reader.RestoreSyncHistoryAssets(filepath.Join(filepath.Dir(history), "other"), unrelated, noDownload))
+	if entries, err := os.ReadDir(unrelated); err != nil || len(entries) != 0 {
+		t.Fatalf("restored another notebook's attachments: %v %v", entries, err)
+	}
+	if reset {
+		dst := filepath.Join(history, "assets", "item.bin")
+		must(os.MkdirAll(filepath.Dir(dst), 0755))
+		must(os.WriteFile(dst, []byte("different"), 0644))
+		if err = reader.ClearAssetDownloadState(); !errors.Is(err, os.ErrExist) {
+			t.Fatalf("ignored conflicting history file: %v", err)
+		}
+		data, err := os.ReadFile(dst)
+		must(err)
+		if string(data) != "different" {
+			t.Fatal("replaced existing history file")
+		}
+		must(os.Remove(dst))
+		must(reader.ClearAssetDownloadState())
+		must(reader.Reset())
+		data, err = os.ReadFile(dst)
+		must(err)
+		if string(data) != "old asset" {
+			t.Fatalf("wrong attachment after reset: %q", data)
+		}
+		if _, err = os.Stat(SyncHistoryAssetsPath(history)); !os.IsNotExist(err) {
+			t.Fatalf("history still requires the old repository: %v", err)
+		}
+		return
+	}
+	must(os.Rename(filepath.Dir(history), filepath.Join(t.TempDir(), "expired")))
+	_, err = reader.Purge(context.Background())
+	must(err)
+	if missing, err := reader.localNotFoundChunks(asset.Chunks); err != nil || len(missing) != len(asset.Chunks) {
+		t.Fatalf("expired archive kept chunks: %v %v", missing, err)
+	}
+	if entries, err := os.ReadDir(filepath.Join(reader.Path, syncHistoryRefs)); err != nil || len(entries) != 0 {
+		t.Fatalf("expired archive kept tracking records: %v %v", entries, err)
+	}
 }
 
 func TestSyncMissingSharedIgnoreRules(t *testing.T) {
