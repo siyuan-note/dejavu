@@ -1812,7 +1812,10 @@ func (repo *Repo) checkoutFiles(files []*entity.File, context map[string]interfa
 
 	var dotSiYuans, assets, emojis, storage, plugins, widgets, templates, public, others, all []*entity.File
 	for _, file := range files {
-		if strings.Contains(file.Path, ".siyuan") {
+		// 与按需下载一致，先写规则和笔记本配置，恢复进度才能识别只签出了一部分的笔记本。
+		if repo.syncDirectoryFromConfig != nil && (file.Path == repo.ignoreRulePath || repo.syncDirectoryFromConfig(file.Path) != "") {
+			all = append(all, file)
+		} else if strings.Contains(file.Path, ".siyuan") {
 			dotSiYuans = append(dotSiYuans, file)
 		} else if strings.HasPrefix(file.Path, "/assets/") {
 			assets = append(assets, file)

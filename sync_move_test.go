@@ -132,6 +132,121 @@ func TestSyncDocumentMove(t *testing.T) {
 	}
 }
 
+func TestSyncDocumentMoveWithNotebookRemoval(t *testing.T) {
+	const other = "/20260915000010-abcdefg"
+	const target = other + moveDoc
+	const child = "/20260915000004-abcdefg.sy"
+	const attachment = "/assets/file.png"
+	for _, test := range []struct {
+		name                    string
+		localMove, deleteSource bool
+	}{
+		{"cloud-move/deleted-source", false, true},
+		{"cloud-move/deleted-target", false, false},
+		{"local-move/deleted-source", true, true},
+		{"local-move/deleted-target", true, false},
+	} {
+		for _, deferred := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/on-demand=%t", test.name, deferred), func(t *testing.T) {
+				root, a, b := prepareDocumentMove(t, deferred)
+				for _, p := range []string{other + "/meta", other + "/20260915000005-abcdefg.sy", moveFrom + child} {
+					writeAssetTestFile(t, a, p, "base", 3)
+				}
+				syncAssetTestRepo(t, a)
+				syncAssetTestRepo(t, b)
+				mover, editor := a, b
+				if test.localMove {
+					mover, editor = b, a
+				}
+				b.allowCrossDirectoryMove = func(data []byte) bool { return string(data) == "base" }
+				for _, ext := range []string{".sy", ""} {
+					if err := os.Rename(mover.absPath(moveFrom+ext), mover.absPath(target+ext)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				deleted, removed := editor, other
+				if test.deleteSource {
+					deleted, removed = mover, moveBook
+				}
+				if err := os.Rename(deleted.absPath(removed), filepath.Join(root, "deleted")); err != nil {
+					t.Fatal(err)
+				}
+
+				edits := map[string]string{".sy": "edited", child: "child edit", attachment: "new asset"}
+				for ext, value := range edits {
+					writeAssetTestFile(t, editor, moveFrom+ext, value, 4)
+				}
+				syncAssetTestRepo(t, a)
+				if deleted == b && removed == other {
+					// 整本恢复刚写入配置就中断。重试时不能把新位置与原位置作为两份同 ID 文档发布。
+					if _, err := b.Index("before", true, nil); err != nil {
+						t.Fatal(err)
+					}
+					ctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					var first string
+					b.SetCheckoutHooks(CheckoutHooks{Context: ctx, Committed: func(f *entity.File) {
+						if first == "" {
+							first = f.Path
+							cancel()
+						}
+					}})
+					if _, _, err := b.Sync(nil); err == nil || first != other+"/meta" {
+						t.Fatalf("first write %q, error %v", first, err)
+					}
+					b.SetCheckoutHooks(CheckoutHooks{})
+					id, _, err := b.RecoverAssetDownloads(nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err = b.AcknowledgeAssetDownloadChanges(id); err != nil {
+						t.Fatal(err)
+					}
+				}
+				syncAssetTestRepo(t, b)
+				if err := b.EnsureAllAssets(nil); err != nil {
+					t.Fatal(err)
+				}
+				keep, drop := target, moveFrom
+				// 云端已删除目标笔记本时，保留云端原位置。整本归档仍要保存配置、正文和原有子项。
+				if deleted == a {
+					if removed == other {
+						keep, drop = moveFrom, target
+					}
+					configs, err := filepath.Glob(filepath.Join(b.HistoryPath, "*-sync", strings.TrimPrefix(removed, "/"), "meta"))
+					if err != nil || len(configs) != 1 {
+						t.Fatalf("missing notebook history: %v %v", configs, err)
+					}
+					dir := filepath.Dir(filepath.Dir(configs[0]))
+					if _, err = os.Stat(filepath.Join(dir, SyncRemovedDirsFile)); err != nil {
+						t.Fatal(err)
+					}
+					for _, ext := range []string{".sy", child} {
+						want := "base"
+						if removed == moveBook {
+							want = edits[ext]
+						}
+						data, err := os.ReadFile(filepath.Join(dir, drop+ext))
+						if err != nil || string(data) != want {
+							t.Fatalf("history %s=%q, want %q: %v", drop+ext, data, want, err)
+						}
+					}
+				}
+				syncAssetTestRepo(t, a)
+				c := newMoveTestRepo(t, root, "fresh", false)
+				syncAssetTestRepo(t, c)
+				for _, r := range []*Repo{a, b, c} {
+					for ext, want := range edits {
+						requireMovedFile(t, r, keep+ext, want)
+						requireMovedFile(t, r, drop+ext, "")
+					}
+					requireMovedFile(t, r, "/"+syncRootDir(keep)+"/meta", "base")
+				}
+			})
+		}
+	}
+}
+
 func TestSyncDocumentMoveParentOrder(t *testing.T) {
 	const parent = moveBook + "/20260915000009-abcdefg"
 	const dest = parent + moveDoc

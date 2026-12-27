@@ -309,12 +309,18 @@ func alignSyncDocumentMoves(moves []syncDocumentMove, folders map[string]syncMov
 }
 
 type syncMovePlan struct {
-	repo      *Repo
-	versions  []*syncFileVersions
-	merge     *MergeResult
-	decisions map[string]syncFileDecision
-	blocked   func(string) bool
-	allowed   map[string]bool
+	repo        *Repo
+	versions    []*syncFileVersions
+	merge       *MergeResult
+	decisions   map[string]syncFileDecision
+	directories map[string]bool
+	blocked     func(string) bool
+	allowed     map[string]bool
+}
+
+func (plan *syncMovePlan) removedOnCloud(p string) bool {
+	removedLocally, whole := plan.directories[syncRootDir(p)]
+	return whole && !removedLocally
 }
 
 // 一端删除父文档及其目录，另一端仍在添加或编辑子项时，逐路径合并可能留下没有父文档的子项。
@@ -326,6 +332,9 @@ nextParent:
 	for _, pair := range parents {
 		parent := pair.first
 		if parent == nil || pair.second != nil || scanned != "" && strings.HasPrefix(parent.Path, scanned) || plan.blocked(parent.Path) {
+			continue
+		}
+		if _, whole := plan.directories[syncRootDir(parent.Path)]; whole {
 			continue
 		}
 		prefix := strings.TrimSuffix(parent.Path, ".sy") + "/"
@@ -361,7 +370,7 @@ nextParent:
 }
 
 // 两端分别移动同一文档、或一端移动而另一端编辑时，逐路径合并会留下同 ID 的两篇文档。
-// 排除有多处候选、整本冲突和不参与同步的路径。双方分别移动时沿用云端位置。
+// 排除有多处候选和不参与同步的路径。双方分别移动时沿用云端位置。
 func (repo *Repo) planSyncDocumentMoves(versions []*syncFileVersions, previous []*entity.File, rules syncIgnoreRules, links syncLinkView,
 	directories map[string]bool, legacy legacySyncConflicts, inherited map[string]bool, interrupted syncCheckoutBase, restoring map[string]bool, merge *MergeResult) (map[string]syncFileDecision, error) {
 	if repo.syncConfigForDocument == nil {
@@ -377,12 +386,11 @@ func (repo *Repo) planSyncDocumentMoves(versions []*syncFileVersions, previous [
 		matcher = repo.ignoreMatcher()
 	}
 	blocked := func(p string) bool {
-		_, whole := directories[syncRootDir(p)]
-		return whole || links.paths[p] || legacy[p] != nil || inherited[p] || matcher != nil && matcher.MatchesPath(p)
+		return links.paths[p] || legacy[p] != nil || inherited[p] || matcher != nil && matcher.MatchesPath(p)
 	}
 	plan := syncMovePlan{
 		repo: repo, versions: versions, merge: merge, decisions: map[string]syncFileDecision{},
-		blocked: blocked, allowed: map[string]bool{},
+		directories: directories, blocked: blocked, allowed: map[string]bool{},
 	}
 	folders := map[string]syncMoveFolder{}
 	trees := plan.deletedTrees(parents, interrupted)
@@ -405,8 +413,8 @@ func (repo *Repo) planSyncDocumentMoves(versions []*syncFileVersions, previous [
 			} else if !ok {
 				continue
 			}
-			// 本机把文档移入了云端已删除的子树。保留云端原位置，并带回本机编辑。
-			if _, removed := trees[to]; removed && to.Cloud == nil && from.Cloud != nil {
+			// 本机把文档移入了云端已删除的笔记本或子树。保留云端原位置，并带回本机编辑。
+			if _, removed := trees[to]; (removed || plan.removedOnCloud(to.Path)) && to.Cloud == nil && from.Cloud != nil {
 				from, to = to, from
 			}
 			m := syncDocumentMove{from: from, to: to, base: pair.base}
@@ -427,6 +435,9 @@ func (repo *Repo) planSyncDocumentMoves(versions []*syncFileVersions, previous [
 	}
 	// 有的 3.9.0 快照只有孤立的子项，旧父文档已经从两端消失。仅在同本内有唯一且将被保留的父文档时补齐路径。
 	for source, pair := range missing {
+		if _, whole := directories[syncRootDir(source)]; whole {
+			continue
+		}
 		dest := pair.first
 		if dest == nil || pair.second != nil || syncRootDir(source) != syncRootDir(dest.Path) || blocked(source) || blocked(dest.Path) {
 			continue
@@ -479,6 +490,14 @@ func (repo *Repo) planSyncDocumentMoves(versions []*syncFileVersions, previous [
 			merge.removedTreeFiles[v.Path] = true
 		}
 	}
+	// 跨本移动只改变仍存在的那一端。云端已删除的整本仍按目录冲突归档，保留配置和未移动的原件。
+	if len(directories) != 0 {
+		for p := range plan.decisions {
+			if plan.removedOnCloud(p) {
+				delete(plan.decisions, p)
+			}
+		}
+	}
 	return plan.decisions, nil
 }
 
@@ -492,11 +511,19 @@ func (plan *syncMovePlan) canCross(p string) (bool, error) {
 		return ok, nil
 	}
 	v := syncVersionAt(plan.versions, config)
-	// 新建笔记本的配置只在创建端存在。旧笔记本缺失配置时不能确认是否仍能跨本移动。
-	if v == nil || plan.blocked(config) || v.Local == nil && v.Cloud == nil || v.Base != nil && (v.Local == nil || v.Cloud == nil) {
+	if v == nil || plan.blocked(config) || v.Local == nil && v.Cloud == nil {
 		return false, nil
 	}
-	for _, f := range []*entity.File{v.Local, v.Cloud} {
+	// 新笔记本只在创建端有配置。旧笔记本仅在确认整本删除冲突后才可用同步基点补验缺失的一侧，
+	// 不允许按忽略规则隐藏的配置、缺少配置的散落文档或独立的加密笔记本参与跨本移动。
+	var previous *entity.File
+	if v.Base != nil && (v.Local == nil || v.Cloud == nil) {
+		if _, whole := plan.directories[syncRootDir(config)]; !whole {
+			return false, nil
+		}
+		previous = v.Base
+	}
+	for _, f := range []*entity.File{v.Local, v.Cloud, previous} {
 		if f == nil {
 			continue
 		}
@@ -518,7 +545,8 @@ func (plan *syncMovePlan) canPair(source, target string) (bool, error) {
 		return false, nil
 	}
 	if syncRootDir(source) == syncRootDir(target) {
-		return true, nil
+		_, whole := plan.directories[syncRootDir(source)]
+		return !whole, nil
 	}
 	if ok, err := plan.canCross(source); err != nil || !ok {
 		return false, err
