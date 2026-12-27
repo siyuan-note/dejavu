@@ -1,14 +1,49 @@
 package dejavu
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/siyuan-note/dejavu/entity"
 )
+
+func TestIndexDirectoryPendingObjects(t *testing.T) {
+	dir := t.TempDir()
+	valid, short, folder, missing := fmt.Sprintf("%038x", 1), fmt.Sprintf("%038x", 2), fmt.Sprintf("%038x", 3), fmt.Sprintf("%038x", 4)
+	for name, size := range map[string]int{valid: minimumEncryptedObjectSize, short: minimumEncryptedObjectSize - 1} {
+		if err := os.WriteFile(filepath.Join(dir, name), make([]byte, size), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(dir, folder), 0755); err != nil {
+		t.Fatal(err)
+	}
+	pending := map[string]bool{valid: false, short: true, folder: false, missing: true}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	checkIndexDirectory(ctx, dir, pending)
+	if len(pending) != 4 {
+		t.Fatalf("checked objects after cancellation: %v", pending)
+	}
+	checkIndexDirectory(context.Background(), filepath.Join(dir, "absent"), pending)
+	if len(pending) != 4 {
+		t.Fatalf("accepted objects in absent directory: %v", pending)
+	}
+	checkIndexDirectory(context.Background(), dir, pending)
+	if _, ok := pending[valid]; ok && (runtime.GOOS == "linux" || runtime.GOOS == "android" || runtime.GOOS == "darwin" || runtime.GOOS == "ios" || runtime.GOOS == "windows") {
+		t.Error("regular file not confirmed")
+	}
+	for name, record := range map[string]bool{short: true, folder: false, missing: true} {
+		if got, ok := pending[name]; !ok || got != record {
+			t.Fatalf("wrong fallback for %s: %v", name, pending)
+		}
+	}
+}
 
 func TestIndexObjectDirectoryFallback(t *testing.T) {
 	repo := newAssetTestRepo(t, t.TempDir(), t.TempDir(), "local", false)
@@ -109,7 +144,7 @@ func TestIndexRejectsTruncatedSnapshotObjects(t *testing.T) {
 				t.Fatal(err)
 			}
 			pending := map[string]bool{id[2:]: true}
-			checkIndexDirectory(dir, pending)
+			checkIndexDirectory(context.Background(), dir, pending)
 			if len(pending) == 0 {
 				t.Error("directory listing accepted truncated object")
 			}

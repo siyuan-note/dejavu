@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 
 	"github.com/siyuan-note/dejavu/entity"
 	"github.com/siyuan-note/dejavu/util"
@@ -54,9 +53,8 @@ func (repo *Repo) checkIndexObjects(files []*entity.File) error {
 			}
 			// 入组时已校验完整对象 ID。每个目录只拼接一次仓库路径，单独查询时复用。
 			dir := filepath.Join(repo.store.Path, "objects", prefix)
-			// Windows 列目录时已返回大小，其他平台直接查询目标，避免为大量历史对象额外读取元数据。
-			if runtime.GOOS == "windows" && len(shard) >= 8 {
-				checkIndexDirectory(dir, shard)
+			if len(shard) >= 8 {
+				checkIndexDirectory(ctx, dir, shard)
 			}
 			for suffix, record := range shard {
 				if err := ctx.Err(); err != nil {
@@ -70,27 +68,6 @@ func (repo *Repo) checkIndexObjects(files []*entity.File) error {
 		})
 	}
 	return checks.Wait()
-}
-
-// 历史快照可能远大于当前清单，限制每个目录的读取量。未确认的对象回退到单独查询。
-func checkIndexDirectory(dir string, pending map[string]bool) {
-	f, err := os.Open(dir)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	for left := 4 * len(pending); left > 0 && len(pending) > 0; {
-		entries, err := f.Readdir(min(512, left))
-		for _, entry := range entries {
-			if entry.Mode().IsRegular() && entry.Size() >= minimumEncryptedObjectSize {
-				delete(pending, entry.Name())
-			}
-		}
-		if err != nil || len(entries) == 0 {
-			return
-		}
-		left -= len(entries)
-	}
 }
 
 func checkIndexObject(dir, suffix string, record bool) error {

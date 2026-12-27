@@ -822,7 +822,7 @@ func (repo *Repo) Checkout(id string, context map[string]interface{}) (upserts, 
 	}
 	var files []*entity.File
 	stamps := map[string]fileStamp{}
-	ignoreMatcher := repo.ignoreMatcher()
+	rules := repo.compiledIgnoreRules()
 	eventbus.Publish(eventbus.EvtCheckoutBeforeWalkData, context, repo.DataPath)
 	err = filelock.Walk(repo.DataPath, func(path string, d fs.DirEntry, err error) error {
 		if nil != err {
@@ -840,7 +840,7 @@ func (repo *Repo) Checkout(id string, context map[string]interface{}) (upserts, 
 		}
 
 		p := repo.relPath(path)
-		if ignoreMatcher.MatchesPath(p) {
+		if rules.matchesScanPath(p) {
 			return nil
 		}
 
@@ -1625,18 +1625,56 @@ func (repo *Repo) builtInIgnore(info os.FileInfo, absPath string) (ignored bool,
 type compiledIgnoreRules struct {
 	lines   []string
 	matcher *ignore.GitIgnore
+	dirs    map[string]bool
+}
+
+// 只识别首段必须是完整目录名的规则。通配符、转义和正则字符可能改变首段边界，
+// 例如旧匹配器允许 book/**x 匹配 bookx。无法确定时，整组规则仍交给原匹配器。
+var scanDirectoryRule = regexp.MustCompile(`^/?([a-zA-Z0-9._-]+)/([a-zA-Z0-9._/*-]*)$`)
+
+func scanIgnoreDirectories(lines []string) map[string]bool {
+	dirs := make(map[string]bool)
+	for _, line := range lines {
+		if line == "" || line[0] == '#' || line[0] == '!' {
+			continue
+		}
+		parts := scanDirectoryRule.FindStringSubmatch(line)
+		if parts == nil || strings.HasPrefix(parts[2], "**") && !strings.HasPrefix(parts[2], "**/") {
+			return nil
+		}
+		dirs[parts[1]] = true
+	}
+	return dirs
+}
+
+// 指南和存储目录的规则不必对每篇普通文档逐一匹配。任意一级同名都要保留完整的匹配顺序，
+// 包括反向规则。仅在没有任何排除规则可能命中时提前返回。
+func (rules *compiledIgnoreRules) matchesScanPath(p string) bool {
+	if rules.dirs != nil {
+		for part := range strings.SplitSeq(filepath.ToSlash(p), "/") {
+			if rules.dirs[part] {
+				return rules.matcher.MatchesPath(p)
+			}
+		}
+		return false
+	}
+	return rules.matcher.MatchesPath(p)
+}
+
+func (repo *Repo) ignoreMatcher() *ignore.GitIgnore {
+	return repo.compiledIgnoreRules().matcher
 }
 
 // 同一次同步的扫描、删除核对和按需下载常使用相同规则。只保留当前仓库的最近一份，
 // 每次比较完整顺序及内容，调用方原地修改切片或重试时重新加载规则也会生效。
-func (repo *Repo) ignoreMatcher() *ignore.GitIgnore {
+func (repo *Repo) compiledIgnoreRules() *compiledIgnoreRules {
 	if cached := repo.ignoreCache.Load(); cached != nil && slices.Equal(cached.lines, repo.IgnoreLines) {
-		return cached.matcher
+		return cached
 	}
 	lines := slices.Clone(repo.IgnoreLines)
-	matcher := ignore.CompileIgnoreLines(lines...)
-	repo.ignoreCache.Store(&compiledIgnoreRules{lines: lines, matcher: matcher})
-	return matcher
+	rules := &compiledIgnoreRules{lines: lines, matcher: ignore.CompileIgnoreLines(lines...), dirs: scanIgnoreDirectories(lines)}
+	repo.ignoreCache.Store(rules)
+	return rules
 }
 
 func (repo *Repo) absPath(relPath string) string {
@@ -2147,7 +2185,7 @@ func (repo *Repo) isCloudSiYuan() bool {
 
 func (repo *Repo) walkSnapshotFiles(context map[string]interface{}) (files []*entity.File, stamps map[string]fileStamp, err error) {
 	stamps = map[string]fileStamp{}
-	ignoreMatcher := repo.ignoreMatcher()
+	rules := repo.compiledIgnoreRules()
 	eventbus.Publish(eventbus.EvtIndexBeforeWalkData, context, repo.DataPath)
 	start := time.Now()
 	err = filelock.Walk(repo.DataPath, func(path string, d fs.DirEntry, err error) error {
@@ -2175,7 +2213,7 @@ func (repo *Repo) walkSnapshotFiles(context map[string]interface{}) (files []*en
 		}
 
 		p := repo.relPath(path)
-		if ignoreMatcher.MatchesPath(p) {
+		if rules.matchesScanPath(p) {
 			return nil
 		}
 

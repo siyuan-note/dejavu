@@ -9,8 +9,37 @@ import (
 	"strings"
 	"testing"
 
+	ignore "github.com/sabhiram/go-gitignore"
 	"github.com/siyuan-note/dejavu/entity"
 )
+
+func TestScanIgnoreDirectories(t *testing.T) {
+	repo := &Repo{IgnoreLines: []string{"", "#guide", "guide/**/*", "/book/*", "!/book/keep.txt", "/storage/av/a.json", "/.siyuan/conf.json"}}
+	check := func(wantFilter bool) {
+		t.Helper()
+		rules := repo.compiledIgnoreRules()
+		if (rules.dirs != nil) != wantFilter {
+			t.Fatalf("unexpected directory filter for %q: %v", repo.IgnoreLines, rules.dirs)
+		}
+		original := ignore.CompileIgnoreLines(repo.IgnoreLines...)
+		for _, p := range []string{"/book", "/book/x", "/book/keep.txt", "/bookx", "/book/.sy", "/book/a/b.md", "/book/guide/start.sy", "/guide/start.sy",
+			"/notes/guide/start.sy", "/notes/book/keep.txt", "/notes/keep.txt", "/notes/note.sy", "/notes/storage/av/a.json", "/storage/av/a.json",
+			"/.siyuan/conf.json", "/other/doc.sy", "/b.txt", "/foo", "/笔记/文档.sy", "book/keep.txt", `\book\x`} {
+			if got, want := rules.matchesScanPath(p), original.MatchesPath(p); got != want {
+				t.Fatalf("%q: path %q got %v, want %v", repo.IgnoreLines, p, got, want)
+			}
+		}
+	}
+	check(true)
+	for _, line := range []string{"/book/", "/book/**/*.md", "notes/guide/*", "/book/keep.txt", "/other/doc.sy", "!book/x"} {
+		repo.IgnoreLines[1] = line
+		check(true)
+	}
+	for _, line := range []string{"book", "*.sy", "/book/**x", "/book/**", "/book/x|foo", "*/guide/*", "/b[oa]ok/x", " /book/x", "/book/x\r", "/笔记/*", `\!book/x`} {
+		repo.IgnoreLines[1] = line
+		check(false)
+	}
+}
 
 func TestSyncInitialEmptyIgnoreRule(t *testing.T) {
 	for _, scenario := range []string{"absent", "present", "empty", "duplicates", "local-edit"} {
