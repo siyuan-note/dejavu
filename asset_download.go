@@ -505,6 +505,10 @@ func (repo *Repo) reloadAssetState() error {
 			return fmt.Errorf("%w: reload: state mismatch [version=%d, deferredMissing=%t, sourceChanged=%t]",
 				ErrAssetDownloadState, state.Version, state.Deferred == nil, state.Scope != repo.assetDownloads.state.Scope)
 		}
+		// 3.9.0 的恢复记录只有文件清单。整目录删除可能触发重新规划，清除旧计划前先补记配置的方向。
+		if state.Pending != nil && state.Recovery != nil && state.Recovery.ConfigUpserts == nil {
+			repo.recordIncomingConfigs(state.Recovery, state.Pending.Upserts)
+		}
 		repo.assetDownloads.state = state
 		return nil
 	}
@@ -1165,6 +1169,17 @@ func (repo *Repo) applyAssetChanges(context map[string]interface{}, resuming boo
 	if resuming {
 		if replan, err := repo.replanDirectoryRemoval(pending, context); replan || err != nil {
 			return err
+		}
+	}
+	// 单向下载和旧版未完成计划中的顺序不固定。先落盘规则和笔记本配置，
+	// 避免只写入部分正文便中断时，调用方按缺失配置清理或从旧历史补回错误版本。
+	if repo.syncDirectoryFromConfig != nil {
+		next := 0
+		for i, file := range pending.Upserts {
+			if file.Path == repo.ignoreRulePath || repo.syncDirectoryFromConfig(file.Path) != "" {
+				pending.Upserts[i], pending.Upserts[next] = pending.Upserts[next], file
+				next++
+			}
 		}
 	}
 	if err := repo.preflightCheckout(pending.Upserts, pending.Removes, context); err != nil {

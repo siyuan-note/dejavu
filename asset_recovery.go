@@ -2,6 +2,7 @@ package dejavu
 
 import (
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -68,12 +69,30 @@ func (repo *Repo) RestoreSyncHistoryAssets(historyDir, staging string, context m
 type assetRecovery struct {
 	ID    string         `json:"id"`
 	Files []*entity.File `json:"files"`
+	// 不能把尚未写入的配置通知为整目录删除。重试可能先清除计划，索引确认前保留原操作。
+	ConfigUpserts map[string]bool `json:"configUpserts,omitempty"`
+}
+
+func (repo *Repo) recordIncomingConfigs(recovery *assetRecovery, files []*entity.File) {
+	if repo.syncDirectoryFromConfig == nil {
+		return
+	}
+	for _, file := range files {
+		if file != nil && repo.syncDirectoryFromConfig(file.Path) != "" {
+			if recovery.ConfigUpserts == nil {
+				recovery.ConfigUpserts = map[string]bool{}
+			}
+			recovery.ConfigUpserts[file.Path] = true
+		}
+	}
 }
 
 func (repo *Repo) recordAssetRecovery(pending *assetApply) error {
 	files := map[string]*entity.File{}
 	previous := repo.assetDownloads.state.Recovery
+	recovery := &assetRecovery{}
 	if previous != nil {
+		recovery.ConfigUpserts = maps.Clone(previous.ConfigUpserts)
 		for _, file := range previous.Files {
 			if !validAssetFile(file) {
 				return ErrAssetDownloadState
@@ -81,13 +100,18 @@ func (repo *Repo) recordAssetRecovery(pending *assetApply) error {
 			files[file.Path] = file
 		}
 	}
-	for _, file := range append(append([]*entity.File{}, pending.Upserts...), pending.Removes...) {
+	repo.recordIncomingConfigs(recovery, pending.Upserts)
+	for _, file := range pending.Upserts {
 		files[file.Path] = file
+	}
+	for _, file := range pending.Removes {
+		files[file.Path] = file
+		delete(recovery.ConfigUpserts, file.Path)
 	}
 	if len(files) == 0 {
 		return nil
 	}
-	recovery := &assetRecovery{ID: util.RandHash()}
+	recovery.ID = util.RandHash()
 	for _, file := range files {
 		recovery.Files = append(recovery.Files, file)
 	}
@@ -141,7 +165,9 @@ func (repo *Repo) assetDownloadChanges() (string, *MergeResult, error) {
 		if _, err := os.Stat(repo.absPath(file.Path)); err == nil {
 			changes.Upserts = append(changes.Upserts, file)
 		} else if errors.Is(err, os.ErrNotExist) {
-			changes.Removes = append(changes.Removes, file)
+			if !recovery.ConfigUpserts[file.Path] {
+				changes.Removes = append(changes.Removes, file)
+			}
 		} else {
 			return "", nil, err
 		}

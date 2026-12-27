@@ -1,6 +1,7 @@
 package dejavu
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -8,6 +9,68 @@ import (
 
 	"github.com/siyuan-note/dejavu/entity"
 )
+
+func TestAssetDownloadsRecoverIncomingConfig(t *testing.T) {
+	root := t.TempDir()
+	remote := filepath.Join(root, "cloud")
+	writer := newAssetTestRepo(t, root, remote, "writer", false)
+	reader := newAssetTestRepo(t, root, remote, "reader", true)
+	const config, doc = "/book/meta", "/book/body.sy"
+	reader.syncDirectoryFromConfig = func(p string) string {
+		if p == config {
+			return "book"
+		}
+		return ""
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeAssetTestFile(t, writer, config, "config", 2)
+	writeAssetTestFile(t, writer, doc, "document", 2)
+	syncAssetTestRepo(t, writer)
+	target, err := writer.Latest()
+	must(err)
+	_, _, _, err = reader.DownloadIndex(target.ID, nil)
+	must(err)
+	body, meta := assetTestFile(t, writer, doc), assetTestFile(t, writer, config)
+	// 模拟 3.9.0 的未完成计划，正文排在配置前，恢复记录不含写入方向。
+	reader.assetDownloads.state.Pending = &assetApply{Index: target, Base: target,
+		Deferred: map[string]*entity.File{}, Upserts: []*entity.File{body, meta},
+		Before: map[string]*entity.File{doc: nil, config: nil}}
+	reader.assetDownloads.state.Recovery = &assetRecovery{ID: "old", Files: []*entity.File{body, meta}}
+	must(reader.saveAssetState())
+	check := func() {
+		t.Helper()
+		id, changes, err := reader.AssetDownloadChanges()
+		must(err)
+		if id == "" || len(changes.Removes) != 1 || changes.Removes[0].Path != doc {
+			t.Fatalf("missing configuration reported as directory deletion: %+v", changes)
+		}
+	}
+	check()
+	reader.SetCheckoutHooks(CheckoutHooks{Apply: func() error { return context.Canceled }})
+	_, _, err = reader.RecoverAssetDownloads(nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected interrupted config write: %v", err)
+	}
+	check()
+	var committed []string
+	reader.SetCheckoutHooks(CheckoutHooks{Committed: func(f *entity.File) {
+		committed = append(committed, f.Path)
+	}})
+	id, changes, err := reader.RecoverAssetDownloads(nil)
+	must(err)
+	if len(committed) != 2 || committed[0] != config || len(changes.Upserts) != 2 || len(changes.Removes) != 0 {
+		t.Fatalf("unexpected recovery order %v: %+v", committed, changes)
+	}
+	must(reader.AcknowledgeAssetDownloadChanges(id))
+	reader.SetCheckoutHooks(CheckoutHooks{})
+	requireSyncText(t, reader, doc, "document")
+	requireSyncText(t, reader, config, "config")
+}
 
 func TestAssetDownloadsRecoveryAcknowledgement(t *testing.T) {
 	base := t.TempDir()
