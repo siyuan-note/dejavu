@@ -2,10 +2,50 @@ package dejavu
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/siyuan-note/dejavu/entity"
 )
+
+func TestIndexObjectDirectoryFallback(t *testing.T) {
+	repo := newAssetTestRepo(t, t.TempDir(), t.TempDir(), "local", false)
+	var files []*entity.File
+	// 同一目录中放入多个文件和共享分块，覆盖批量列目录与逐个查询两种路径。
+	id := func(i int) string { return fmt.Sprintf("ab%038x", i) }
+	for i := 0; i <= 12; i++ {
+		dir, name := repo.store.AbsPath(id(i))
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(name, make([]byte, minimumEncryptedObjectSize), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if i > 0 {
+			files = append(files, &entity.File{ID: id(i), Chunks: []string{id(0)}})
+		}
+	}
+	if err := repo.checkIndexObjects(files); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		id   string
+		want error
+	}{{id(0), ErrMissingSnapshotChunk}, {id(7), ErrMissingSnapshotFile}} {
+		_, name := repo.store.AbsPath(tc.id)
+		if err := os.Remove(name); err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.checkIndexObjects(files); !errors.Is(err, tc.want) {
+			t.Fatalf("missing %s: got %v, want %v", tc.id, err, tc.want)
+		}
+		if err := os.WriteFile(name, make([]byte, minimumEncryptedObjectSize), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
 func TestIndexMissingSnapshotObjects(t *testing.T) {
 	for _, want := range []error{ErrMissingSnapshotFile, ErrMissingSnapshotChunk} {

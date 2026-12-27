@@ -52,15 +52,17 @@ func (repo *Repo) checkIndexObjects(files []*entity.File) error {
 			if err := repo.checkoutCanceled(); err != nil {
 				return err
 			}
+			// 入组时已校验完整对象 ID。每个目录只拼接一次仓库路径，单独查询时复用。
+			dir := filepath.Join(repo.store.Path, "objects", prefix)
 			// Windows 列目录时已返回大小，其他平台直接查询目标，避免为大量历史对象额外读取元数据。
 			if runtime.GOOS == "windows" && len(shard) >= 8 {
-				checkIndexDirectory(filepath.Join(repo.store.Path, "objects", prefix), shard)
+				checkIndexDirectory(dir, shard)
 			}
 			for suffix, record := range shard {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				if err := repo.checkIndexObject(prefix+suffix, record); err != nil {
+				if err := checkIndexObject(dir, suffix, record); err != nil {
 					return err
 				}
 			}
@@ -91,12 +93,12 @@ func checkIndexDirectory(dir string, pending map[string]bool) {
 	}
 }
 
-func (repo *Repo) checkIndexObject(id string, record bool) error {
-	info, err := repo.store.Stat(id)
+func checkIndexObject(dir, suffix string, record bool) error {
+	path := filepath.Join(dir, suffix)
+	info, err := os.Stat(path)
 	if !record && errors.Is(err, os.ErrPermission) {
-		_, path := repo.store.AbsPath(id)
 		if os.Chmod(path, 0644) == nil {
-			info, err = repo.store.Stat(id)
+			info, err = os.Stat(path)
 		}
 	}
 	if err == nil {
@@ -105,7 +107,7 @@ func (repo *Repo) checkIndexObject(id string, record bool) error {
 		}
 		return nil
 	}
-	logging.LogWarnf("stat snapshot object [%s] failed: %s", id, err)
+	logging.LogWarnf("stat snapshot object [%s] failed: %s", filepath.Base(dir)+suffix, err)
 	if record {
 		return snapshotFileReadError(err)
 	}
