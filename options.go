@@ -21,7 +21,7 @@ type Options struct {
 	HiddenDirectoryNames []string
 	// SyncDirectoryFromConfig 从配置文件路径识别必须与内容一起合并的顶层目录，其他路径返回空字符串。
 	SyncDirectoryFromConfig func(path string) string
-	// SyncConfigForDocument 返回正文所属的完整配置路径，其他文件返回空字符串。与 SyncDirectoryFromConfig 配合使用。
+	// SyncConfigForDocument 返回正文及其附件所属的完整配置路径，其他文件返回空字符串。与 SyncDirectoryFromConfig 配合使用。
 	SyncConfigForDocument func(path string) string
 	// OnSyncDirectoryRemoved 在整目录同步历史写入且配置删除后通知应用，可将未参与同步的本地文件与该历史一起保留。
 	// 两个参数分别是工作区和本次历史中的目录绝对路径。回调不得重入仓库操作。

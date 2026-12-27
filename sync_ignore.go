@@ -63,9 +63,9 @@ func (repo *Repo) prepareDirectoryRemovals(merge *MergeResult) map[string]bool {
 	return dirs
 }
 
-// 3.9.0 可能先发布已删除笔记本内的离线编辑，再清理本机目录，下一轮又发布删除。
-// 在首次接收缺少配置的正文时保留原件。明确排除配置时按规则处理，规则未共享时由删除前归档保护。
-func (repo *Repo) unconfiguredSyncDocuments(merge *MergeResult, cloud []*entity.File, context map[string]interface{}) ([]*entity.File, error) {
+// 3.9.0 可能先发布已删除笔记本内的离线编辑和附件，再清理本机目录，下一轮又发布删除。
+// 仅在共享规则允许配置却缺少配置时保护这批内容，规则未共享时由删除前归档保护。
+func (repo *Repo) unconfiguredSyncFiles(merge *MergeResult, cloud []*entity.File, traffic *TrafficStat, context map[string]interface{}) ([]*entity.File, error) {
 	if repo.syncConfigForDocument == nil {
 		return nil, nil
 	}
@@ -95,10 +95,35 @@ func (repo *Repo) unconfiguredSyncDocuments(merge *MergeResult, cloud []*entity.
 	if err != nil {
 		return nil, err
 	}
-	var ret []*entity.File
+	for config := range missing {
+		if matcher.MatchesPath(config) {
+			delete(missing, config)
+		}
+	}
+	if len(missing) == 0 {
+		return nil, nil
+	}
+	var ret, pending []*entity.File
 	for _, file := range candidates {
-		if config := repo.syncConfigForDocument(file.Path); missing[config] && !matcher.MatchesPath(config) {
+		if missing[repo.syncConfigForDocument(file.Path)] {
 			ret = append(ret, file)
+			if repo.shouldDeferAsset(file) {
+				pending = append(pending, file)
+			}
+		}
+	}
+	if len(pending) != 0 {
+		// 这批附件可能只在云端短暂存在，且没有配置可挂载整本恢复清单。
+		// 进入写保护前批量补齐缺失分块，只写历史，保留工作区原有的按需下载状态。
+		ids, err := repo.localNotFoundChunks(repo.getChunks(pending))
+		if err != nil {
+			return nil, err
+		}
+		if allowed, specified := context[CtxAssetDownloadsAllowed].(bool); specified && !allowed && len(ids) > 0 {
+			return nil, ErrAssetNotDownloaded
+		}
+		if err = repo.downloadSyncChunkIDs(ids, traffic, context); err != nil {
+			return nil, err
 		}
 	}
 	return ret, nil
@@ -130,11 +155,7 @@ func (repo *Repo) replacedSyncConfigs(base, local, upserts []*entity.File) []*en
 // 3.9.0 可能先排除规则文件自身，再分次排除其他目录。另一台旧设备还可能在本机上线前重新上传空规则。
 // 规则缺失或被替换时，先将无法区分忽略和删除的本机原件写入同步历史，不重复写入已归档的冲突。
 func (repo *Repo) archiveUncertainSyncRemovals(base, local, cloud []*entity.File, interrupted syncCheckoutBase,
-	removed map[string]*entity.File, merge *MergeResult, context map[string]interface{}) error {
-	unconfigured, err := repo.unconfiguredSyncDocuments(merge, cloud, context)
-	if err != nil {
-		return err
-	}
+	removed map[string]*entity.File, unconfigured []*entity.File, merge *MergeResult, context map[string]interface{}) error {
 	originals := repo.replacedSyncConfigs(base, local, merge.Upserts)
 	if len(merge.Removes) == 0 && len(unconfigured) == 0 && len(originals) == 0 {
 		return nil
@@ -189,7 +210,7 @@ func (repo *Repo) archiveUncertainSyncRemovals(base, local, cloud []*entity.File
 	}
 	if len(additional) > 0 {
 		second := &MergeResult{Time: merge.Time}
-		if _, err = repo.writeSyncHistoryFiles(second, additional, context); err != nil {
+		if _, err := repo.writeSyncHistoryFiles(second, additional, context); err != nil {
 			return err
 		}
 		merge.AdditionalHistoryTime = second.Time

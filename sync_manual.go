@@ -250,6 +250,10 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 	}
 
 	// 冲突文件复制到数据历史文件夹
+	unconfigured, err := repo.unconfiguredSyncFiles(mergeResult, cloudLatestFiles, trafficStat, context)
+	if err != nil {
+		return
+	}
 	if err = repo.preserveReincludedFiles(latestFiles, mergeResult, false, context); err != nil {
 		return
 	}
@@ -259,7 +263,7 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 	if err = repo.archiveSyncConflicts(mergeResult.Conflicts, mergeResult, context); err != nil {
 		return
 	}
-	if err = repo.archiveUncertainSyncRemovals(latestSyncFiles, latestFiles, cloudLatestFiles, interrupted, removed, mergeResult, context); err != nil {
+	if err = repo.archiveUncertainSyncRemovals(latestSyncFiles, latestFiles, cloudLatestFiles, interrupted, removed, unconfigured, mergeResult, context); err != nil {
 		return
 	}
 

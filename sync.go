@@ -546,6 +546,10 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 	beforeConfigs := len(mergeResult.Removes)
 	mergeResult.Removes = repo.retainSyncConfigs(mergeResult.Removes, cloudLatestFiles)
 	localChanged = localChanged || len(mergeResult.Removes) != beforeConfigs
+	unconfigured, err := repo.unconfiguredSyncFiles(mergeResult, cloudLatestFiles, trafficStat, context)
+	if err != nil {
+		return err
+	}
 	if mergeResult.DataChanged() && repo.checkoutHooks.Apply != nil && previous == nil {
 		previousRules := repo.IgnoreLines
 		if err = repo.prepareCheckout(); err != nil {
@@ -585,7 +589,7 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 	if err = repo.archiveSyncConflicts(append(historyFiles, mergeResult.reincluded...), mergeResult, context); err != nil {
 		return
 	}
-	if err = repo.archiveUncertainSyncRemovals(latestSyncFiles, latestFiles, cloudLatestFiles, interrupted, removed, mergeResult, context); err != nil {
+	if err = repo.archiveUncertainSyncRemovals(latestSyncFiles, latestFiles, cloudLatestFiles, interrupted, removed, unconfigured, mergeResult, context); err != nil {
 		return
 	}
 
@@ -1136,6 +1140,10 @@ func (repo *Repo) downloadSyncChunks(files []*entity.File, links syncLinkView, t
 	if err != nil {
 		return err
 	}
+	return repo.downloadSyncChunkIDs(ids, traffic, context)
+}
+
+func (repo *Repo) downloadSyncChunkIDs(ids []string, traffic *TrafficStat, context map[string]interface{}) error {
 	stat, err := repo.downloadCloudChunksPut(ids, context)
 	if err != nil {
 		return err

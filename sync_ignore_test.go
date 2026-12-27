@@ -212,6 +212,95 @@ func TestSyncDirectoryRemovalPreservesLocalFiles(t *testing.T) {
 	}
 }
 
+func TestSyncDirectoryOrphanAssets(t *testing.T) {
+	for _, scenario := range []string{"auto", "download", "denied", "configured", "hidden", "ignored"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := t.TempDir()
+			remote := filepath.Join(root, "cloud")
+			writer := newAssetTestRepo(t, root, remote, "writer", false)
+			reader := newAssetTestRepo(t, root, remote, "reader", true)
+			const dir = "20260807000000-abcdefg"
+			const config, rule = "/" + dir + "/meta", "/.siyuan/syncignore"
+			const asset, other = "/" + dir + "/assets/new.pdf", "/assets/ordinary.bin"
+			reader.syncConfigForDocument = func(p string) string {
+				if p == asset {
+					return config
+				}
+				return ""
+			}
+			if scenario != "hidden" {
+				text := ""
+				if scenario == "ignored" {
+					text = config
+				}
+				writeAssetTestFile(t, writer, rule, text, 2)
+			}
+			if scenario == "configured" {
+				writeAssetTestFile(t, writer, config, "config", 2)
+			}
+			writeAssetTestFile(t, writer, asset, "offline edit", 2)
+			writeAssetTestFile(t, writer, other, "ordinary attachment", 2)
+			syncAssetTestRepo(t, writer)
+			apply := reader.Sync
+			if scenario == "download" {
+				apply = reader.SyncDownload
+			}
+			orphan := scenario == "auto" || scenario == "download" || scenario == "denied"
+			chunk := assetTestFile(t, writer, asset).Chunks[0]
+			if scenario == "denied" {
+				if _, _, err := apply(map[string]interface{}{CtxAssetDownloadsAllowed: false}); !errors.Is(err, ErrAssetNotDownloaded) {
+					t.Fatalf("expected unavailable attachment: %v", err)
+				}
+				if _, err := reader.store.Stat(chunk); !os.IsNotExist(err) {
+					t.Fatalf("unexpected download before retry: %v", err)
+				}
+			}
+			checked := false
+			reader.SetCheckoutHooks(CheckoutHooks{Apply: func() error {
+				// 写保护期间不能再为这批附件请求远端分块。
+				if _, err := reader.store.Stat(chunk); orphan != (err == nil) {
+					t.Fatalf("unexpected attachment at start of checkout: %v", err)
+				}
+				checked = true
+				return nil
+			}})
+			merge, _, err := apply(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if orphan && !checked {
+				t.Fatal("missing checkout notification")
+			}
+			reader.SetCheckoutHooks(CheckoutHooks{})
+			for _, p := range []string{asset, other} {
+				file := assetTestFile(t, reader, p)
+				if !reader.deferredVersion(file) {
+					t.Fatalf("unexpectedly installed %s", p)
+				}
+				if _, err = reader.store.Stat(file.Chunks[0]); (err == nil) != (orphan && p == asset) {
+					t.Fatalf("unexpected transfer for %s: %v", p, err)
+				}
+			}
+			history := filepath.Join(reader.HistoryPath, merge.Time.Format(syncHistoryTimeFormat)+"-sync", asset)
+			if !orphan {
+				if _, err = os.Stat(history); !os.IsNotExist(err) {
+					t.Fatalf("unexpected history: %v", err)
+				}
+				return
+			}
+			if err = os.Remove(writer.absPath(asset)); err != nil {
+				t.Fatal(err)
+			}
+			syncAssetTestRepo(t, writer)
+			syncAssetTestRepo(t, reader)
+			content, err := os.ReadFile(history)
+			if err != nil || string(content) != "offline edit" {
+				t.Fatalf("lost offline edit: %q %v", content, err)
+			}
+		})
+	}
+}
+
 func TestSyncDirectoryWithOnlyAssets(t *testing.T) {
 	for _, onDemand := range []bool{false, true} {
 		t.Run(fmt.Sprintf("onDemand=%t", onDemand), func(t *testing.T) {
