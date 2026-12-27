@@ -1234,7 +1234,8 @@ func (repo *Repo) applyAssetChanges(context map[string]interface{}, resuming boo
 		prior := pending.Before[f.Path]
 		source := renames.sources[f.Path]
 		if ignored(f.Path) || ignored(source) {
-			if applied[f.Path] == nil && !repo.matchesIgnoredCopy(f) {
+			// 进度只说明曾经写入。中断后再编辑并忽略文件时，磁盘上可能已没有这个云端版本。
+			if !repo.matchesIgnoredCopy(f) {
 				history = append(history, f)
 			}
 			continue
@@ -1251,12 +1252,18 @@ func (repo *Repo) applyAssetChanges(context map[string]interface{}, resuming boo
 		if err != nil {
 			return err
 		}
-		if !matches && applied[f.Path] == nil {
+		if !matches && applied[f.Path] != nil {
+			// 中断后已经落盘的版本又被编辑或撤销，重试不覆盖本机操作。
+			history = append(history, f)
+		} else if !matches {
 			if err = repo.checkAssetBefore(f.Path, prior); err == nil {
 				err = repo.checkoutFile(f, repo.DataPath, index+1, len(pending.Upserts), context, prior)
 			}
 			if err != nil {
 				if errors.Is(err, ErrIndexFileChanged) {
+					// 本机在传输或暂停期间另有修改。推进同步点前保留未能写入的云端版本，
+					// 否则下一轮只会看到本机一侧的变更。
+					history = append(history, f)
 					localChangeErr = err
 					continue
 				}
@@ -1314,11 +1321,21 @@ func (repo *Repo) applyAssetChanges(context map[string]interface{}, resuming boo
 	if err := repo.checkoutCanceled(); err != nil {
 		return err
 	}
-	// 重新扫描时，新忽略的路径将从同步范围移除，先将尚未落盘的不同云端版本归档。
+	// 这批不同的云端版本只进入同步历史，避免为冲突副本重复写入大型附件。
 	if len(history) > 0 {
-		if err := repo.archiveSyncConflicts(history, &MergeResult{Time: time.Now()}, context); err != nil {
+		if resuming {
+			for _, file := range history {
+				if err := repo.fetchMissingFileChunks(file, context); err != nil {
+					return err
+				}
+			}
+		}
+		archive := &MergeResult{Time: time.Now()}
+		if _, err := repo.writeSyncHistoryFiles(archive, history, context); err != nil {
 			return err
 		}
+		recovery := repo.assetDownloads.state.Recovery
+		recovery.HistoryTimes = append(recovery.HistoryTimes, archive.Time)
 	}
 	if err := repo.UpdateLatest(pending.Index); err != nil {
 		return err
@@ -1383,6 +1400,10 @@ func (repo *Repo) checkAssetBefore(p string, expected *entity.File) error {
 		return err
 	}
 	if !matches {
+		// 外部编辑可能保留原来的大小和时间。既然已确认内容不同，下一轮就不能再沿用这条观察记录。
+		if expected != nil {
+			MarkFileChanged(repo.absPath(expected.Path))
+		}
 		return fmt.Errorf("%w: file changed during recovery: %s", ErrIndexFileChanged, p)
 	}
 	return nil

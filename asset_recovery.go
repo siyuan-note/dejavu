@@ -5,6 +5,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -71,6 +72,7 @@ type assetRecovery struct {
 	Files []*entity.File `json:"files"`
 	// 不能把尚未写入的配置通知为整目录删除。重试可能先清除计划，索引确认前保留原操作。
 	ConfigUpserts map[string]bool `json:"configUpserts,omitempty"`
+	HistoryTimes  []time.Time     `json:"historyTimes,omitempty"`
 }
 
 func (repo *Repo) recordIncomingConfigs(recovery *assetRecovery, files []*entity.File) {
@@ -93,6 +95,7 @@ func (repo *Repo) recordAssetRecovery(pending *assetApply) error {
 	recovery := &assetRecovery{}
 	if previous != nil {
 		recovery.ConfigUpserts = maps.Clone(previous.ConfigUpserts)
+		recovery.HistoryTimes = slices.Clone(previous.HistoryTimes)
 		for _, file := range previous.Files {
 			if !validAssetFile(file) {
 				return ErrAssetDownloadState
@@ -158,6 +161,7 @@ func (repo *Repo) assetDownloadChanges() (string, *MergeResult, error) {
 	if recovery.ID == "" {
 		return "", nil, ErrAssetDownloadState
 	}
+	changes.RecoveryHistory = slices.Clone(recovery.HistoryTimes)
 	for _, file := range recovery.Files {
 		if !validAssetFile(file) {
 			return "", nil, ErrAssetDownloadState

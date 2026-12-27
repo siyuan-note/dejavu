@@ -3,6 +3,7 @@ package dejavu
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -435,6 +436,62 @@ func TestFileStateCacheFailurePreservesAuthenticationErrors(t *testing.T) {
 	}
 	if content, readErr := os.ReadFile(chunkPath); readErr != nil || !bytes.Equal(content, encoded) {
 		t.Fatalf("authentication failure changed original ciphertext: %v", readErr)
+	}
+}
+
+func TestFileStateRetriesDetectedEdits(t *testing.T) {
+	for _, mode := range []string{"sync", "download"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			remote := filepath.Join(root, "cloud")
+			writer := newAssetTestRepo(t, root, remote, "writer", false)
+			reader := newAssetTestRepo(t, root, remote, "reader", false)
+			const p = "/book/reference.txt"
+			writeAssetTestFile(t, writer, p, "before", 2)
+			syncAssetTestRepo(t, writer)
+			syncAssetTestRepo(t, reader)
+			before, err := reader.Index("unchanged", false, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			info, err := os.Stat(reader.absPath(p))
+			if err != nil {
+				t.Fatal(err)
+			}
+			apply := reader.Sync
+			if mode == "download" {
+				apply = reader.SyncDownload
+				if err = os.Remove(writer.absPath(p)); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				writeAssetTestFile(t, writer, p, "remote", 7)
+			}
+			syncAssetTestRepo(t, writer)
+			// 模拟外部程序保留文件属性，快速扫描没有看到变化，覆盖前的内容检查才发现差异。
+			writeFileStateTest(t, reader, p, "edited", info.ModTime())
+			if idx, err := reader.Index("fast", false, nil); err != nil || idx.ID != before.ID {
+				t.Fatalf("expected a cached observation: %v", err)
+			}
+			if _, _, err = apply(nil); !errors.Is(err, ErrIndexFileChanged) {
+				t.Fatalf("expected an edit before checkout: %v", err)
+			}
+			requireSyncText(t, reader, p, "edited")
+			next, err := reader.Index("retry", false, nil)
+			if err != nil || snapshotFileStateContent(t, reader, next, p) != "edited" {
+				t.Fatalf("retry kept the stale observation: %v", err)
+			}
+			merge, _, err := apply(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "download" {
+				data, readErr := os.ReadFile(filepath.Join(reader.HistoryPath, merge.Time.Format(syncHistoryTimeFormat)+"-sync", p))
+				if readErr != nil || string(data) != "edited" {
+					t.Fatalf("missing local edit after explicit download: %q %v", data, readErr)
+				}
+			}
+		})
 	}
 }
 

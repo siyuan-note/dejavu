@@ -55,8 +55,9 @@ type MergeResult struct {
 	Time                        time.Time
 	Upserts, Removes, Conflicts []*entity.File
 	ConflictDetails             []*ConflictDetail
-	HistoryPaths                []string  // 已生成同步历史的文件路径
-	AdditionalHistoryTime       time.Time `json:"-"` // 同一路径两个版本分别归档时，另一份历史所在的时间目录
+	HistoryPaths                []string    // 已生成同步历史的文件路径
+	AdditionalHistoryTime       time.Time   `json:"-"` // 同一路径两个版本分别归档时，另一份历史所在的时间目录
+	RecoveryHistory             []time.Time `json:"-"` // 按需下载中断时另存的同步历史，确认恢复记录后索引
 	reincluded                  []*entity.File
 	archivedDirs                map[string]string
 
