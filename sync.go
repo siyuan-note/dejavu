@@ -293,13 +293,13 @@ func (repo *Repo) sync(context map[string]interface{}, pendingHistory string) (m
 
 	if cloudLatest.ID == latest.ID {
 		if base.verifiedHead != syncHeadKey(cloudLatest) {
-			conflicts := legacySyncConflicts{}
-			files, fetchErr := repo.fetchSyncFiles(cloudLatest, trafficStat, context, conflicts)
+			recovery := &legacySyncRecovery{}
+			files, fetchErr := repo.fetchSyncFiles(cloudLatest, trafficStat, context, recovery)
 			if fetchErr != nil {
 				return mergeResult, trafficStat, fetchErr
 			}
-			if len(conflicts) > 0 {
-				err = repo.sync0(context, base, cloudLatest, latest, files, conflicts, mergeResult, trafficStat, nil)
+			if len(recovery.versions) > 0 {
+				err = repo.sync0(context, base, cloudLatest, latest, files, recovery, mergeResult, trafficStat, nil)
 				return
 			}
 			err = repo.updateVerifiedSyncSource(latest, cloudLatest)
@@ -316,18 +316,19 @@ func (repo *Repo) sync(context map[string]interface{}, pendingHistory string) (m
 		return
 	}
 
-	conflicts := legacySyncConflicts{}
-	cloudFiles, err := repo.fetchSyncFiles(cloudLatest, trafficStat, context, conflicts)
+	recovery := &legacySyncRecovery{}
+	cloudFiles, err := repo.fetchSyncFiles(cloudLatest, trafficStat, context, recovery)
 	if err != nil {
 		return
 	}
-	err = repo.sync0(context, base, cloudLatest, latest, cloudFiles, conflicts, mergeResult, trafficStat, nil)
+	err = repo.sync0(context, base, cloudLatest, latest, cloudFiles, recovery, mergeResult, trafficStat, nil)
 	return
 }
 
 // sync0 在应用前重新索引时，复用本轮锁内已经核对的云端文件。
 func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, cloudLatest, latest *entity.Index, cloudLatestFiles []*entity.File,
-	conflicts legacySyncConflicts, mergeResult *MergeResult, trafficStat *TrafficStat, previous *syncLinkView) (err error) {
+	recovery *legacySyncRecovery, mergeResult *MergeResult, trafficStat *TrafficStat, previous *syncLinkView) (err error) {
+	conflicts := recovery.versions
 	originalCloudFiles := cloudLatestFiles
 	downloadPaths, err := repo.planDownloadPaths(cloudLatestFiles)
 	if err != nil {
@@ -346,6 +347,7 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 		return
 	}
 	latestSyncFiles := cloudLatestFiles
+	baselineVersions := conflicts
 	var baselineSizeErr error
 	if latestSync.ID != cloudLatest.ID {
 		latestSyncFiles, err = repo.readSyncIndexFiles(latestSync)
@@ -353,7 +355,16 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 			logging.LogErrorf("get latest sync files failed: %s", err)
 			return
 		}
-		baselineSizeErr = conflicts.checkSize(latestSync, latestSyncFiles, err)
+		if err != nil {
+			// 当前清单核实的本地版本不能代表另一份同步点。让旧同步点按自身清单重新核对。
+			if len(recovery.displaced) > 0 {
+				baselineVersions = maps.Clone(conflicts)
+				for p := range recovery.displaced {
+					delete(baselineVersions, p)
+				}
+			}
+			baselineSizeErr = baselineVersions.checkSize(latestSync, latestSyncFiles)
+		}
 	} else if !sameSyncManifest(latestSync, cloudLatest) {
 		return cloud.ErrCloudCheckFailed
 	}
@@ -409,7 +420,7 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 			}
 			pending = append(pending, v.Base)
 		}
-		inherited, err = repo.legacyBaselineConflicts(latestSync, latestSyncFiles, pending, conflicts, baselineSizeErr, trafficStat, context)
+		inherited, err = repo.legacyBaselineConflicts(latestSync, latestSyncFiles, pending, baselineVersions, baselineSizeErr, trafficStat, context)
 		if err != nil {
 			return err
 		}
@@ -418,6 +429,7 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 	localChanged := len(conflicts) != 0
 	localRemoved := len(interrupted) != 0
 	var historyFiles []*entity.File
+	displaced := maps.Clone(recovery.displaced)
 	legacyTimes := map[string]int64{}
 	cloudFileVersions := map[string]*entity.File{}
 	joining := latestSync.ID == "" && cloudLatest.ID != ""
@@ -481,6 +493,22 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 			logging.LogWarnf("ignored tmp file [%s]", versions.Path)
 		}
 		decision = resolvedDecision
+		// 工作区与清单一致时只归档旧对象，不改变合并决策。若本机又有编辑或删除，
+		// 原冲突仍按正常规则处理，旧对象另存，避免两份历史写到同一路径。
+		if other := displaced[versions.Path]; other != nil && decision.HistoryFile == nil &&
+			decision.ConflictType == "" && equalFileContent(versions.Local, versions.Cloud) {
+			historyFiles = append(historyFiles, other)
+			mergeResult.ConflictDetails = append(mergeResult.ConflictDetails, &ConflictDetail{
+				Path: versions.Path, Type: ConflictTypeLocalUpsertCloudUpsert, Base: versions.Base,
+				Local: versions.Local, Cloud: other, Winner: ConflictSideLocal,
+			})
+			mergeResult.Conflicts = append(mergeResult.Conflicts, other)
+			if equalFile(versions.Local, other) {
+				// 同秒同大小的另一版仍可能在旧客户端的工作区中。
+				recordLegacyDownloadTime(legacyTimes, versions.Local, other)
+			}
+			delete(displaced, versions.Path)
+		}
 		if nil != decision.HistoryFile {
 			historyFiles = append(historyFiles, decision.HistoryFile)
 		}
@@ -597,7 +625,7 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 				}
 			}
 			next := &MergeResult{Time: mergeResult.Time, RecoveredPublication: mergeResult.RecoveredPublication}
-			err = repo.sync0(context, base, cloudLatest, fresh, originalCloudFiles, conflicts, next, trafficStat, &links)
+			err = repo.sync0(context, base, cloudLatest, fresh, originalCloudFiles, recovery, next, trafficStat, &links)
 			*mergeResult = *next
 			return
 		}
@@ -614,6 +642,9 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 		return
 	}
 	if err = repo.archiveUncertainSyncRemovals(latestSyncFiles, latestFiles, cloudLatestFiles, interrupted, removed, unconfigured, mergeResult, context); err != nil {
+		return
+	}
+	if err = repo.archiveDisplacedLegacyFiles(displaced, mergeResult, context); err != nil {
 		return
 	}
 

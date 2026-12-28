@@ -13,8 +13,14 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-// 按路径暂存云端原始记录，不能用相同的 ID 覆盖本地历史。
+// 按路径暂存快照对应的旧记录，不能用相同的 ID 覆盖本地历史。
 type legacySyncConflicts map[string]*entity.File
+
+// 仅双向合并允许恢复分歧。官方云的旧对象可能早于快照清单所指的版本，单独保留它用于归档。
+type legacySyncRecovery struct {
+	versions  legacySyncConflicts
+	displaced map[string]*entity.File
+}
 
 func isLegacySyncConflict(local, remote *entity.File) bool {
 	return local.Path == remote.Path && local.SecUpdated() == remote.SecUpdated() &&
@@ -23,11 +29,7 @@ func isLegacySyncConflict(local, remote *entity.File) bool {
 }
 
 // 旧客户端可能按本地对象计算了快照大小，但云端同名对象仍保留更早版本。
-// 只接受能由完整本地或完整云端清单解释的总大小，不能通过重算总大小掩盖其他缺失。
-func (conflicts legacySyncConflicts) checkSize(index *entity.Index, files []*entity.File, sizeErr error) error {
-	if sizeErr == nil || files == nil || len(conflicts) == 0 {
-		return sizeErr
-	}
+func (conflicts legacySyncConflicts) checkSize(index *entity.Index, files []*entity.File) error {
 	var size int64
 	for _, file := range files {
 		if remote := conflicts[file.Path]; remote != nil && remote.ID == file.ID {
@@ -35,31 +37,60 @@ func (conflicts legacySyncConflicts) checkSize(index *entity.Index, files []*ent
 		}
 		size += file.Size
 	}
-	if size != index.Size {
-		return sizeErr
-	}
-	return nil
+	return checkSyncIndexSize(index, size)
 }
 
-func (repo *Repo) prepareLegacySyncFiles(files []*entity.File, conflicts legacySyncConflicts, context map[string]interface{}) error {
+func (repo *Repo) prepareLegacySyncFiles(files []*entity.File, recovery *legacySyncRecovery, context map[string]interface{}) error {
 	for i, local := range files {
-		remote := conflicts[local.Path]
-		if remote == nil {
+		version := recovery.versions[local.Path]
+		if version == nil {
 			continue
 		}
 		if err := repo.checkoutCanceled(); err != nil {
 			return err
 		}
+		remote := recovery.displaced[local.Path]
+		if remote == nil {
+			remote = version
+		}
 		if err := repo.verifyLegacyPair(local, remote, context); err != nil {
 			return err
 		}
-		// 归档和合并都会按 ID 再取文件。为云端版本建立独立对象，保留原索引和历史引用。
-		copyFile := *remote
+		// 归档和合并都会按 ID 再取文件。为快照版本建立独立对象，保留原索引和历史引用。
+		copyFile := *version
 		if err := repo.putRecoveredFile(&copyFile); err != nil {
 			return err
 		}
 		files[i] = &copyFile
+		if remote != version {
+			other := *remote
+			if err := repo.putRecoveredFile(&other); err != nil {
+				return err
+			}
+			recovery.displaced[local.Path] = &other
+		}
 	}
+	return nil
+}
+
+func (repo *Repo) archiveDisplacedLegacyFiles(displaced map[string]*entity.File, merge *MergeResult, context map[string]interface{}) error {
+	if len(displaced) == 0 {
+		return nil
+	}
+	files := slices.Collect(maps.Values(displaced))
+	if len(merge.HistoryPaths) == 0 {
+		_, err := repo.writeSyncHistoryFiles(merge, files, context)
+		return err
+	}
+	if !merge.AdditionalHistoryTime.IsZero() {
+		// 缺少笔记本配置时两个目录均可能已有同名历史，按对象 ID 隔离额外版本。
+		return repo.archiveDiscardedDownloadPaths(files, merge, context)
+	}
+	second := &MergeResult{Time: merge.Time}
+	if _, err := repo.writeSyncHistoryFiles(second, files, context); err != nil {
+		return err
+	}
+	merge.AdditionalHistoryTime = second.Time
 	return nil
 }
 
@@ -193,7 +224,7 @@ func (repo *Repo) legacyBaselineConflicts(index *entity.Index, files, pending []
 		return nil, err
 	}
 	if sizeErr != nil {
-		if err := originals.checkSize(index, files, sizeErr); err != nil {
+		if err := originals.checkSize(index, files); err != nil {
 			return nil, err
 		}
 		if err := repo.checkFileVersions(index, files, originals); err != nil {

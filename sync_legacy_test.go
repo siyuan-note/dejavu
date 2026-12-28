@@ -1,6 +1,7 @@
 package dejavu
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -8,11 +9,13 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/siyuan-note/dejavu/cloud"
 	"github.com/siyuan-note/dejavu/entity"
+	"github.com/siyuan-note/dejavu/util"
 	"github.com/studio-b12/gowebdav"
 	"golang.org/x/net/webdav"
 )
@@ -267,7 +270,7 @@ func TestLegacySyncRecoveryFailsClosed(t *testing.T) {
 	head := requireSyncBaseline(t, a)
 	wrong := *head
 	wrong.Size++
-	if _, err := b.fetchSyncFiles(&wrong, &TrafficStat{}, nil, legacySyncConflicts{}); !errors.Is(err, cloud.ErrCloudCheckFailed) {
+	if _, err := b.fetchSyncFiles(&wrong, &TrafficStat{}, nil, &legacySyncRecovery{}); !errors.Is(err, cloud.ErrCloudCheckFailed) {
 		t.Fatalf("unexplained size: %v", err)
 	}
 	key, _ := objectKey(remote.Chunks[0])
@@ -334,34 +337,268 @@ func TestLegacySyncRecoverySiYuanRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	b.cloud = legacySiYuanServer(t, a, b, nil, remote.ID, remote.Chunks[0])
+	recovery := &legacySyncRecovery{}
+	files, err := b.fetchSyncFiles(head, &TrafficStat{}, nil, recovery)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := filesByPath(files)[path]
+	if f == nil || f.ID != remote.ContentID() || !equalFileContent(f, remote) || !equalFileContent(recovery.versions[path], remote) {
+		t.Fatal("lost cloud version")
+	}
+	old, err := b.GetFile(local.ID)
+	if err != nil || !equalFileContent(old, local) {
+		t.Fatalf("changed local history: %v", err)
+	}
+}
+
+func legacySiYuanServer(t *testing.T, source, reader *Repo, manifest *entity.CheckIndex, ids ...string) *cloud.SiYuan {
+	t.Helper()
+	var packed []byte
+	if manifest != nil {
+		raw, err := json.Marshal(manifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		packed = source.store.compressEncoder.EncodeAll(raw, nil)
+	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/apis/siyuan/dejavu/addTraffic" {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte("{\"code\":0}"))
 			return
 		}
-		for _, id := range []string{remote.ID, remote.Chunks[0]} {
+		if manifest != nil && r.URL.Path == "/siyuan/test/repo/main/check/indexes/"+manifest.ID {
+			_, _ = w.Write(packed)
+			return
+		}
+		for _, id := range ids {
 			key, _ := objectKey(id)
 			if r.URL.Path == "/siyuan/test/repo/main/"+key {
-				http.ServeFile(w, r, filepath.Join(a.Path, key))
+				http.ServeFile(w, r, filepath.Join(source.Path, key))
 				return
 			}
 		}
 		http.NotFound(w, r)
 	}))
 	t.Cleanup(server.Close)
-	b.cloud = cloud.NewSiYuan(&cloud.BaseCloud{Conf: &cloud.Conf{Server: server.URL, Endpoint: server.URL + "/", UserID: "test", Dir: "main", RepoPath: b.Path}})
-	conflicts := legacySyncConflicts{}
-	files, err := b.fetchSyncFiles(head, &TrafficStat{}, nil, conflicts)
+	return cloud.NewSiYuan(&cloud.BaseCloud{Conf: &cloud.Conf{Server: server.URL, Endpoint: server.URL + "/", UserID: "test", Dir: "main", RepoPath: reader.Path}})
+}
+
+func TestSiYuanLegacySyncMixedManifest(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "cloud")
+	a, b := newAssetTestRepo(t, root, dir, "a", false), newAssetTestRepo(t, root, dir, "b", false)
+	x := timedLegacyFile(t, a, "/x.txt", "old x", 1700000005000)
+	y := timedLegacyFile(t, a, "/y.txt", "cloud y", 1700000006000)
+	local := timedLegacyFile(t, b, x.Path, "local x", x.Updated)
+	old := timedLegacyFile(t, b, y.Path, "old y", y.Updated)
+	head, err := b.Latest()
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := filesByPath(files)[path]
-	if f == nil || f.ID != remote.ContentID() || !equalFileContent(f, remote) || !equalFileContent(conflicts[path], remote) {
-		t.Fatal("lost cloud version")
+	index := *head
+	records, err := b.syncIndexFiles(&index)
+	if err != nil {
+		t.Fatal(err)
 	}
-	old, err := b.GetFile(local.ID)
-	if err != nil || !equalFileContent(old, local) {
-		t.Fatalf("changed local history: %v", err)
+	for i, file := range records {
+		if file.ID == y.ID {
+			records[i] = y
+		}
+	}
+	manifest := newCloudCheckIndex(index.ID, records)
+	index.CheckIndexID = manifest.ID
+	index.FileVersionsMAC = b.fileVersionsMAC(index.ID, records)
+	b.cloud = legacySiYuanServer(t, a, b, manifest, x.ID, y.ID, x.Chunks[0], y.Chunks[0])
+	// 本地总大小恰好与索引一致，也不能代替清单选出的两个版本的总大小。
+	if _, err = b.fetchSyncFiles(&index, &TrafficStat{}, nil, &legacySyncRecovery{}); !errors.Is(err, cloud.ErrCloudCheckFailed) {
+		t.Fatalf("accepted local size despite mixed manifest: %v", err)
+	}
+	index.Size += y.Size - old.Size
+	recovery := &legacySyncRecovery{}
+	files, err := b.fetchSyncFiles(&index, &TrafficStat{}, nil, recovery)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := filesByPath(files)
+	if !equalFileContent(got[x.Path], local) || !equalFileContent(got[y.Path], y) ||
+		len(recovery.displaced) != 1 || !equalFileContent(recovery.displaced[x.Path], x) {
+		t.Fatal("did not select the manifest version per file")
+	}
+}
+
+func TestSiYuanLegacySyncManifestRecovery(t *testing.T) {
+	for _, mode := range []string{"keep", "delete", "edit", "same size", "previous baseline",
+		"manual", "unknown", "size", "proof", "missing cloud chunk", "missing local chunk"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "cloud")
+			a, b := newAssetTestRepo(t, root, dir, "a", false), newAssetTestRepo(t, root, dir, "b", mode == "same size")
+			const path = "/ordinary.txt"
+			older, current := "first version", "second version"
+			if mode == "same size" {
+				older = "first version!"
+			}
+			remote := timedLegacyFile(t, a, path, older, 1700000005000)
+			local := timedLegacyFile(t, b, path, current, 1700000005000)
+			if local.ID != remote.ID {
+				t.Fatal("expected colliding legacy IDs")
+			}
+			// 旧客户端按本地版本生成快照和校验清单，云端旧 ID 下仍是另一份文件。
+			index, err := b.Latest()
+			if err != nil {
+				t.Fatal(err)
+			}
+			head := *index
+			records, err := b.syncIndexFiles(&head)
+			if err != nil {
+				t.Fatal(err)
+			}
+			manifest := newCloudCheckIndex(head.ID, records)
+			head.CheckIndexID = manifest.ID
+			switch mode {
+			case "unknown":
+				for _, entry := range manifest.Files {
+					if entry.ID == local.ID {
+						entry.Chunks = []string{util.RandHash()}
+					}
+				}
+			case "size":
+				head.Size += remote.Size - local.Size
+			case "proof":
+				for i, file := range records {
+					if file.ID == local.ID {
+						records[i] = remote
+					}
+				}
+				head.FileVersionsMAC = b.fileVersionsMAC(head.ID, records)
+			case "missing local chunk":
+				key, _ := objectKey(local.Chunks[0])
+				if err = os.Remove(filepath.Join(b.Path, key)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err = b.store.PutIndex(&head); err != nil {
+				t.Fatal(err)
+			}
+			baseIndex := &head
+			if mode == "previous baseline" {
+				baseIndex, err = a.Latest()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = b.store.PutIndex(baseIndex); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err = b.updateLatestSyncSource(baseIndex); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "delete" || mode == "edit" {
+				if mode == "edit" {
+					writeAssetTestFile(t, b, path, "new local edit", 5)
+				} else if err = os.Remove(b.absPath(path)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err = b.Index("changed after sync", true, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ids := []string{remote.ID}
+			if mode != "missing cloud chunk" {
+				ids = append(ids, remote.Chunks...)
+			}
+			backend := b.cloud
+			b.cloud = legacySiYuanServer(t, a, b, manifest, ids...)
+			recovery := &legacySyncRecovery{}
+			if mode == "manual" {
+				recovery = nil
+			}
+			stats := &TrafficStat{m: &sync.Mutex{}}
+			files, err := b.fetchSyncFiles(&head, stats, nil, recovery)
+			b.cloud = backend
+			switch mode {
+			case "keep", "delete", "edit", "same size", "previous baseline":
+				if err != nil {
+					t.Fatal(err)
+				}
+			default:
+				want := ErrCloudHistoryMismatch
+				if mode == "size" {
+					want = cloud.ErrCloudCheckFailed
+				}
+				if files != nil || !errors.Is(err, want) || requireSyncBaseline(t, b).ID != head.ID {
+					t.Fatalf("unsafe recovery: %v", err)
+				}
+				requireSyncText(t, b, path, current)
+				return
+			}
+			if got := filesByPath(files)[path]; got == nil || got.ID != local.ContentID() || !equalFileContent(got, local) {
+				t.Fatalf("did not recover manifest version: %+v", got)
+			}
+			// 复用本地后端验证后续合并、发布和新设备下载，无需真实官方云账号。
+			syncAssetTestRepo(t, a)
+			if _, err = backend.UploadObject("indexes/"+head.ID, true); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = backend.UploadBytes(cloudLatestRef, []byte(head.ID), true); err != nil {
+				t.Fatal(err)
+			}
+			if err = b.tryLockCloud(b.DeviceID, nil); err != nil {
+				t.Fatal(err)
+			}
+			merge := &MergeResult{Time: time.Now()}
+			func() {
+				defer b.unlockCloud(nil)
+				latest, err := b.Latest()
+				if err != nil {
+					t.Fatal(err)
+				}
+				var base cloudSyncBase
+				if _, _, err = b.downloadSyncHead(latest, nil, cloudIndexFresh, &base); err != nil {
+					t.Fatal(err)
+				}
+				if err = b.sync0(nil, base, &head, latest, files, recovery, merge, stats, nil); err != nil {
+					t.Fatal(err)
+				}
+			}()
+			want := current
+			if mode != "delete" && mode != "edit" {
+				requireLegacyHistory(t, b, merge, path, older)
+			} else {
+				want = "new local edit"
+				requireLegacyHistory(t, b, merge, path, current)
+				extra := filepath.Join(b.HistoryPath, merge.AdditionalHistoryTime.Format(syncHistoryTimeFormat)+"-sync", path)
+				if data, err := os.ReadFile(extra); err != nil || string(data) != older {
+					t.Fatalf("missing other version in history: %q %v", data, err)
+				}
+			}
+			if got := requireSyncBaseline(t, b); got.ID == head.ID || slices.Contains(got.Files, local.ID) {
+				t.Fatalf("published ambiguous ID: %+v", got)
+			}
+			original, err := b.store.readFile(local.ID)
+			if err != nil || !equalFileContent(original, local) {
+				t.Fatalf("overwrote original local file: %v", err)
+			}
+			if _, original, err = b.downloadCloudFile(remote.ID, 1, 1, nil); err != nil || !equalFileContent(original, remote) {
+				t.Fatalf("overwrote original cloud file: %v", err)
+			}
+			c := newAssetTestRepo(t, root, dir, "c", false)
+			syncAssetTestRepo(t, c)
+			for _, r := range []*Repo{b, c} {
+				if mode == "delete" {
+					if _, err := os.Stat(r.absPath(path)); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("resurrected deleted file: %v", err)
+					}
+				} else {
+					requireSyncText(t, r, path, want)
+					if mode == "same size" && equalFile(assetTestFile(t, r, path), remote) {
+						t.Fatal("legacy client would skip the changed content")
+					}
+				}
+			}
+		})
 	}
 }

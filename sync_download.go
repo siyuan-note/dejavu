@@ -78,11 +78,15 @@ func (repo *Repo) readSyncIndexFiles(index *entity.Index) ([]*entity.File, error
 		size += file.Size
 		files = append(files, file)
 	}
+	// 本地同 ID 的旧对象可能使总大小不符。只允许用逐个核实的快照版本再校验一次。
+	return files, checkSyncIndexSize(index, size)
+}
+
+func checkSyncIndexSize(index *entity.Index, size int64) error {
 	if (index.Size != 0 || index.AesKeyVerifyVal != "") && size != index.Size {
-		// 本地同 ID 的旧对象可能使总大小不符。只允许用逐个核实的云端版本再校验一次。
-		return files, fmt.Errorf("%w: inconsistent size in sync index %s", cloud.ErrCloudCheckFailed, index.ID)
+		return fmt.Errorf("%w: inconsistent size in sync index %s", cloud.ErrCloudCheckFailed, index.ID)
 	}
-	return files, nil
+	return nil
 }
 
 func (repo *Repo) downloadMissingSyncFiles(index *entity.Index, traffic *TrafficStat, check *legacyFileCheck, context map[string]interface{}) ([]*entity.File, map[string]legacyFileVersion, error) {
@@ -112,7 +116,7 @@ type syncPrefetch struct {
 	versions     map[string]legacyFileVersion
 }
 
-func (repo *Repo) fetchSyncFiles(index *entity.Index, traffic *TrafficStat, context map[string]interface{}, conflicts legacySyncConflicts) ([]*entity.File, error) {
+func (repo *Repo) fetchSyncFiles(index *entity.Index, traffic *TrafficStat, context map[string]interface{}, recovery *legacySyncRecovery) ([]*entity.File, error) {
 	check := repo.newLegacyFileCheck(index, false)
 	defer check.addTraffic(traffic)
 	_, downloaded, err := repo.downloadMissingSyncFiles(index, traffic, check, context)
@@ -121,7 +125,7 @@ func (repo *Repo) fetchSyncFiles(index *entity.Index, traffic *TrafficStat, cont
 	}
 
 	files, sizeErr := repo.readSyncIndexFiles(index)
-	if sizeErr != nil && (files == nil || conflicts == nil) {
+	if sizeErr != nil && (files == nil || recovery == nil) {
 		return nil, sizeErr
 	}
 	base, err := repo.localSyncBaseline()
@@ -139,16 +143,23 @@ func (repo *Repo) fetchSyncFiles(index *entity.Index, traffic *TrafficStat, cont
 		maps.Copy(prefetch.versions, downloaded)
 		downloaded = prefetch.versions
 	}
-	if err = repo.verifyLegacySyncFiles(files, downloaded, traffic, context, conflicts, index, check); err != nil {
+	if err = repo.verifyLegacySyncFiles(files, downloaded, traffic, context, recovery, index, check); err != nil {
 		return nil, err
 	}
-	if err = conflicts.checkSize(index, files, sizeErr); err != nil {
-		return nil, err
+	if recovery == nil || len(recovery.versions) == 0 {
+		if sizeErr != nil {
+			return nil, sizeErr
+		}
+		return files, nil
 	}
-	if len(conflicts) != 0 {
-		if err = repo.prepareLegacySyncFiles(files, conflicts, context); err != nil {
+	// 清单可能分别指向本地和远端版本。恢复时按清单选出的整组记录重新核对，不能混用另一版大小。
+	if sizeErr != nil || len(recovery.displaced) > 0 {
+		if err = recovery.versions.checkSize(index, files); err != nil {
 			return nil, err
 		}
+	}
+	if err = repo.prepareLegacySyncFiles(files, recovery, context); err != nil {
+		return nil, err
 	}
 	return files, nil
 }
@@ -156,7 +167,7 @@ func (repo *Repo) fetchSyncFiles(index *entity.Index, traffic *TrafficStat, cont
 // EvtVerifyLegacySyncFiles 报告当前快照已核对的旧文件数和总数，包含从同一来源恢复的进度。
 const EvtVerifyLegacySyncFiles = "repo.verifyLegacySyncFiles"
 
-func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[string]legacyFileVersion, traffic *TrafficStat, context map[string]interface{}, conflicts legacySyncConflicts, index *entity.Index, check *legacyFileCheck) error {
+func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[string]legacyFileVersion, traffic *TrafficStat, context map[string]interface{}, recovery *legacySyncRecovery, index *entity.Index, check *legacyFileCheck) error {
 	// 3.9.0 及更早版本的同步基点可能已经复用了同路径、同秒但分块不同的旧文件。
 	// 只有当前来源已核实的版本和本轮直接从云端获取的版本可以作为复用分块的依据。
 	// 历史快照独立核对，不能覆盖当前同步的断点进度。
@@ -170,7 +181,7 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 	if cache {
 		saved = repo.readLegacySyncFiles()
 	}
-	// 摘要不匹配可能是本地同 ID 的旧文件有分歧。核实后按云端原始记录再次校验，不能用续传缓存绕过摘要。
+	// 摘要不匹配可能是本地同 ID 的旧文件有分歧。核实后按快照对应的记录再次校验，不能用续传缓存绕过摘要。
 	hasProof := index != nil && len(index.FileVersionsMAC) != 0
 	matched := hasProof && hmac.Equal(index.FileVersionsMAC, repo.fileVersionsMAC(head, files))
 	manual := traffic.s3Legacy != nil && traffic.s3Legacy.manual
@@ -178,6 +189,11 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 	// 不能把本轮与摘要不符的记录写成该快照的续传依据。
 	cache = cache && (!hasProof || matched)
 	current := make(map[string]legacyFileVersion)
+	var conflicts legacySyncConflicts
+	if recovery != nil {
+		*recovery = legacySyncRecovery{versions: legacySyncConflicts{}}
+		conflicts = recovery.versions
+	}
 	var exactTimes legacySyncConflicts
 	finish := func() error {
 		if err := repo.checkoutCanceled(); err != nil {
@@ -341,6 +357,7 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 			}
 			stat, listed := versions[file.ID]
 			var record legacyFileVersion
+			var displaced *entity.File
 			remote := file
 			localMatch := listed && repo.isCloudS3() && repo.matchesStoredLegacyFile(file, stat)
 			if localMatch {
@@ -372,7 +389,13 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 						return fmt.Errorf("%w: missing cloud file %s: %w", cloud.ErrCloudCheckFailed, file.ID, cloud.ErrCloudObjectNotFound)
 					}
 				} else if err = check.verify(remote, false); err != nil {
-					return err
+					// 旧客户端按本地版本生成清单，但云端同 ID 的对象可能没有被覆盖。仅允许双向同步
+					// 用完整匹配该清单的本地旧记录恢复，准备合并时仍须读回并验证双方的全部分块。
+					if recovery == nil || !errors.Is(err, ErrCloudHistoryMismatch) ||
+						!isLegacySyncConflict(file, remote) || check.verify(file, false) != nil {
+						return err
+					}
+					displaced = remote
 				}
 			}
 			mu.Lock()
@@ -386,6 +409,12 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 					traffic.s3Legacy.missing = make(map[string]bool)
 				}
 				traffic.s3Legacy.missing[file.ID] = true
+			} else if displaced != nil {
+				if recovery.displaced == nil {
+					recovery.displaced = make(map[string]*entity.File)
+				}
+				recovery.displaced[file.Path] = displaced
+				conflicts[file.Path] = file
 			} else if conflicts == nil && file.Updated != remote.Updated && (manual || hasProof || index == nil) && equalSyncFileVersion(file, remote) && isLegacySyncConflict(file, remote) {
 				if exactTimes == nil {
 					exactTimes = legacySyncConflicts{}
