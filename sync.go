@@ -1152,7 +1152,7 @@ func (repo *Repo) getSyncCloudFiles(cloudLatest *entity.Index, preview bool, con
 		if availableSize <= cloudLatest.Size || availableSize <= latest.Size {
 			return nil, trafficStat, ErrCloudStorageSizeExceeded
 		}
-		var downloaded map[string]legacyFileVersion
+		var downloaded map[string]syncObjectVersion
 		files, downloaded, err = repo.downloadMissingSyncFiles(cloudLatest, traffic, check, context)
 		if err != nil {
 			return
@@ -1456,9 +1456,9 @@ func (repo *Repo) downloadCloudFilesPut(fileIDs []string, check *legacyFileCheck
 		if fromCloud {
 			if version != file.ID {
 				if stat.CloudFileVersions == nil {
-					stat.CloudFileVersions = make(map[string]legacyFileVersion)
+					stat.CloudFileVersions = make(map[string]syncObjectVersion)
 				}
-				stat.CloudFileVersions[file.ID] = repo.legacyVersion(version, downloaded)
+				stat.CloudFileVersions[file.ID] = repo.syncVersion(version, downloaded)
 			}
 		}
 		retLock.Unlock()
@@ -2487,7 +2487,7 @@ func (repo *Repo) missingSyncObjects(ids, chunks []string, trafficStat *TrafficS
 		if trafficStat.s3Legacy != nil && trafficStat.s3Legacy.manual {
 			start, reads, bytes := time.Now(), trafficStat.APIGet, trafficStat.DownloadBytes
 			defer func() {
-				logging.LogInfof("S3 sync object verification [objects=%d, chunks=%d, requests=%d, downloaded=%d, cost=%s]", len(ids), len(chunks), trafficStat.APIGet-reads, trafficStat.DownloadBytes-bytes, time.Since(start))
+				logging.LogInfof("S3 sync object verification [objects=%d, chunks=%d, reused=%d, requests=%d, downloaded=%d, cost=%s]", len(ids), len(chunks), trafficStat.s3Legacy.reusedObjects, trafficStat.APIGet-reads, trafficStat.DownloadBytes-bytes, time.Since(start))
 			}()
 			eventbus.Publish(eventbus.EvtCloudBeforeFixObjects, context, 0, len(ids))
 		}
@@ -2592,24 +2592,24 @@ func (repo *Repo) readLegacySyncFile(id string) (*entity.File, error) {
 	return file, err
 }
 
-func (repo *Repo) readLegacyFileVersion(id string) (*entity.File, legacyFileVersion, int64, error) {
+func (repo *Repo) readLegacyFileVersion(id string) (*entity.File, syncObjectVersion, int64, error) {
 	key, err := objectKey(id)
 	if err != nil {
-		return nil, legacyFileVersion{}, 0, err
+		return nil, syncObjectVersion{}, 0, err
 	}
 	data, err := repo.downloadFileRecord(key)
 	n := int64(len(data.encoded))
 	if errors.Is(err, cloud.ErrCloudObjectNotFound) {
-		return nil, legacyFileVersion{}, n, nil
+		return nil, syncObjectVersion{}, n, nil
 	}
 	if err != nil {
-		return nil, legacyFileVersion{}, n, err
+		return nil, syncObjectVersion{}, n, err
 	}
 	file, err := decodeCloudFile(id, data.decoded)
 	if err != nil {
-		return nil, legacyFileVersion{}, n, err
+		return nil, syncObjectVersion{}, n, err
 	}
-	return file, repo.legacyVersion(file.ContentID(), data), n, nil
+	return file, repo.syncVersion(file.ContentID(), data), n, nil
 }
 
 func (repo *Repo) latestSync(context map[string]interface{}) (*entity.Index, error) {

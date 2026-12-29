@@ -14,7 +14,8 @@ import (
 // 但不能据此跳过上传核验，也不能用它证明旧文件引用的分块仍可恢复。
 type s3LegacyVerification struct {
 	manual, repairMissing bool
-	versions              map[string]legacyFileVersion
+	reusedObjects         int
+	versions              map[string]syncObjectVersion
 	listed                map[string]cloud.SyncObjectStat
 	missing               map[string]bool
 }
@@ -54,15 +55,15 @@ func (v *s3LegacyVerification) checkListed(id string, stat cloud.SyncObjectStat)
 	return !(stat.Size == 0 && prior.Size > 0) && !stat.ConflictsWith(prior)
 }
 
-func (v *s3LegacyVerification) remember(id string, version legacyFileVersion) {
+func (v *s3LegacyVerification) remember(id string, version syncObjectVersion) {
 	if v.versions == nil {
-		v.versions = make(map[string]legacyFileVersion)
+		v.versions = make(map[string]syncObjectVersion)
 	}
 	v.versions[id] = version
 }
 
-func (repo *Repo) legacyVersion(content string, data downloadedObject) legacyFileVersion {
-	v := legacyFileVersion{Content: content, ETag: strongFileETag(data.etag)}
+func (repo *Repo) syncVersion(content string, data downloadedObject) syncObjectVersion {
+	v := syncObjectVersion{Content: content, ETag: strongFileETag(data.etag)}
 	if repo.isCloudS3() {
 		v.Size = int64(len(data.encoded))
 		if v.ETag != "" {
@@ -75,7 +76,7 @@ func (repo *Repo) legacyVersion(content string, data downloadedObject) legacyFil
 	return v
 }
 
-func (v legacyFileVersion) tag() string {
+func (v syncObjectVersion) tag() string {
 	if v.ETag != "" {
 		return v.ETag
 	}
@@ -83,11 +84,11 @@ func (v legacyFileVersion) tag() string {
 }
 
 // 仅当已确认标记确实是密文摘要时才允许十六进制大小写差异。分段及不透明版本始终严格比较。
-func (v legacyFileVersion) sameChecksum(tag string) bool {
+func (v syncObjectVersion) sameChecksum(tag string) bool {
 	return v.ETag != "" && cloud.MayHaveSyncChecksum(tag) && strings.EqualFold(v.ETag, tag)
 }
 
-func (v legacyFileVersion) matches(stat cloud.SyncObjectStat, s3 bool) bool {
+func (v syncObjectVersion) matches(stat cloud.SyncObjectStat, s3 bool) bool {
 	if s3 && (v.Size < minimumEncryptedObjectSize || v.Size != stat.Size) {
 		return false
 	}
@@ -95,7 +96,7 @@ func (v legacyFileVersion) matches(stat cloud.SyncObjectStat, s3 bool) bool {
 }
 
 // 一些服务会给不同对象返回同一个固定标记。只有观察到可区分的版本才复用不透明标记。
-func uniqueLegacyValidators(versions map[string]legacyFileVersion) map[string]bool {
+func uniqueSyncValidators(versions map[string]syncObjectVersion) map[string]bool {
 	var unique map[string]bool
 	for _, v := range versions {
 		if v.Validator == "" {
@@ -115,7 +116,7 @@ func uniqueLegacyValidators(versions map[string]legacyFileVersion) map[string]bo
 
 // 不完整列表可能只含一个恰好相同的固定标记。当前响应也须能区分至少两个对象，
 // 同一标记只要出现在其他键上就不能再复用。
-func confirmedLegacyValidators(unique map[string]bool, saved map[string]legacyFileVersion, listed map[string]cloud.SyncObjectStat) map[string]bool {
+func confirmedSyncValidators(unique map[string]bool, saved map[string]syncObjectVersion, listed map[string]cloud.SyncObjectStat) map[string]bool {
 	if len(unique) < 2 || len(listed) < 2 {
 		return nil
 	}
@@ -138,7 +139,7 @@ func confirmedLegacyValidators(unique map[string]bool, saved map[string]legacyFi
 
 // 用快照中的文件顺序将明文版本和 S3 密文摘要绑定。不同设备的相同记录可能使用不同的加密随机数。
 // 发布时只能使用已核实的记录。下载时对待核对的记录代入实时列表，必须整组匹配才能省去逐条读取。
-func (repo *Repo) legacyObjectsMAC(index *entity.Index, files []*entity.File, verified map[string]legacyFileVersion, listed map[string]cloud.SyncObjectStat) []byte {
+func (repo *Repo) legacyObjectsMAC(index *entity.Index, files []*entity.File, verified map[string]syncObjectVersion, listed map[string]cloud.SyncObjectStat) []byte {
 	if len(index.FileVersionsMAC) != sha256.Size || len(repo.store.AesKey) == 0 {
 		return nil
 	}

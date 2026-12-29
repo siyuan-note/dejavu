@@ -425,13 +425,13 @@ func TestSyncLegacyS3Providers(t *testing.T) {
 	head := &entity.Index{ID: util.RandHash()}
 	head.FileVersionsMAC = r.fileVersionsMAC(head.ID, files)
 	objects := map[string][]byte{}
-	verified := map[string]legacyFileVersion{}
+	verified := map[string]syncObjectVersion{}
 	for _, file := range files {
 		key, _ := objectKey(file.ID)
 		data := encodeS3LegacyFile(t, r, file)
 		objects["repo/"+key] = data
 		tag := fmt.Sprintf("\"%x\"", md5.Sum(data))
-		verified[file.ID] = r.legacyVersion(file.ContentID(), downloadedObject{encoded: data, etag: tag})
+		verified[file.ID] = r.syncVersion(file.ContentID(), downloadedObject{encoded: data, etag: tag})
 	}
 	proof := r.legacyObjectsMAC(head, files, verified, nil)
 	if len(proof) != sha256.Size {
@@ -549,6 +549,15 @@ func TestSyncLegacyS3Providers(t *testing.T) {
 				if len(r.legacyObjectsMAC(&index, files, stat.s3Legacy.versions, nil)) != 0 {
 					t.Fatal("published an unverified version")
 				}
+				gets.Store(0)
+				again := &TrafficStat{s3Legacy: &s3LegacyVerification{manual: true}}
+				if err = r.verifyLegacySyncFiles(files, nil, again, nil, nil, &index, nil); err != nil {
+					t.Fatal(err)
+				}
+				reusable := mode == "multipart" || mode == "opaque-distinct" || mode == "opaque-short"
+				if reusable && gets.Load() != 0 || !reusable && gets.Load() != count {
+					t.Fatalf("repeated manual verification: GET=%d", gets.Load())
+				}
 				// 旧客户端发布新快照。分段和不透明强版本可以按来源复验，弱标记、固定值不能复用。
 				gets.Store(0)
 				next := &entity.Index{ID: util.RandHash()}
@@ -556,7 +565,7 @@ func TestSyncLegacyS3Providers(t *testing.T) {
 				if err = r.verifyLegacySyncFiles(files, nil, stats, nil, nil, next, nil); err != nil {
 					t.Fatal(err)
 				}
-				if mode == "multipart" || mode == "opaque-distinct" || mode == "opaque-short" {
+				if reusable {
 					if gets.Load() != 0 || stats.APIGet != 1 {
 						t.Fatalf("reread unchanged versions: GET=%d requests=%d", gets.Load(), stats.APIGet)
 					}

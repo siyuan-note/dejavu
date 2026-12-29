@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -95,12 +96,18 @@ func (repo *Repo) inspectSyncObject(id string, chunk bool, encoded []byte) syncO
 	return syncObjectVerification{valid: err == nil && file.ContentID() == id}
 }
 
-func (repo *Repo) verifySyncObject(id string, chunk bool) (syncObjectVerification, int64, error) {
+func (repo *Repo) verifySyncObject(id string, chunk bool, stat cloud.SyncObjectStat, version *syncObjectVersion) (syncObjectVerification, int64, error) {
 	key, err := objectKey(id)
 	if err != nil {
 		return syncObjectVerification{}, 0, err
 	}
-	data, err := repo.cloud.DownloadObject(key)
+	var data []byte
+	var tag string
+	if s3, ok := repo.cloud.(*cloud.S3); ok && version != nil {
+		data, _, tag, err = s3.DownloadFileRecord(key, nil)
+	} else {
+		data, err = repo.cloud.DownloadObject(key)
+	}
 	n := int64(len(data))
 	if canceled := repo.checkoutCanceled(); canceled != nil {
 		return syncObjectVerification{}, n, canceled
@@ -108,7 +115,22 @@ func (repo *Repo) verifySyncObject(id string, chunk bool) (syncObjectVerificatio
 	if err != nil {
 		return syncObjectVerification{}, n, err
 	}
-	return repo.inspectSyncObject(id, chunk, data), n, nil
+	match := repo.inspectSyncObject(id, chunk, data)
+	if version != nil {
+		// 列表和 GET 可能跨越一次改写，不能把旧内容绑定到新版本，也不能据此修复同名对象。
+		actual := repo.syncVersion("", downloadedObject{encoded: data, etag: tag})
+		if actual.sameChecksum(stat.ETag) {
+			actual.ETag = stat.ETag
+		}
+		if stat.ConflictsWith(cloud.SyncObjectStat{Size: n, ETag: actual.tag()}) {
+			return syncObjectVerification{}, n, ErrCloudSyncChanged
+		}
+		if match.valid && actual.matches(stat, true) {
+			actual.Chunk, actual.ChunkSize = chunk, match.chunkSize
+			*version = actual
+		}
+	}
+	return match, n, nil
 }
 
 // 先批量筛出缺失对象。已有对象即使大小相同也要验证，异构客户端产生的不同编码只要可恢复就继续复用。
@@ -122,6 +144,16 @@ func (repo *Repo) checkStoredSyncObjects(ids []string, chunkCount int, objects m
 	var mu sync.Mutex
 	var repair bool
 	manual := traffic.s3Legacy != nil && traffic.s3Legacy.manual
+	// 单向上传已经重新查询所有对象。缓存只替代逐项解码，不能代替查询或补写缺失对象。
+	var saved map[string]syncObjectVersion
+	var validators map[string]bool
+	var versions []syncObjectVersion
+	if manual && repo.isCloudS3() && repo.syncSource != "" {
+		traffic.s3Legacy.reusedObjects = 0
+		saved = repo.readSyncCache(s3ObjectCache).Versions
+		validators = confirmedSyncValidators(uniqueSyncValidators(saved), saved, objects)
+		versions = make([]syncObjectVersion, len(ids))
+	}
 	completed, last := 0, time.Now()
 	advance := func() {
 		mu.Lock()
@@ -146,6 +178,21 @@ func (repo *Repo) checkStoredSyncObjects(ids []string, chunkCount int, objects m
 			}
 			continue
 		}
+		chunk := i < chunkCount
+		var version *syncObjectVersion
+		if versions != nil {
+			version = &versions[i]
+			if prior, ok := saved[id]; ok && prior.Chunk == chunk && prior.matches(stat, true) &&
+				(prior.Validator == "" || validators[prior.Validator]) {
+				*version = prior
+				traffic.s3Legacy.reusedObjects++
+				if chunk {
+					sizes[i] = prior.ChunkSize
+				}
+				advance()
+				continue
+			}
+		}
 		checks.Go(func() (err error) {
 			if manual {
 				defer func() {
@@ -160,14 +207,16 @@ func (repo *Repo) checkStoredSyncObjects(ids []string, chunkCount int, objects m
 			if err := repo.checkoutCanceled(); err != nil {
 				return err
 			}
-			chunk := i < chunkCount
 			if match := repo.verifyStoredSyncObject(id, chunk, stat); match.valid {
+				if version != nil {
+					*version = syncObjectVersion{Chunk: chunk, ChunkSize: match.chunkSize, Size: stat.Size, ETag: stat.ETag}
+				}
 				if chunk {
 					sizes[i] = match.chunkSize
 				}
 				return nil
 			}
-			match, n, err := repo.verifySyncObject(id, chunk)
+			match, n, err := repo.verifySyncObject(id, chunk, stat, version)
 			mu.Lock()
 			traffic.APIGet++
 			traffic.DownloadBytes += n
@@ -207,13 +256,27 @@ func (repo *Repo) checkStoredSyncObjects(ids []string, chunkCount int, objects m
 			return nil, err
 		}
 	}
+	if err := repo.checkoutCanceled(); err != nil {
+		return nil, err
+	}
 	missing := make(map[string]bool)
+	var current map[string]syncObjectVersion
+	// 全部命中且没有待淘汰的条目时，不再复制、比较整张版本表。
+	if versions != nil && (len(saved) != len(ids) || traffic.s3Legacy.reusedObjects != len(ids)) {
+		current = make(map[string]syncObjectVersion, len(versions))
+	}
 	for i, needed := range needsUpload {
+		if current != nil && versions[i].tag() != "" {
+			current[ids[i]] = versions[i]
+		}
 		if needed {
 			missing[ids[i]] = true
 		} else if i < chunkCount && verified != nil {
 			verified[ids[i]] = sizes[i]
 		}
+	}
+	if current != nil && !maps.Equal(saved, current) {
+		repo.writeSyncCache(s3ObjectCache, "", current)
 	}
 	return missing, repo.checkoutCanceled()
 }
@@ -478,7 +541,7 @@ func (repo *Repo) confirmSyncUploads(receipts []syncUploadReceipt, traffic *Traf
 			}
 			stat := stats[receipt.id]
 			if strings.EqualFold(stat.ETag, receipt.tag) && stat.Size == receipt.size {
-				traffic.s3Legacy.remember(receipt.id, legacyFileVersion{Content: receipt.file.ContentID(), ETag: stat.ETag, Size: stat.Size})
+				traffic.s3Legacy.remember(receipt.id, syncObjectVersion{Content: receipt.file.ContentID(), ETag: stat.ETag, Size: stat.Size})
 			}
 		}
 	}

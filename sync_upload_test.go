@@ -34,6 +34,14 @@ type syncUploadS3 struct {
 	rejectSnapshot bool
 	objectChecks   int
 	objectReads    int
+	objectTag      func([]byte) string
+}
+
+func (s *syncUploadS3) tag(key string, data []byte) string {
+	if s.objectTag != nil && strings.HasPrefix(key, "repo/objects/") {
+		return s.objectTag(data)
+	}
+	return fmt.Sprintf("\"%x\"", sha256.Sum256(data))
 }
 
 func (s *syncUploadS3) ServeHTTP(w http.ResponseWriter, req *http.Request) {
@@ -57,7 +65,7 @@ func (s *syncUploadS3) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		query := req.URL.Query()
 		for key, data := range s.objects {
 			if strings.HasPrefix(key, query.Get("prefix")) && key > query.Get("marker") {
-				list.Contents = append(list.Contents, object{Key: key, Size: len(data), ETag: fmt.Sprintf("\"%x\"", sha256.Sum256(data))})
+				list.Contents = append(list.Contents, object{Key: key, Size: len(data), ETag: s.tag(key, data)})
 			}
 		}
 		sort.Slice(list.Contents, func(i, j int) bool { return list.Contents[i].Key < list.Contents[j].Key })
@@ -79,7 +87,7 @@ func (s *syncUploadS3) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		s.objectReads++
 	}
 	data, exists := s.objects[key]
-	etag := fmt.Sprintf("\"%x\"", sha256.Sum256(data))
+	etag := s.tag(key, data)
 	switch req.Method {
 	case http.MethodHead, http.MethodGet:
 		if !exists {
@@ -87,7 +95,7 @@ func (s *syncUploadS3) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		w.Header().Set("ETag", etag)
-		if req.Header.Get("If-None-Match") == etag {
+		if etag != "" && req.Header.Get("If-None-Match") == etag {
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
@@ -109,7 +117,7 @@ func (s *syncUploadS3) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 		s.objects[key] = payload
 		s.puts[key]++
-		w.Header().Set("ETag", fmt.Sprintf("\"%x\"", sha256.Sum256(payload)))
+		w.Header().Set("ETag", s.tag(key, payload))
 	case http.MethodDelete:
 		delete(s.objects, key)
 		w.WriteHeader(http.StatusNoContent)
@@ -807,11 +815,24 @@ func TestSyncLegacyVerificationScope(t *testing.T) {
 	}
 	fetch(1)
 	fetch(0)
-	if err := os.WriteFile(filepath.Join(b.Path, legacySyncFilesName), []byte("bad"), 0600); err != nil {
+	if err := os.WriteFile(b.syncCachePath(legacySyncCache), []byte("bad"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	fetch(1)
 	fetch(0)
+	if err := b.ConfigureSyncSource("source"); err != nil {
+		t.Fatal(err)
+	}
+	fetch(0)
+	// 升级后仍可读原有单来源缓存，不能将其用于其他来源。
+	if err := os.Rename(b.syncCachePath(legacySyncCache), filepath.Join(b.Path, legacySyncFilesName)); err != nil {
+		t.Fatal(err)
+	}
+	fetch(0)
+	if err := b.ConfigureSyncSource("third"); err != nil {
+		t.Fatal(err)
+	}
+	fetch(1)
 }
 
 // 串行请求使取消位置确定，第二条记录已经发出请求但没有完成校验。
