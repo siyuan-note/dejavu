@@ -26,6 +26,14 @@ var (
 	ErrS3WriteRetryable = fmt.Errorf("transient S3 conditional write conflict: %w", ErrCloudObjectChanged)
 )
 
+// S3UnquotedETagError 允许在重新核对云端版本和锁后，用同一 ETag 的无引号格式重试一次。
+type S3UnquotedETagError struct {
+	ETag string
+}
+
+func (e *S3UnquotedETagError) Error() string { return "S3 rejected quoted If-Match" }
+func (e *S3UnquotedETagError) Unwrap() error { return ErrS3WriteRetryable }
+
 // UploadBytesIfUnchanged 仅在读取到的版本仍存在，或目标仍不存在时写入。
 func (s3 *S3) UploadBytesIfUnchanged(filePath string, data []byte, etag string, exists bool) (int64, error) {
 	length, _, err := s3.UploadBytesIfUnchangedWithVersion(filePath, data, etag, exists)
@@ -56,7 +64,7 @@ func (s3 *S3) UploadBytesIfUnchangedWithVersion(filePath string, data []byte, et
 	status := s3WriteStatus(err)
 	spacesRetry := false
 	if exists && status == http.StatusPreconditionFailed {
-		if retryETag := spacesWriteETag(s3.Conf.S3.Endpoint, etag); retryETag != "" {
+		if retryETag := unquotedWriteETag(s3.Conf.S3.Endpoint, etag, ".digitaloceanspaces.com"); retryETag != "" {
 			input.IfMatch = aws.String(retryETag)
 			input.Body = bytes.NewReader(data)
 			spacesRetry = true
@@ -67,7 +75,7 @@ func (s3 *S3) UploadBytesIfUnchangedWithVersion(filePath string, data []byte, et
 			status = s3WriteStatus(err)
 		}
 	}
-	return 0, "", s3.conditionalWriteError(err, status, exists, spacesRetry)
+	return 0, "", s3.conditionalWriteError(err, status, aws.ToString(input.IfMatch), exists, spacesRetry)
 }
 
 func s3WriteStatus(err error) int {
@@ -78,7 +86,7 @@ func s3WriteStatus(err error) int {
 	return 0
 }
 
-func (s3 *S3) conditionalWriteError(err error, status int, exists, spacesRetry bool) error {
+func (s3 *S3) conditionalWriteError(err error, status int, etag string, exists, spacesRetry bool) error {
 	condition := "If-None-Match"
 	if exists {
 		condition = "If-Match"
@@ -93,8 +101,9 @@ func (s3 *S3) conditionalWriteError(err error, status int, exists, spacesRetry b
 		requestID = s3Err.ServiceRequestID()
 	}
 	// 错误正文和请求地址可能包含用户数据，只记录有长度限制的服务端标识。
-	logging.LogWarnf("S3 conditional write failed [condition=%s, status=%d, code=%.128q, request_id=%.128q, path_style=%t, spaces_retry=%t]",
-		condition, status, code, requestID, s3.Conf.S3.PathStyle, spacesRetry)
+	quoted := len(etag) >= 2 && etag[0] == '"' && etag[len(etag)-1] == '"'
+	logging.LogWarnf("S3 conditional write failed [condition=%s, status=%d, code=%.128q, request_id=%.128q, path_style=%t, spaces_retry=%t, etag_quoted=%t]",
+		condition, status, code, requestID, s3.Conf.S3.PathStyle, spacesRetry, quoted)
 
 	switch status {
 	case http.StatusConflict:
@@ -112,9 +121,15 @@ func (s3 *S3) conditionalWriteError(err error, status int, exists, spacesRetry b
 		}
 		return ErrCloudObjectChanged
 	case http.StatusPreconditionFailed:
-		// 首次创建可能遇到短暂的可见性差异。重试仍必须使用 If-None-Match: *。
-		if !exists && code == "PreconditionFailed" {
-			return ErrS3WriteRetryable
+		if code == "PreconditionFailed" {
+			// 首次创建可能遇到短暂的可见性差异。重试仍必须使用 If-None-Match: *。
+			if !exists {
+				return ErrS3WriteRetryable
+			}
+			// 天翼云 ZOS 更新已有对象时可能不接受带引号的 If-Match。由发布方核对是否真的发生冲突。
+			if tag := unquotedWriteETag(s3.Conf.S3.Endpoint, etag, ".zos.ctyun.cn"); tag != "" {
+				return &S3UnquotedETagError{ETag: tag}
+			}
 		}
 		return ErrCloudObjectChanged
 	case http.StatusNotFound:
@@ -144,17 +159,20 @@ func (s3 *S3) conditionalWriteError(err error, status int, exists, spacesRetry b
 	return err
 }
 
-// 部分 Spaces 区域只接受不带引号的 If-Match。重试仍使用同一个 ETag。
-func spacesWriteETag(endpoint, etag string) string {
+// 仅为指定服务转换单个强 ETag，避免去掉引号后变成通配符或多个版本。
+func unquotedWriteETag(endpoint, etag, hostSuffix string) string {
 	if len(etag) < 3 || etag[0] != '"' || etag[len(etag)-1] != '"' {
 		return ""
 	}
 	unquoted := etag[1 : len(etag)-1]
-	if strings.ContainsAny(unquoted, "*,\" \t") {
-		return ""
+	for i := range len(unquoted) {
+		ch := unquoted[i]
+		if ch <= ' ' || ch == 0x7f || ch == '*' || ch == ',' || ch == '"' {
+			return ""
+		}
 	}
 	parsed, err := url.Parse(endpoint)
-	if err != nil || parsed.Scheme != "https" || !strings.HasSuffix(strings.ToLower(parsed.Hostname()), ".digitaloceanspaces.com") {
+	if err != nil || parsed.Scheme != "https" || !strings.HasSuffix(strings.ToLower(parsed.Hostname()), hostSuffix) {
 		return ""
 	}
 	return unquoted

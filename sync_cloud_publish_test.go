@@ -740,6 +740,118 @@ func TestSyncConfirmsUploadedObjects(t *testing.T) {
 	}
 }
 
+type zosTestTransport struct {
+	http.RoundTripper
+	addr string
+}
+
+func (transport zosTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	local := req.Clone(req.Context())
+	local.URL.Scheme, local.URL.Host = "http", transport.addr
+	return transport.RoundTripper.RoundTrip(local)
+}
+
+func TestSyncZOSConditionalUpdates(t *testing.T) {
+	const head, history = "repo/" + cloudLatestRef, "repo/" + cloudHistoryKey
+	for _, tc := range []struct {
+		name, key, fault      string
+		headPuts, historyPuts int
+	}{
+		{"edit after first sync", "", "", 2, 2},
+		{"concurrent snapshot", head, "changed", 1, 0},
+		{"lost lock", head, "lost lock", 1, 0},
+		{"persistent conflict", head, "conflict", 2, 0},
+		{"unsupported snapshot retry", head, "unsupported", 2, 0},
+		{"concurrent history", history, "changed", 2, 1},
+		{"lost lock before history retry", history, "lost lock", 2, 1},
+		{"unsupported history retry", history, "unsupported", 2, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := &syncUploadS3{objects: map[string][]byte{}, puts: map[string]int{}}
+			var mu sync.Mutex
+			writes := map[string]int{}
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				key := strings.TrimPrefix(r.URL.Path, "/bucket/")
+				if r.Method != http.MethodPut || (key != head && key != history) {
+					backend.ServeHTTP(w, r)
+					return
+				}
+				data, exists := backend.objects[key]
+				if !exists {
+					if r.Header.Get("If-None-Match") != "*" {
+						t.Errorf("missing create precondition for %s", key)
+					}
+					backend.ServeHTTP(w, r)
+					return
+				}
+				writes[key]++
+				tag := backend.tag(key, data)
+				if writes[key] == 1 {
+					if r.Header.Get("If-Match") != tag {
+						t.Errorf("missing original ETag for %s", key)
+					}
+					if key == tc.key {
+						switch tc.fault {
+						case "changed":
+							backend.objects[key] = []byte(strings.Repeat("b", 40))
+						case "lost lock":
+							delete(backend.objects, "repo/"+lockSyncKey)
+						}
+					}
+					writeSyncS3Error(w, http.StatusPreconditionFailed, "PreconditionFailed")
+					return
+				}
+				if r.Header.Get("If-Match") != strings.Trim(tag, "\"") || writes[key] != 2 {
+					t.Errorf("unexpected retry for %s: %v", key, writes)
+				}
+				if key == tc.key {
+					switch tc.fault {
+					case "conflict":
+						writeSyncS3Error(w, http.StatusPreconditionFailed, "PreconditionFailed")
+						return
+					case "unsupported":
+						writeSyncS3Error(w, http.StatusNotImplemented, "NotImplemented")
+						return
+					}
+				}
+				// 模拟只接受无引号格式的服务端，交给通用后端校验版本和写入内容。
+				r.Header.Set("If-Match", `"`+r.Header.Get("If-Match")+`"`)
+				backend.ServeHTTP(w, r)
+			})
+			server := httptest.NewServer(handler)
+			defer server.Close()
+			repo := newSyncUploadS3Repo(t, t.TempDir(), "writer", server, false)
+			s3 := repo.cloud.(*cloud.S3)
+			s3.Conf.S3.Endpoint = "https://nanchang5.zos.ctyun.cn"
+			s3.HTTPClient.Transport = zosTestTransport{server.Client().Transport, server.Listener.Addr().String()}
+			syncPublishClient(t, repo)
+			first := requireSyncBaseline(t, repo)
+			indexSyncUploadFile(t, repo, "/edited.txt", "after first sync", 33)
+			next, err := repo.Latest()
+			if err != nil || next.ID == first.ID {
+				t.Fatalf("missing new snapshot: %v", err)
+			}
+			_, _, err = repo.Sync(nil)
+			mu.Lock()
+			defer mu.Unlock()
+			if writes[head] != tc.headPuts || writes[history] != tc.historyPuts {
+				t.Fatalf("unexpected conditional writes: %v, error: %v", writes, err)
+			}
+			if tc.fault != "" {
+				if !errors.Is(err, ErrCloudSyncChanged) || backend.puts[tc.key] != 1 {
+					t.Fatalf("unsafe publication: puts=%v error=%v", backend.puts, err)
+				}
+				return
+			}
+			if err != nil || string(backend.objects[head]) != next.ID || backend.puts[history] != 2 {
+				t.Fatalf("could not publish edit: puts=%v error=%v", backend.puts, err)
+			}
+		})
+	}
+}
+
 func TestSyncPreservesCloudHistoryDuringPublication(t *testing.T) {
 	for _, fault := range []string{"lease changed", "another version", "unsupported conflict", "false missing", "lost write", "unsupported", "success"} {
 		t.Run(fault, func(t *testing.T) {

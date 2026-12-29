@@ -125,6 +125,7 @@ func TestS3ConditionalDownload(t *testing.T) {
 }
 
 func TestS3UploadBytesIfUnchanged(t *testing.T) {
+	const zos = "https://nanchang5.zos.ctyun.cn"
 	for _, tc := range []struct {
 		name, etag, code string
 		exists           bool
@@ -133,6 +134,7 @@ func TestS3UploadBytesIfUnchanged(t *testing.T) {
 		endpoint         string
 		retryETag        string
 		retryStatus      int
+		unquoted         string
 	}{
 		{name: "create", status: http.StatusOK},
 		{name: "replace", exists: true, etag: `"old"`, status: http.StatusOK},
@@ -159,6 +161,19 @@ func TestS3UploadBytesIfUnchanged(t *testing.T) {
 			endpoint: "https://sfo3.digitaloceanspaces.com", want: ErrCloudObjectChanged},
 		{name: "Spaces lookalike", exists: true, etag: `"previous"`, status: http.StatusPreconditionFailed, code: "PreconditionFailed",
 			endpoint: "https://sfo3.digitaloceanspaces.com.example.org", want: ErrCloudObjectChanged},
+		{name: "ZOS accepts quoted ETag", endpoint: zos, exists: true, etag: `"previous"`, status: http.StatusOK},
+		{name: "ZOS requires readback before retry", endpoint: zos, exists: true, etag: `"private-etag-2"`,
+			status: http.StatusPreconditionFailed, code: "PreconditionFailed", want: ErrS3WriteRetryable, unquoted: "private-etag-2"},
+		{name: "ZOS preserves create precondition", endpoint: zos, status: http.StatusPreconditionFailed,
+			code: "PreconditionFailed", want: ErrS3WriteRetryable},
+		{name: "ZOS unrelated error", endpoint: zos, exists: true, etag: `"previous"`, status: http.StatusPreconditionFailed,
+			code: "Other", want: ErrCloudObjectChanged},
+		{name: "ZOS unquoted retry failed", endpoint: zos, exists: true, etag: "previous", status: http.StatusPreconditionFailed,
+			code: "PreconditionFailed", want: ErrCloudObjectChanged},
+		{name: "ZOS lookalike", endpoint: zos + ".example.org", exists: true, etag: `"previous"`, status: http.StatusPreconditionFailed,
+			code: "PreconditionFailed", want: ErrCloudObjectChanged},
+		{name: "ZOS insecure endpoint", endpoint: "http://nanchang5.zos.ctyun.cn", exists: true, etag: `"previous"`,
+			status: http.StatusPreconditionFailed, code: "PreconditionFailed", want: ErrCloudObjectChanged},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logPath := filepath.Join(t.TempDir(), "sync.log")
@@ -196,6 +211,10 @@ func TestS3UploadBytesIfUnchanged(t *testing.T) {
 			s3.service = as3.New(as3.Options{Region: "us-east-1", BaseEndpoint: aws.String(endpoint),
 				UsePathStyle: true, Credentials: aws.AnonymousCredentials{}, HTTPClient: client, RetryMaxAttempts: 1})
 			length, err := s3.UploadBytesIfUnchanged("refs/latest", []byte("new"), tc.etag, tc.exists)
+			unquoted, ok := errors.AsType[*S3UnquotedETagError](err)
+			if ok != (tc.unquoted != "") || (ok && (unquoted.ETag != tc.unquoted || strings.Contains(err.Error(), tc.unquoted))) {
+				t.Fatalf("unexpected ETag retry: %v", err)
+			}
 			switch {
 			case tc.want != nil:
 				if !errors.Is(err, tc.want) || length != 0 {
@@ -241,12 +260,20 @@ func TestS3UploadBytesIfUnchanged(t *testing.T) {
 			if calls == 2 {
 				status = tc.retryStatus
 			}
-			want := fmt.Sprintf("condition=%s, status=%d, code=%q, request_id=\"req-%d\", path_style=true, spaces_retry=%t",
-				condition, status, tc.code, calls, calls == 2)
+			want := fmt.Sprintf("condition=%s, status=%d, code=%q, request_id=\"req-%d\", path_style=true, spaces_retry=%t, etag_quoted=%t",
+				condition, status, tc.code, calls, calls == 2, calls == 1 && strings.HasPrefix(tc.etag, `"`))
 			if strings.Count(log, "S3 conditional write failed") != 1 || !strings.Contains(log, want) ||
 				strings.Contains(log, "private-") || strings.Contains(log, endpoint) {
 				t.Fatalf("want one sanitized diagnostic with %s, got %s", want, log)
 			}
 		})
+	}
+}
+
+func TestUnquotedWriteETagRejectsUnsafeValues(t *testing.T) {
+	for _, tag := range []string{`""`, `"*"`, `"a,b"`, `"a", "b"`, `W/"a"`, `"a b"`, "\"a\tb\"", "\"a\rb\"", "\"a\x7fb\""} {
+		if got := unquotedWriteETag("https://nanchang5.zos.ctyun.cn", tag, ".zos.ctyun.cn"); got != "" {
+			t.Errorf("unexpected retry for %q", tag)
+		}
 	}
 }

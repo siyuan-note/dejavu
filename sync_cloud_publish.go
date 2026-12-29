@@ -227,7 +227,12 @@ func (repo *Repo) resolveS3PublishConflict(s3 *cloud.S3, base cloudSyncBase, id 
 		if published {
 			return int64(len(id)), nil
 		}
-		length, err := s3.UploadBytesIfUnchanged(cloudLatestRef, []byte(id), base.ref.etag, base.ref.exists)
+		etag := base.ref.etag
+		if unquoted, ok := errors.AsType[*cloud.S3UnquotedETagError](writeErr); ok {
+			etag = unquoted.ETag
+			logging.LogInfof("retrying S3 conditional write with unquoted If-Match [stage=publish]")
+		}
+		length, err := s3.UploadBytesIfUnchanged(cloudLatestRef, []byte(id), etag, base.ref.exists)
 		if err == nil {
 			return length, repo.verifyPublishedCloudSyncRef(base.ref, id)
 		}
@@ -387,6 +392,23 @@ func (repo *Repo) checkCloudHistory(v cloudHistoryVersion, traffic *TrafficStat)
 	return nil
 }
 
+// 条件写冲突后重新获取清单，内容和版本均未变化且仍持有锁时才允许重试。
+func (repo *Repo) checkCloudHistoryRetry(prior cloudHistoryVersion, traffic *TrafficStat) error {
+	traffic.APIGet++
+	data, version, err := repo.readCloudHistory()
+	if errors.Is(err, cloud.ErrCloudObjectNotFound) {
+		return ErrCloudSyncChanged
+	}
+	if err != nil {
+		return err
+	}
+	traffic.DownloadBytes += int64(len(data))
+	if version != prior {
+		return ErrCloudSyncChanged
+	}
+	return repo.checkCloudLease("before-history-retry")
+}
+
 func (repo *Repo) writeCloudHistory(indexes *cloud.Indexes, prior cloudHistoryVersion, traffic *TrafficStat) error {
 	data, err := gulu.JSON.MarshalIndentJSON(indexes, "", "\t")
 	if err != nil {
@@ -407,6 +429,17 @@ func (repo *Repo) writeCloudHistory(indexes *cloud.Indexes, prior cloudHistoryVe
 		}
 		traffic.APIPut++
 		length, tag, err = uploadConditionalBytes(writer, cloudHistoryKey, data, prior.etag, exists)
+		if unquoted, ok := errors.AsType[*cloud.S3UnquotedETagError](err); ok {
+			if err = repo.checkCloudHistoryRetry(prior, traffic); err != nil {
+				return err
+			}
+			logging.LogInfof("retrying S3 conditional write with unquoted If-Match [stage=history]")
+			traffic.APIPut++
+			length, tag, err = uploadConditionalBytes(writer, cloudHistoryKey, data, unquoted.ETag, true)
+			if errors.Is(err, cloud.ErrCloudConditionalWriteUnsupported) {
+				return ErrCloudSyncChanged
+			}
+		}
 		if errors.Is(err, cloud.ErrCloudObjectChanged) {
 			return ErrCloudSyncChanged
 		}
