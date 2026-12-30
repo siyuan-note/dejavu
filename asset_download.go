@@ -583,6 +583,10 @@ func (repo *Repo) ensureFileChunks(file *entity.File, context map[string]interfa
 }
 
 func (repo *Repo) fetchMissingFileChunks(file *entity.File, context map[string]interface{}) error {
+	return repo.fetchFileChunks(file, context, nil)
+}
+
+func (repo *Repo) fetchFileChunks(file *entity.File, context map[string]interface{}, notFound map[string]bool) error {
 	validated := file
 	if file != nil && repo.repairWidgetPathsOnDownload && strings.Contains(file.Path, "\\") {
 		target := strings.ReplaceAll(file.Path, "\\", "/")
@@ -607,7 +611,7 @@ func (repo *Repo) fetchMissingFileChunks(file *entity.File, context map[string]i
 		if repo.cloud == nil {
 			return ErrAssetNotDownloaded
 		}
-		stat, downloadErr := repo.downloadCloudChunksPut(missing, context)
+		stat, downloadErr := repo.downloadChunksPut(missing, context, notFound)
 		traffic := &cloud.Traffic{DownloadBytes: stat.CloudBytes, APIGet: stat.CloudCount}
 		if total, ok := context[assetTrafficContextKey].(*cloud.Traffic); ok {
 			total.DownloadBytes += traffic.DownloadBytes

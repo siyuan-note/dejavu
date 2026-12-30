@@ -51,7 +51,9 @@ var (
 
 type MergeResult struct {
 	// RecoveredPublication 表示本机此前已发布主引用，本轮补齐了历史记录，可通知其他设备。
-	RecoveredPublication        bool `json:"-"`
+	RecoveredPublication bool `json:"-"`
+	// IncompleteHistory 表示已核实当前快照，但旧版同名对象因云端缺少分块无法归档。
+	IncompleteHistory           bool `json:"-"`
 	Time                        time.Time
 	Upserts, Removes, Conflicts []*entity.File
 	ConflictDetails             []*ConflictDetail
@@ -430,6 +432,10 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 	localRemoved := len(interrupted) != 0
 	var historyFiles []*entity.File
 	displaced := maps.Clone(recovery.displaced)
+	mergeResult.IncompleteHistory = len(recovery.incomplete) > 0
+	for p := range recovery.incomplete {
+		delete(displaced, p)
+	}
 	legacyTimes := map[string]int64{}
 	cloudFileVersions := map[string]*entity.File{}
 	joining := latestSync.ID == "" && cloudLatest.ID != ""
@@ -495,19 +501,21 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 		decision = resolvedDecision
 		// 工作区与清单一致时只归档旧对象，不改变合并决策。若本机又有编辑或删除，
 		// 原冲突仍按正常规则处理，旧对象另存，避免两份历史写到同一路径。
-		if other := displaced[versions.Path]; other != nil && decision.HistoryFile == nil &&
+		if other := recovery.displaced[versions.Path]; other != nil && decision.HistoryFile == nil &&
 			decision.ConflictType == "" && equalFileContent(versions.Local, versions.Cloud) {
-			historyFiles = append(historyFiles, other)
-			mergeResult.ConflictDetails = append(mergeResult.ConflictDetails, &ConflictDetail{
-				Path: versions.Path, Type: ConflictTypeLocalUpsertCloudUpsert, Base: versions.Base,
-				Local: versions.Local, Cloud: other, Winner: ConflictSideLocal,
-			})
-			mergeResult.Conflicts = append(mergeResult.Conflicts, other)
+			if displaced[versions.Path] != nil {
+				historyFiles = append(historyFiles, other)
+				mergeResult.ConflictDetails = append(mergeResult.ConflictDetails, &ConflictDetail{
+					Path: versions.Path, Type: ConflictTypeLocalUpsertCloudUpsert, Base: versions.Base,
+					Local: versions.Local, Cloud: other, Winner: ConflictSideLocal,
+				})
+				mergeResult.Conflicts = append(mergeResult.Conflicts, other)
+				delete(displaced, versions.Path)
+			}
 			if equalFile(versions.Local, other) {
-				// 同秒同大小的另一版仍可能在旧客户端的工作区中。
+				// 即使缺少历史分块，同秒同大小的另一版仍可能在旧客户端的工作区中。
 				recordLegacyDownloadTime(legacyTimes, versions.Local, other)
 			}
-			delete(displaced, versions.Path)
 		}
 		if nil != decision.HistoryFile {
 			historyFiles = append(historyFiles, decision.HistoryFile)
@@ -1218,6 +1226,11 @@ func (repo *Repo) downloadSyncChunkIDs(ids []string, traffic *TrafficStat, conte
 }
 
 func (repo *Repo) downloadCloudChunksPut(chunkIDs []string, context map[string]interface{}) (stat *chunkDownloadStat, err error) {
+	return repo.downloadChunksPut(chunkIDs, context, nil)
+}
+
+// 仅核对清单未选中的旧版本时收集逐个下载明确返回的缺失 ID。其他分块仍须下载并校验，不能掩盖并发错误。
+func (repo *Repo) downloadChunksPut(chunkIDs []string, context map[string]interface{}, notFound map[string]bool) (stat *chunkDownloadStat, err error) {
 	stat = &chunkDownloadStat{}
 	if 1 > len(chunkIDs) {
 		return
@@ -1298,7 +1311,9 @@ func (repo *Repo) downloadCloudChunksPut(chunkIDs []string, context map[string]i
 		}
 		if nil != dccErr {
 			downloadErrLock.Lock()
-			if nil == downloadErr {
+			if notFound != nil && errors.Is(dccErr, cloud.ErrCloudObjectNotFound) {
+				notFound[chunkID] = true
+			} else if nil == downloadErr {
 				downloadErr = dccErr
 			}
 			downloadErrLock.Unlock()
@@ -2364,7 +2379,7 @@ func (repo *Repo) uploadSyncObjects(upserts []*entity.File, trafficStat *Traffic
 			continue
 		}
 		local := upserts[i]
-		if err := repo.verifyLegacyPair(local, remote, context); err != nil {
+		if err := repo.verifyLegacyPair(local, remote, context, nil); err != nil {
 			return err
 		}
 		promoted := *local

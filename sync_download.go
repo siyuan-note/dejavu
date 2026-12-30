@@ -156,7 +156,7 @@ func (repo *Repo) fetchSyncFiles(index *entity.Index, traffic *TrafficStat, cont
 			return nil, err
 		}
 	}
-	if err = repo.prepareLegacySyncFiles(files, recovery, context); err != nil {
+	if err = repo.prepareLegacySyncFiles(files, recovery, check, traffic, context); err != nil {
 		return nil, err
 	}
 	return files, nil
@@ -388,7 +388,7 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 					}
 				} else if err = check.verify(remote, false); err != nil {
 					// 旧客户端按本地版本生成清单，但云端同 ID 的对象可能没有被覆盖。仅允许双向同步
-					// 用完整匹配该清单的本地旧记录恢复，准备合并时仍须读回并验证双方的全部分块。
+					// 用完整匹配该清单的本地旧记录恢复，准备合并时再核实当前内容和另一版的可恢复性。
 					if recovery == nil || !errors.Is(err, ErrCloudHistoryMismatch) ||
 						!isLegacySyncConflict(file, remote) || check.verify(file, false) != nil {
 						return err

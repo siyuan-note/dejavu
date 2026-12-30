@@ -10,6 +10,7 @@ import (
 
 	"github.com/siyuan-note/dejavu/cloud"
 	"github.com/siyuan-note/dejavu/entity"
+	"github.com/siyuan-note/logging"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -18,8 +19,9 @@ type legacySyncConflicts map[string]*entity.File
 
 // 仅双向合并允许恢复分歧。官方云的旧对象可能早于快照清单所指的版本，单独保留它用于归档。
 type legacySyncRecovery struct {
-	versions  legacySyncConflicts
-	displaced map[string]*entity.File
+	versions   legacySyncConflicts
+	displaced  map[string]*entity.File
+	incomplete map[string]bool
 }
 
 func isLegacySyncConflict(local, remote *entity.File) bool {
@@ -40,7 +42,9 @@ func (conflicts legacySyncConflicts) checkSize(index *entity.Index, files []*ent
 	return checkSyncIndexSize(index, size)
 }
 
-func (repo *Repo) prepareLegacySyncFiles(files []*entity.File, recovery *legacySyncRecovery, context map[string]interface{}) error {
+func (repo *Repo) prepareLegacySyncFiles(files []*entity.File, recovery *legacySyncRecovery, check *legacyFileCheck,
+	traffic *TrafficStat, context map[string]interface{}) error {
+	var missing map[string]bool
 	for i, local := range files {
 		version := recovery.versions[local.Path]
 		if version == nil {
@@ -50,10 +54,13 @@ func (repo *Repo) prepareLegacySyncFiles(files []*entity.File, recovery *legacyS
 			return err
 		}
 		remote := recovery.displaced[local.Path]
+		var notFound map[string]bool
 		if remote == nil {
 			remote = version
+		} else if check.hasManifest() {
+			notFound = make(map[string]bool)
 		}
-		if err := repo.verifyLegacyPair(local, remote, context); err != nil {
+		if err := repo.verifyLegacyPair(local, remote, context, notFound); err != nil {
 			return err
 		}
 		// 归档和合并都会按 ID 再取文件。为快照版本建立独立对象，保留原索引和历史引用。
@@ -62,7 +69,15 @@ func (repo *Repo) prepareLegacySyncFiles(files []*entity.File, recovery *legacyS
 			return err
 		}
 		files[i] = &copyFile
-		if remote != version {
+		if len(notFound) > 0 {
+			// 旧对象仍参与同步点和时间戳判断，但不能为不完整的内容建立新对象或生成历史记录。
+			if missing == nil {
+				missing = make(map[string]bool)
+				recovery.incomplete = make(map[string]bool)
+			}
+			maps.Copy(missing, notFound)
+			recovery.incomplete[local.Path] = true
+		} else if remote != version {
 			other := *remote
 			if err := repo.putRecoveredFile(&other); err != nil {
 				return err
@@ -70,7 +85,48 @@ func (repo *Repo) prepareLegacySyncFiles(files []*entity.File, recovery *legacyS
 			recovery.displaced[local.Path] = &other
 		}
 	}
+	if len(missing) > 0 {
+		if err := repo.confirmMissingLegacyChunks(check, files, missing, traffic); err != nil {
+			return fmt.Errorf("%w: %w", ErrCloudHistoryMismatch, err)
+		}
+		logging.LogWarnf("cannot archive %d displaced legacy files, %d cloud chunks missing", len(recovery.incomplete), len(missing))
+	}
 	return nil
+}
+
+// 对象下载和官方云的缺块查询须一致，且当前清单中的任何文件（包括按需下载的资源）都不能引用这些分块。
+func (repo *Repo) confirmMissingLegacyChunks(check *legacyFileCheck, files []*entity.File, missing map[string]bool, traffic *TrafficStat) error {
+	chunks, err := check.load()
+	if err != nil {
+		return err
+	}
+	// 带内容 ID 的文件不依赖旧清单选版，也要核对其实际引用。
+	isMissing := func(id string) bool { return missing[id] }
+	for _, file := range files {
+		if slices.ContainsFunc(file.Chunks, isMissing) {
+			return fmt.Errorf("current file %s: %w", file.ID, cloud.ErrCloudObjectNotFound)
+		}
+	}
+	for id, ids := range chunks {
+		if slices.ContainsFunc(ids, isMissing) {
+			return fmt.Errorf("current check index file %s: %w", id, cloud.ErrCloudObjectNotFound)
+		}
+	}
+	for batch := range slices.Chunk(slices.Collect(maps.Keys(missing)), syncObjectBatchSize) {
+		if err = repo.checkoutCanceled(); err != nil {
+			return err
+		}
+		absent, lookupErr := repo.cloud.GetChunks(batch)
+		traffic.APIGet++
+		if lookupErr != nil {
+			return lookupErr
+		}
+		// SiYuan.GetChunks 已校验返回的每个 ID 属于本批且没有重复。
+		if len(absent) != len(batch) {
+			return cloud.ErrCloudCheckFailed
+		}
+	}
+	return repo.checkoutCanceled()
 }
 
 func (repo *Repo) archiveDisplacedLegacyFiles(displaced map[string]*entity.File, merge *MergeResult, context map[string]interface{}) error {
@@ -94,7 +150,7 @@ func (repo *Repo) archiveDisplacedLegacyFiles(displaced map[string]*entity.File,
 	return nil
 }
 
-func (repo *Repo) verifyLegacyPair(local, remote *entity.File, context map[string]interface{}) error {
+func (repo *Repo) verifyLegacyPair(local, remote *entity.File, context map[string]interface{}, notFound map[string]bool) error {
 	// 不信任缓存中的旧对象或仅凭分块存在性判断内容完整。
 	stored, err := repo.store.readFile(local.ID)
 	if err != nil {
@@ -103,9 +159,35 @@ func (repo *Repo) verifyLegacyPair(local, remote *entity.File, context map[strin
 	if stored.ID != local.ID || stored.ContentID() != local.ContentID() {
 		return fmt.Errorf("%w [%s]", ErrCloudHistoryMismatch, local.ID)
 	}
-	for _, file := range []*entity.File{local, remote} {
-		if err = repo.ensureFileChunks(file, context); err != nil {
-			return fmt.Errorf("%w [%s]: %w", ErrCloudHistoryMismatch, local.ID, err)
+	if err = repo.ensureFileChunks(local, context); err == nil {
+		err = repo.verifyLegacyRemoteChunks(remote, context, notFound)
+	}
+	if err != nil {
+		return fmt.Errorf("%w [%s]: %w", ErrCloudHistoryMismatch, local.ID, err)
+	}
+	return nil
+}
+
+func (repo *Repo) verifyLegacyRemoteChunks(file *entity.File, context map[string]interface{}, notFound map[string]bool) error {
+	if err := repo.fetchFileChunks(file, context, notFound); err != nil {
+		return err
+	}
+	if len(notFound) == 0 {
+		return repo.checkFileChunkSizes(file, nil)
+	}
+	// 缺少部分分块时仍需回读其余分块，不能忽略已缓存对象的损坏。
+	remaining := file.Size
+	for _, id := range file.Chunks {
+		if notFound[id] {
+			continue
+		}
+		chunk, err := repo.store.GetChunk(id)
+		if err != nil {
+			return err
+		}
+		remaining -= int64(len(chunk.Data))
+		if remaining < 0 {
+			return cloud.ErrCloudCheckFailed
 		}
 	}
 	return nil

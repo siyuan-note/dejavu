@@ -429,10 +429,66 @@ func TestSiYuanLegacySyncMixedManifest(t *testing.T) {
 	}
 }
 
+func TestSiYuanLegacyDisplacedChunks(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "cloud")
+	a, b := newAssetTestRepo(t, root, dir, "a", false), newAssetTestRepo(t, root, dir, "b", false)
+	remote := timedLegacyFile(t, a, "/ordinary.txt", "first", 1700000005000)
+	local := timedLegacyFile(t, b, remote.Path, "second", remote.Updated)
+	key, _ := objectKey(remote.Chunks[0])
+	missing, invalid, unavailable := util.RandHash(), util.RandHash(), util.RandHash()
+	badKey, _ := objectKey(invalid)
+	unavailableKey, _ := objectKey(unavailable)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/siyuan/test/repo/main/" + key, "/siyuan/test/repo/main/" + badKey:
+			http.ServeFile(w, r, filepath.Join(a.Path, key))
+		case "/siyuan/test/repo/main/" + unavailableKey:
+			http.Error(w, "", http.StatusForbidden)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	b.cloud = cloud.NewSiYuan(&cloud.BaseCloud{Conf: &cloud.Conf{Server: server.URL, Endpoint: server.URL + "/", UserID: "test", Dir: "main", RepoPath: b.Path}})
+	ctx := map[string]any{assetTrafficContextKey: &cloud.Traffic{}}
+	other := *remote
+	other.Chunks = []string{missing, remote.Chunks[0]}
+	other.Size++
+	absent := map[string]bool{}
+	if err := b.verifyLegacyPair(local, &other, ctx, absent); err != nil || len(absent) != 1 || !absent[missing] {
+		t.Fatalf("wrong missing chunks %v: %v", absent, err)
+	}
+	if _, err := b.store.GetChunk(remote.Chunks[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.verifyLegacyPair(local, &other, ctx, nil); !errors.Is(err, cloud.ErrCloudObjectNotFound) {
+		t.Fatalf("strict verification accepted missing chunk: %v", err)
+	}
+	for _, id := range []string{invalid, unavailable} {
+		other.Chunks = []string{missing, id}
+		err := b.verifyLegacyPair(local, &other, ctx, map[string]bool{})
+		if !errors.Is(err, ErrCloudHistoryMismatch) || errors.Is(err, cloud.ErrCloudObjectNotFound) ||
+			id == invalid && !errors.Is(err, ErrCloudChunkMismatch) {
+			t.Fatalf("ignored download error for %s: %v", id, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(b.Path, key), []byte("corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	other.Chunks = []string{missing, remote.Chunks[0]}
+	if err := b.verifyLegacyPair(local, &other, ctx, map[string]bool{}); !errors.Is(err, ErrCloudHistoryMismatch) {
+		t.Fatalf("ignored corrupt cached chunk: %v", err)
+	}
+}
+
 func TestSiYuanLegacySyncManifestRecovery(t *testing.T) {
-	for _, mode := range []string{"keep", "delete", "edit", "same size", "previous baseline",
-		"manual", "unknown", "size", "proof", "missing cloud chunk", "missing local chunk"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, scenario := range []string{"keep", "delete", "edit", "same size", "previous baseline",
+		"manual", "unknown", "size", "proof", "missing cloud chunk", "missing local chunk",
+		"confirmed keep", "confirmed delete", "confirmed edit", "confirmed same size", "confirmed previous baseline",
+		"confirmed shared", "confirmed manual", "confirmed no manifest", "confirmed missing local chunk", "lookup failed"} {
+		t.Run(scenario, func(t *testing.T) {
+			mode, confirmed := strings.CutPrefix(scenario, "confirmed ")
 			root := t.TempDir()
 			dir := filepath.Join(root, "cloud")
 			a, b := newAssetTestRepo(t, root, dir, "a", false), newAssetTestRepo(t, root, dir, "b", mode == "same size")
@@ -442,6 +498,9 @@ func TestSiYuanLegacySyncManifestRecovery(t *testing.T) {
 				older = "first version!"
 			}
 			remote := timedLegacyFile(t, a, path, older, 1700000005000)
+			if mode == "shared" {
+				writeAssetTestFile(t, b, "/assets/shared.txt", older, 2)
+			}
 			local := timedLegacyFile(t, b, path, current, 1700000005000)
 			if local.ID != remote.ID {
 				t.Fatal("expected colliding legacy IDs")
@@ -459,6 +518,14 @@ func TestSiYuanLegacySyncManifestRecovery(t *testing.T) {
 			manifest := newCloudCheckIndex(head.ID, records)
 			head.CheckIndexID = manifest.ID
 			switch mode {
+			case "no manifest":
+				head.CheckIndexID = ""
+				head.Size += remote.Size - local.Size
+			case "shared":
+				key, _ := objectKey(remote.Chunks[0])
+				if err = os.Remove(filepath.Join(b.Path, key)); err != nil {
+					t.Fatal(err)
+				}
 			case "unknown":
 				for _, entry := range manifest.Files {
 					if entry.ID == local.ID {
@@ -507,11 +574,36 @@ func TestSiYuanLegacySyncManifestRecovery(t *testing.T) {
 				}
 			}
 			ids := []string{remote.ID}
-			if mode != "missing cloud chunk" {
+			if !confirmed && mode != "missing cloud chunk" && mode != "lookup failed" {
 				ids = append(ids, remote.Chunks...)
 			}
 			backend := b.cloud
 			b.cloud = legacySiYuanServer(t, a, b, manifest, ids...)
+			lookup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/apis/siyuan/dejavu/addTraffic" {
+					_, _ = w.Write([]byte(`{"code":0}`))
+					return
+				}
+				var request struct{ Chunks []string }
+				if r.URL.Path != "/apis/siyuan/dejavu/getRepoUploadChunks" || json.NewDecoder(r.Body).Decode(&request) != nil ||
+					!slices.Equal(request.Chunks, remote.Chunks) || mode == "missing local chunk" || mode == "no manifest" || mode == "manual" {
+					t.Errorf("unexpected lookup %s for %v", r.URL.Path, request.Chunks)
+					http.Error(w, "", http.StatusBadRequest)
+					return
+				}
+				if mode == "lookup failed" {
+					http.Error(w, "", http.StatusUnauthorized)
+					return
+				}
+				missing := []string{}
+				if confirmed {
+					missing = request.Chunks
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"chunks": missing}})
+			}))
+			t.Cleanup(lookup.Close)
+			b.cloud.GetConf().Server = lookup.URL
 			recovery := &legacySyncRecovery{}
 			if mode == "manual" {
 				recovery = nil
@@ -540,6 +632,12 @@ func TestSiYuanLegacySyncManifestRecovery(t *testing.T) {
 			}
 			// 复用本地后端验证后续合并、发布和新设备下载，无需真实官方云账号。
 			syncAssetTestRepo(t, a)
+			if confirmed {
+				key, _ := objectKey(remote.Chunks[0])
+				if err = backend.RemoveObject(key); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if _, err = backend.UploadObject("indexes/"+head.ID, true); err != nil {
 				t.Fatal(err)
 			}
@@ -564,15 +662,30 @@ func TestSiYuanLegacySyncManifestRecovery(t *testing.T) {
 					t.Fatal(err)
 				}
 			}()
+			if merge.IncompleteHistory != confirmed {
+				t.Fatalf("incomplete history = %v, want %v", merge.IncompleteHistory, confirmed)
+			}
 			want := current
 			if mode != "delete" && mode != "edit" {
-				requireLegacyHistory(t, b, merge, path, older)
+				if confirmed {
+					if len(merge.HistoryPaths) > 0 || merge.ConflictCount() != 0 {
+						t.Fatalf("reported unavailable history: %+v", merge)
+					}
+				} else {
+					requireLegacyHistory(t, b, merge, path, older)
+				}
 			} else {
 				want = "new local edit"
 				requireLegacyHistory(t, b, merge, path, current)
-				extra := filepath.Join(b.HistoryPath, merge.AdditionalHistoryTime.Format(syncHistoryTimeFormat)+"-sync", path)
-				if data, err := os.ReadFile(extra); err != nil || string(data) != older {
-					t.Fatalf("missing other version in history: %q %v", data, err)
+				if confirmed {
+					if !merge.AdditionalHistoryTime.IsZero() {
+						t.Fatal("created a second history for an unavailable version")
+					}
+				} else {
+					extra := filepath.Join(b.HistoryPath, merge.AdditionalHistoryTime.Format(syncHistoryTimeFormat)+"-sync", path)
+					if data, err := os.ReadFile(extra); err != nil || string(data) != older {
+						t.Fatalf("missing other version in history: %q %v", data, err)
+					}
 				}
 			}
 			if got := requireSyncBaseline(t, b); got.ID == head.ID || slices.Contains(got.Files, local.ID) {
@@ -584,6 +697,16 @@ func TestSiYuanLegacySyncManifestRecovery(t *testing.T) {
 			}
 			if _, original, err = b.downloadCloudFile(remote.ID, 1, 1, nil); err != nil || !equalFileContent(original, remote) {
 				t.Fatalf("overwrote original cloud file: %v", err)
+			}
+			if confirmed {
+				repeat, _, err := b.Sync(nil)
+				if err != nil || repeat.IncompleteHistory || repeat.DataChanged() {
+					t.Fatalf("unexpected repeated recovery: %+v, %v", repeat, err)
+				}
+				key, _ := objectKey(remote.Chunks[0])
+				if _, err := backend.DownloadObject(key); !errors.Is(err, cloud.ErrCloudObjectNotFound) {
+					t.Fatalf("replaced an unavailable historical chunk: %v", err)
+				}
 			}
 			c := newAssetTestRepo(t, root, dir, "c", false)
 			syncAssetTestRepo(t, c)
