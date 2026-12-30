@@ -18,6 +18,7 @@ import (
 	"github.com/88250/gulu"
 	"github.com/siyuan-note/dejavu/entity"
 	"github.com/siyuan-note/dejavu/util"
+	"github.com/siyuan-note/logging"
 	"github.com/vmihailenco/msgpack/v5"
 )
 
@@ -180,7 +181,7 @@ type localPurgePlan struct {
 	requiredChunks map[string]bool
 }
 
-func (store *Store) markPurgeObjects(ctx context.Context, refs []string, latest string, deferred func(*entity.File) bool, versions purgeVersions) (*localPurgePlan, error) {
+func (store *Store) markPurgeObjects(ctx context.Context, refs []string, sources map[string]purgeRef, latest string, deferred func(*entity.File) bool, versions purgeVersions) (*localPurgePlan, error) {
 	plan := &localPurgePlan{
 		objects:        map[string]bool{},
 		checks:         map[string]bool{},
@@ -214,9 +215,19 @@ func (store *Store) markPurgeObjects(ctx context.Context, refs []string, latest 
 			return nil, fmt.Errorf("snapshot changed during purge: %s", id)
 		}
 		versions[key] = version
-		if index.ID != id || !index.VerifyAESKey(store.AesKey) || validateSyncIndex(index) != nil {
+		ref := sources[id]
+		var invalid string
+		switch {
+		case index.ID != id:
+			invalid = "index ID mismatch"
+		case !index.VerifyAESKey(store.AesKey):
+			invalid = "key verification failed"
+		case validateSyncIndex(index) != nil:
+			invalid = fmt.Sprintf("invalid file list (count %d, files %d, size %d)", index.Count, len(index.Files), index.Size)
+		}
+		if invalid != "" {
 			indexCache.Del(store.cachePrefix + id)
-			return nil, fmt.Errorf("%w: %s", ErrInvalidSnapshotIndex, id)
+			return nil, fmt.Errorf("%w: %s (%s): %s", ErrInvalidSnapshotIndex, id, ref.name, invalid)
 		}
 		if index.CheckIndexID != "" {
 			plan.checks[index.CheckIndexID] = true
@@ -228,6 +239,7 @@ func (store *Store) markPurgeObjects(ctx context.Context, refs []string, latest 
 		if len(index.FileVersionsMAC) != 0 {
 			digest = store.newFileVersionsDigest(id)
 		}
+		allLegacy := true
 		var size int64
 		for _, fileID := range index.Files {
 			if isCancelled(ctx) {
@@ -264,9 +276,14 @@ func (store *Store) markPurgeObjects(ctx context.Context, refs []string, latest 
 				if expected != nil && !slices.Equal(expected[fileID], file.Chunks) {
 					return nil, fmt.Errorf("%w: legacy file %s disagrees with snapshot %s", ErrInconsistentIndexedFile, fileID, id)
 				}
+			} else {
+				allLegacy = false
 			}
-			if seen[file.Path] || file.Size > math.MaxInt64-size {
-				return nil, fmt.Errorf("%w: %s", ErrInvalidSnapshotIndex, id)
+			if seen[file.Path] {
+				return nil, fmt.Errorf("%w: %s (%s): duplicate path at file %s", ErrInvalidSnapshotIndex, id, ref.name, fileID)
+			}
+			if file.Size > math.MaxInt64-size {
+				return nil, fmt.Errorf("%w: %s (%s): size overflow", ErrInvalidSnapshotIndex, id, ref.name)
 			}
 			seen[file.Path] = true
 			size += file.Size
@@ -275,7 +292,14 @@ func (store *Store) markPurgeObjects(ctx context.Context, refs []string, latest 
 			return nil, err
 		}
 		if (index.Size != 0 || index.AesKeyVerifyVal != "") && size != index.Size {
-			return nil, fmt.Errorf("%w: %s", ErrInvalidSnapshotIndex, id)
+			detail := fmt.Sprintf("%s (%s): index size %d, file total %d", id, ref.name, index.Size, size)
+			// 旧版按路径和秒级时间生成文件 ID，同 ID 记录的大小可能与历史汇总不同。
+			// 仅在已完整标记旧快照的文件和分块后容忍汇总差异。不改写索引或放宽当前快照、同步基点的校验。
+			if !ref.historical || !allLegacy || index.Count != len(index.Files) ||
+				len(index.FileVersionsMAC) != 0 || len(index.LegacyObjectsMAC) != 0 {
+				return nil, fmt.Errorf("%w: %s", ErrInvalidSnapshotIndex, detail)
+			}
+			logging.LogWarnf("retaining legacy snapshot during local purge: %s", detail)
 		}
 	}
 	return plan, nil
@@ -419,7 +443,7 @@ func (store *Store) purgeIndexes() (map[string]bool, error) {
 }
 
 // 进程内的仓库锁不能阻止其他进程写入。删除前再检查一次索引和引用，发现清理计划未覆盖的快照就停止。
-func (store *Store) checkLocalPurgeRoots(indexes, retained map[string]bool, latest string) error {
+func (store *Store) checkLocalPurgeRoots(indexes map[string]bool, retained map[string]purgeRef, latest string) error {
 	current, err := store.purgeIndexes()
 	if err != nil {
 		return err
@@ -431,8 +455,8 @@ func (store *Store) checkLocalPurgeRoots(indexes, retained map[string]bool, late
 	if !maps.Equal(indexes, current) || head != latest {
 		return errors.New("snapshot indexes changed during purge")
 	}
-	for id := range refs {
-		if !retained[id] {
+	for id, ref := range refs {
+		if previous, ok := retained[id]; !ok || previous.historical && !ref.historical {
 			return fmt.Errorf("snapshot reference changed during purge: %s", id)
 		}
 	}

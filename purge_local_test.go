@@ -208,7 +208,7 @@ func TestPurgeAllowsDeferredAssetChunks(t *testing.T) {
 }
 
 func TestPurgeStopsWhenLocalRootsChange(t *testing.T) {
-	for _, change := range []string{"tag", "index", "head"} {
+	for _, change := range []string{"tag", "index", "head", "promoted tag"} {
 		t.Run(change, func(t *testing.T) {
 			root := t.TempDir()
 			repo := newAssetTestRepo(t, root, filepath.Join(root, "cloud"), "changed", false)
@@ -217,6 +217,12 @@ func TestPurgeStopsWhenLocalRootsChange(t *testing.T) {
 				t.Fatal(err)
 			}
 			indexSyncUploadFile(t, repo, "/seed.txt", "latest", 2)
+			if change == "promoted tag" {
+				if err = repo.AddTag(base.ID, "keep"); err != nil {
+					t.Fatal(err)
+				}
+				indexSyncUploadFile(t, repo, "/seed.txt", "another", 3)
+			}
 			var before map[string]string
 			// 用独立的磁盘写入模拟耗时扫描期间又出现了引用或快照。
 			scan := &purgeOnCheck{Context: t.Context(), remaining: 3, action: func() {
@@ -227,6 +233,8 @@ func TestPurgeStopsWhenLocalRootsChange(t *testing.T) {
 						t.Fatal(err)
 					}
 					err = os.WriteFile(filepath.Join(tags, "new"), []byte(base.ID), 0644)
+				case "promoted tag":
+					err = os.WriteFile(filepath.Join(repo.Path, "refs", "latest-sync"), []byte(base.ID), 0644)
 				case "head":
 					err = os.WriteFile(filepath.Join(repo.Path, "refs", "latest"), []byte(base.ID), 0644)
 				case "index":
@@ -392,6 +400,85 @@ func TestPurgeVerifiesAvailableLegacyCheckIndex(t *testing.T) {
 			}
 			if _, err := repo.store.GetChunk(file.Chunks[0]); err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestPurgeLegacySnapshotSize(t *testing.T) {
+	for _, mode := range []string{"tag", "retention", "latest", "baseline", "content ID", "missing file", "wrong count"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			repo := newAssetTestRepo(t, root, filepath.Join(root, "cloud"), "size", false)
+			file := indexSyncUploadFile(t, repo, "/seed.txt", "tagged", 2)
+			if mode != "content ID" {
+				file = useLegacySyncUploadFile(t, repo, file)
+			}
+			old, err := repo.Latest()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode != "latest" {
+				indexSyncUploadFile(t, repo, "/seed.txt", "new", 3)
+			}
+			damaged := *old
+			damaged.Size += 421525
+			if mode == "wrong count" {
+				damaged.Count++
+			}
+			if err = repo.PutIndex(&damaged); err != nil {
+				t.Fatal(err)
+			}
+			if mode != "retention" {
+				if err = repo.AddTag(old.ID, ".siyuan-appearance-v1"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "baseline" {
+				if err = repo.UpdateLatestSync(old); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "missing file" {
+				if err = repo.store.Remove(file.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := purgeRepoFiles(t, repo)
+			var stat *entity.PurgeStat
+			if mode == "retention" {
+				expired := *old
+				expired.Created, expired.ID = 1, util.RandHash()
+				if err = repo.PutIndex(&expired); err != nil {
+					t.Fatal(err)
+				}
+				stat, err = repo.PurgeWithRetention(t.Context(), 90, 8)
+			} else {
+				stat, err = repo.Purge(t.Context())
+			}
+			if mode != "tag" && mode != "retention" {
+				if err == nil || !reflect.DeepEqual(before, purgeRepoFiles(t, repo)) {
+					t.Fatalf("unsafe purge: %+v, %v", stat, err)
+				}
+				return
+			}
+			if err != nil || stat == nil || stat.Indexes == 0 || mode == "tag" && stat.Objects == 0 {
+				t.Fatalf("purge: %+v, %v", stat, err)
+			}
+			after := purgeRepoFiles(t, repo)
+			for path, data := range before {
+				if mode == "retention" || strings.HasSuffix(path, old.ID) || strings.HasSuffix(path, ".siyuan-appearance-v1") {
+					if after[path] != data {
+						t.Fatalf("changed %s", path)
+					}
+				}
+			}
+			if _, err = repo.store.Stat(file.ID); err != nil {
+				t.Fatal(err)
+			}
+			chunk, err := repo.store.GetChunk(file.Chunks[0])
+			if err != nil || string(chunk.Data) != "tagged" {
+				t.Fatalf("lost tagged data: %v, %v", chunk, err)
 			}
 		})
 	}

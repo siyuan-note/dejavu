@@ -118,11 +118,13 @@ func (store *Store) purge(ctx context.Context, retentionIndexIDs []string, polic
 		return
 	}
 	for _, retentionIndexID := range retentionIndexIDs { // 指定保留的索引算作被引用
-		refIndexIDs[retentionIndexID] = true
+		if _, exists := refIndexIDs[retentionIndexID]; !exists {
+			refIndexIDs[retentionIndexID] = purgeRef{name: "retention", historical: true}
+		}
 	}
 	unreferencedIndexIDs := map[string]bool{}
 	for indexID := range indexIDs {
-		if !refIndexIDs[indexID] {
+		if _, retained := refIndexIDs[indexID]; !retained {
 			unreferencedIndexIDs[indexID] = true
 		}
 	}
@@ -149,7 +151,7 @@ func (store *Store) purge(ctx context.Context, retentionIndexIDs []string, polic
 			refs = append(refs, id)
 		}
 	}
-	plan, err := store.markPurgeObjects(ctx, refs, latest, deferred, versions)
+	plan, err := store.markPurgeObjects(ctx, refs, refIndexIDs, latest, deferred, versions)
 	if err != nil || plan == nil {
 		return nil, err
 	}
@@ -264,14 +266,19 @@ func (store *Store) purge(ctx context.Context, retentionIndexIDs []string, polic
 	return
 }
 
-func (store *Store) readRefs() (ret map[string]bool, latest string, err error) {
-	ret = map[string]bool{}
+type purgeRef struct {
+	name       string
+	historical bool
+}
+
+func (store *Store) readRefs() (ret map[string]purgeRef, latest string, err error) {
+	ret = map[string]purgeRef{}
 	pending, err := readSiYuanPublication(store.Path)
 	if err != nil {
 		return
 	}
 	if pending != nil {
-		ret[pending.Local] = true
+		ret[pending.Local] = purgeRef{name: "pending publication"}
 	}
 	binding, err := readSyncSourceBinding(store.Path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -281,7 +288,7 @@ func (store *Store) readRefs() (ret map[string]bool, latest string, err error) {
 		// 写入来源绑定前中断时，latest-sync 可能已更新。旧绑定指向的本地基点在两者重新一致前仍可用于恢复。
 		_, indexPath := store.IndexAbsPath(binding.Baseline)
 		if _, statErr := os.Stat(indexPath); statErr == nil {
-			ret[binding.Baseline] = true
+			ret[binding.Baseline] = purgeRef{name: "sync baseline"}
 		} else if !errors.Is(statErr, os.ErrNotExist) {
 			return nil, "", statErr
 		}
@@ -329,7 +336,12 @@ func (store *Store) readRefs() (ret map[string]bool, latest string, err error) {
 		if path == latestPath {
 			latest = content
 		}
-		ret[content] = true
+		// 同一快照也可能被当前引用或同步基点使用，此时不能按历史标签处理。
+		name := filepath.ToSlash(strings.TrimPrefix(path, refsDir+string(filepath.Separator)))
+		ref := purgeRef{name: name, historical: strings.HasPrefix(name, "tags/")}
+		if previous, ok := ret[content]; !ok || previous.historical || path == latestPath {
+			ret[content] = ref
+		}
 		return nil
 	})
 	return

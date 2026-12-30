@@ -132,7 +132,7 @@ func TestReadRefsAcceptsExistingLineEndings(t *testing.T) {
 			t.Fatal(err)
 		}
 		refs, latest, err := repo.store.readRefs()
-		if err != nil || latest != index.ID || !refs[index.ID] {
+		if err != nil || latest != index.ID || refs[index.ID].name != "latest" {
 			t.Fatalf("existing reference line ending rejected: %q, %v", suffix, err)
 		}
 	}
