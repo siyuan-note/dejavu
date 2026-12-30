@@ -260,6 +260,8 @@ func (s3 *S3) ListSyncObjectVersions(ids []string) (map[string]SyncObjectStat, i
 type s3VersionLookup struct {
 	root       map[string]SyncObjectStat
 	check      func(string, SyncObjectStat) bool
+	relatedMu  sync.Mutex
+	related    map[string]SyncObjectStat
 	noChecksum bool
 	validators bool
 	fillGaps   bool
@@ -269,10 +271,16 @@ type s3VersionLookup struct {
 // LookupLegacyObjectVersions 检查旧文件列表的一致性。仅核对整组摘要时为少数遗漏的键补查 HEAD。
 // 只有已从同一来源校验过正文时，才允许用不透明的强 ETag 确认版本未变。
 func (s3 *S3) LookupLegacyObjectVersions(ids []string, validators, fillGaps bool) (map[string]SyncObjectStat, int, error) {
+	return s3.LookupLegacyObjectVersionsWithRelated(ids, validators, fillGaps, nil)
+}
+
+// LookupLegacyObjectVersionsWithRelated 在列举旧记录时顺带填充 related 中指定的对象版本。
+// 只收集同页实际返回的条目，不改变分页或补查策略。未命中不能推断为缺失。
+func (s3 *S3) LookupLegacyObjectVersionsWithRelated(ids []string, validators, fillGaps bool, related map[string]SyncObjectStat) (map[string]SyncObjectStat, int, error) {
 	if len(ids) < minimumRootListKeys {
 		return nil, 0, nil
 	}
-	lookup := &s3VersionLookup{validators: validators, fillGaps: fillGaps}
+	lookup := &s3VersionLookup{validators: validators, fillGaps: fillGaps, related: related}
 	stats, requests := s3.lookupSyncObjects(ids, lookup)
 	if lookup.changed.Load() {
 		return nil, requests, ErrCloudObjectChanged
@@ -294,6 +302,23 @@ func (s3 *S3) LookupLegacyObjectVersions(ids []string, validators, fillGaps bool
 		requests += len(keys)
 	}
 	return stats, requests, nil
+}
+
+func (lookup *s3VersionLookup) observeRelated(key string, stat SyncObjectStat) {
+	rel, ok := strings.CutPrefix(key, "repo/objects/")
+	if !ok || len(rel) != 41 || rel[2] != '/' {
+		return
+	}
+	id := rel[:2] + rel[3:]
+	lookup.relatedMu.Lock()
+	defer lookup.relatedMu.Unlock()
+	if prior, wanted := lookup.related[id]; wanted {
+		if prior.Size > 0 && (stat.Size == 0 || stat.ConflictsWith(prior)) {
+			lookup.changed.Store(true)
+			return
+		}
+		lookup.related[id] = stat
+	}
 }
 
 const minimumRootListKeys = 16
@@ -568,6 +593,8 @@ func (s3 *S3) listSyncObjects(prefix string, idsByKey map[string]string, count i
 			}
 			if _, ok := idsByKey[key]; ok {
 				stats[key] = stat
+			} else if versionsOnly && lookup.related != nil {
+				lookup.observeRelated(key, stat)
 			}
 		}
 		// 分片内可能再次列到根目录已确认的键，不能仅凭命中数判断已收齐整组旧文件。

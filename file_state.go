@@ -2,6 +2,7 @@ package dejavu
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"github.com/siyuan-note/dejavu/entity"
 	"github.com/siyuan-note/filelock"
 	"github.com/siyuan-note/logging"
+	"golang.org/x/sync/errgroup"
 )
 
 type fileStamp struct {
@@ -220,6 +222,10 @@ func writeFileState(path string, data []byte) error {
 
 // matchesObservedContent 在同一文件锁内验证内容及前后属性，防止将读取期间的修改记为已确认。
 func (repo *Repo) matchesObservedContent(file *entity.File, stamp fileStamp) (bool, error) {
+	return repo.checkObservedContent(file, stamp, &fileCheckBuffer{})
+}
+
+func (repo *Repo) checkObservedContent(file *entity.File, stamp fileStamp, buf *fileCheckBuffer) (bool, error) {
 	abs := repo.absPath(file.Path)
 	filelock.Lock(abs)
 	defer filelock.Unlock(abs)
@@ -233,7 +239,7 @@ func (repo *Repo) matchesObservedContent(file *entity.File, stamp fileStamp) (bo
 	if actual := stampFile(abs, info); actual != stamp {
 		return false, indexFileStampChanged(file.Path, stamp, actual)
 	}
-	matched, err := repo.matchesAssetFile(file)
+	matched, err := repo.checkFileAt(abs, file, buf)
 	if err != nil {
 		return false, err
 	}
@@ -257,21 +263,21 @@ func (repo *Repo) diffLocalFiles(files, previous []*entity.File, stamps map[stri
 	byPath := filesByPath(previous)
 	// 本机文件已经在扫描结果中，仅补充未落盘的逻辑资源，无需再为整个工作区建一份路径表。
 	deferred := make(map[string]bool, max(0, len(files)-len(stamps)))
+	changed := make([]bool, len(files))
+	var pending []int
 	for i, file := range files {
 		if err = repo.checkoutCanceled(); err != nil {
 			return
 		}
 		old := byPath[file.Path]
 		if old == nil {
-			upserts = append(upserts, file)
+			changed[i] = true
 			continue
 		}
 		stamp, onDisk := stamps[file.Path]
 		if !onDisk {
 			deferred[file.Path] = true
-			if !equalFile(file, old) {
-				upserts = append(upserts, file)
-			}
+			changed[i] = !equalFile(file, old)
 			continue
 		}
 		// 忽略规则决定整个快照的文件范围。外部替换可能保留原有时间及大小，必须核对规则正文。
@@ -280,16 +286,50 @@ func (repo *Repo) diffLocalFiles(files, previous []*entity.File, stamps map[stri
 			continue
 		}
 		if file.Size == old.Size {
-			var same bool
-			if same, err = repo.matchesObservedContent(old, stamp); err != nil {
-				return
-			}
-			if same {
-				files[i] = old
-				continue
-			}
+			pending = append(pending, i)
+		} else {
+			changed[i] = true
 		}
-		upserts = append(upserts, file)
+	}
+	// 与写入分块时一样限制为四路。每个文件仍在独立的锁内校验前后属性，按扫描顺序汇总变更。
+	if len(pending) > 0 {
+		var next atomic.Int64
+		checks, ctx := errgroup.WithContext(context.Background())
+		for range min(4, len(pending)) {
+			checks.Go(func() error {
+				var buf fileCheckBuffer
+				for ctx.Err() == nil {
+					if err := repo.checkoutCanceled(); err != nil {
+						return err
+					}
+					n := int(next.Add(1) - 1)
+					if n >= len(pending) {
+						break
+					}
+					i := pending[n]
+					path := files[i].Path
+					old := byPath[path]
+					same, err := repo.checkObservedContent(old, stamps[path], &buf)
+					if err != nil {
+						return err
+					}
+					if same {
+						files[i] = old
+					} else {
+						changed[i] = true
+					}
+				}
+				return nil
+			})
+		}
+		if err = checks.Wait(); err != nil {
+			return
+		}
+	}
+	for i, modified := range changed {
+		if modified {
+			upserts = append(upserts, files[i])
+		}
 	}
 	ignoreMatcher := repo.ignoreMatcher()
 	links := repo.newWorkspaceLinkProbe()

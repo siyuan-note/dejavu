@@ -1033,6 +1033,22 @@ func (repo *Repo) matchesAssetFile(expected *entity.File) (bool, error) {
 }
 
 func (repo *Repo) matchesFileAt(absPath string, expected *entity.File) (bool, error) {
+	return repo.checkFileAt(absPath, expected, &fileCheckBuffer{})
+}
+
+// 缓冲区仅供同一校验任务串行复用，结束后释放，避免每个大文件重新分配最大分块。
+type fileCheckBuffer struct {
+	data []byte
+}
+
+func (b *fileCheckBuffer) bytes(size int) []byte {
+	if cap(b.data) < size {
+		b.data = make([]byte, size)
+	}
+	return b.data[:size]
+}
+
+func (repo *Repo) checkFileAt(absPath string, expected *entity.File, buf *fileCheckBuffer) (bool, error) {
 	f, err := os.Open(absPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
@@ -1048,31 +1064,32 @@ func (repo *Repo) matchesFileAt(absPath string, expected *entity.File) (bool, er
 	if err != nil || info.Size() != expected.Size {
 		return false, err
 	}
-	var chunks []string
 	if expected.Size < chunker.MinSize {
-		data, readErr := io.ReadAll(f)
+		// 多读一个字节，不能只用原文件长度的前缀确认内容。
+		data := buf.bytes(int(expected.Size) + 1)
+		n, readErr := io.ReadFull(f, data)
+		if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
+			return false, readErr
+		}
+		return int64(n) == expected.Size && len(expected.Chunks) == 1 && util.Hash(data[:n]) == expected.Chunks[0], nil
+	}
+	reader := chunker.NewWithBoundaries(f, repo.chunkPol, chunker.MinSize, chunker.MaxSize)
+	data := buf.bytes(int(min(expected.Size, chunker.MaxSize)))
+	for i := 0; ; i++ {
+		if err = repo.checkoutCanceled(); err != nil {
+			return false, err
+		}
+		chunk, readErr := reader.Next(data)
+		if readErr == io.EOF {
+			return i == len(expected.Chunks), nil
+		}
 		if readErr != nil {
 			return false, readErr
 		}
-		chunks = []string{util.Hash(data)}
-	} else {
-		reader := chunker.NewWithBoundaries(f, repo.chunkPol, chunker.MinSize, chunker.MaxSize)
-		buf := make([]byte, chunker.MaxSize)
-		for {
-			if err = repo.checkoutCanceled(); err != nil {
-				return false, err
-			}
-			chunk, readErr := reader.Next(buf)
-			if readErr == io.EOF {
-				break
-			}
-			if readErr != nil {
-				return false, readErr
-			}
-			chunks = append(chunks, util.Hash(chunk.Data))
+		if i >= len(expected.Chunks) || util.Hash(chunk.Data) != expected.Chunks[i] {
+			return false, nil
 		}
 	}
-	return reflect.DeepEqual(chunks, expected.Chunks), nil
 }
 
 func (repo *Repo) finishAssetSync(merge *MergeResult, localChanged, publish bool, latest, cloudLatest *entity.Index,

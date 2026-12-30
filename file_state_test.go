@@ -154,6 +154,47 @@ func TestFileStateFullCheckAndKnownWrites(t *testing.T) {
 	}
 }
 
+func TestFileStateFullCheckMixedFiles(t *testing.T) {
+	base := t.TempDir()
+	repo := newAssetTestRepo(t, base, filepath.Join(base, "cloud"), "device", false)
+	stamp := time.Unix(1700000100, 100000000)
+	contents := []string{"", "stable", "before", strings.Repeat("x", chunker.MinSize-1), "keep",
+		strings.Repeat("y", chunker.MinSize), "also stable", strings.Repeat("z", chunker.MaxSize+1)}
+	for i, content := range contents {
+		writeFileStateTest(t, repo, "/"+string(rune('a'+i)), content, stamp)
+	}
+	before, err := repo.Index("mixed", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous, err := repo.GetFiles(before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, i := range []int{2, 3, 5, 7} {
+		content := contents[i]
+		writeFileStateTest(t, repo, "/"+string(rune('a'+i)), content[:len(content)-1]+"!", stamp)
+	}
+	files, stamps, err := repo.walkSnapshotFiles(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upserts, removes, err := repo.diffLocalFiles(files, previous, stamps, true)
+	if err != nil || len(removes) != 0 || len(upserts) != 4 {
+		t.Fatalf("upserts=%d removes=%d err=%v", len(upserts), len(removes), err)
+	}
+	for i, path := range []string{"/c", "/d", "/f", "/h"} {
+		if upserts[i].Path != path {
+			t.Fatalf("change %d: got %s, want %s", i, upserts[i].Path, path)
+		}
+	}
+	// 扫描到校验之间的属性变化仍需中止本轮索引。
+	writeFileStateTest(t, repo, "/b", "longer contents", stamp)
+	if _, _, err = repo.diffLocalFiles(files, previous, stamps, true); !errors.Is(err, ErrIndexFileChanged) {
+		t.Fatalf("accepted a stale file stamp: %v", err)
+	}
+}
+
 func TestFileStateCheckoutVerifiesContent(t *testing.T) {
 	for _, content := range []string{"after-content", "AFTER!"} {
 		for _, sameStamp := range []bool{false, true} {

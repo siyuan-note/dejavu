@@ -228,11 +228,24 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 	var pending []*entity.File
 	var tagged []string
 	var validators map[string]bool
+	var related map[string]cloud.SyncObjectStat
+	if manual && matched {
+		// 只为已核实文件清单的单向上传收集本轮可能用到的对象，不能缓存整个云端历史。
+		related = make(map[string]cloud.SyncObjectStat, len(files))
+	}
 	if (manual || !reusable) && repo.isCloudS3() {
 		validators = uniqueSyncValidators(saved.Versions)
 	}
 	for _, file := range files {
 		version := file.ContentID()
+		if related != nil {
+			for _, id := range file.Chunks {
+				related[id] = cloud.SyncObjectStat{}
+			}
+			if file.ID == version {
+				related[file.ID] = cloud.SyncObjectStat{}
+			}
+		}
 		if file.ID == version {
 			continue
 		}
@@ -289,8 +302,11 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 				ids = append(ids, file.ID)
 			}
 			var err error
-			versions, requests, err = s3.LookupLegacyObjectVersions(ids, len(validators) > 0, batch)
+			versions, requests, err = s3.LookupLegacyObjectVersionsWithRelated(ids, len(validators) > 0, batch, related)
 			fromList = requests > 0
+			if fromList && related != nil {
+				traffic.s3Legacy.related = related
+			}
 			if err != nil {
 				traffic.APIGet += requests
 				if errors.Is(err, cloud.ErrCloudObjectChanged) {

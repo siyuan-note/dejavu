@@ -83,7 +83,16 @@ func TestSyncLegacyS3ManualRoundTrip(t *testing.T) {
 	indexSyncUploadFile(t, a, "/change.txt", "one new file", 4)
 	before := reads()
 	head := upload()
+	backend.mu.Lock()
+	checks := backend.objectChecks
+	backend.mu.Unlock()
 	upload()
+	backend.mu.Lock()
+	queries := backend.objectChecks - checks
+	backend.mu.Unlock()
+	if queries != 1 {
+		t.Fatalf("expected one fresh listing for legacy files and their objects, got %d checks", queries)
+	}
 	if n := reads() - before; n != 0 {
 		t.Fatalf("manual upload reread %d objects", n)
 	}
@@ -133,6 +142,18 @@ func TestSyncLegacyS3ManualRoundTrip(t *testing.T) {
 	backend.mu.Unlock()
 	if !repaired {
 		t.Fatal("missing chunk not repaired")
+	}
+	// 预取版本变化后仍要核验正文。补写后的回执不能复用补写前的版本。
+	backend.mu.Lock()
+	original := bytes.Clone(backend.objects["repo/"+chunk])
+	backend.objects["repo/"+chunk][0] ^= 1
+	backend.mu.Unlock()
+	upload()
+	backend.mu.Lock()
+	repaired = bytes.Equal(backend.objects["repo/"+chunk], original)
+	backend.mu.Unlock()
+	if !repaired {
+		t.Fatal("changed chunk not repaired")
 	}
 	changed := *files[0]
 	changed.Chunks = files[1].Chunks

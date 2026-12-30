@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
+	"maps"
 	"strings"
 
 	"github.com/siyuan-note/dejavu/cloud"
@@ -15,15 +16,43 @@ import (
 type s3LegacyVerification struct {
 	manual, repairMissing bool
 	reusedObjects         int
+	prefetchedObjects     int
 	versions              map[string]syncObjectVersion
 	listed                map[string]cloud.SyncObjectStat
+	related               map[string]cloud.SyncObjectStat
 	missing               map[string]bool
 }
 
-// 同一轮内，核对文件、分块和回执可能多次列举同一目录。复用已有响应，不额外发送请求。
+// 只在上传前复用本轮旧文件列表中明确返回的对象。漏列和不确定的版本仍单独查询，上传后回执必须重新查询。
+func (repo *Repo) lookupPendingObjects(backend cloud.SyncObjectLookup, ids []string, traffic *TrafficStat) (map[string]cloud.SyncObjectStat, error) {
+	v := traffic.s3Legacy
+	if v == nil || v.related == nil {
+		return repo.lookupUploadObjects(backend, ids, traffic)
+	}
+	defer func() { v.related = nil }()
+	found := make(map[string]cloud.SyncObjectStat, len(ids))
+	var pending []string
+	for _, id := range ids {
+		if stat := v.related[id]; stat.Size > 0 && strongFileETag(stat.ETag) != "" {
+			found[id] = stat
+		} else {
+			pending = append(pending, id)
+		}
+	}
+	v.prefetchedObjects = len(found)
+	if len(pending) > 0 {
+		stats, err := repo.lookupUploadObjects(backend, pending, traffic)
+		if err != nil {
+			return nil, err
+		}
+		maps.Copy(found, stats)
+	}
+	return found, nil
+}
+
 func (repo *Repo) lookupUploadObjects(backend cloud.SyncObjectLookup, ids []string, traffic *TrafficStat) (map[string]cloud.SyncObjectStat, error) {
 	v := traffic.s3Legacy
-	if s3, ok := backend.(*cloud.S3); ok && v != nil && (len(v.listed) > 0 || v.manual && len(v.versions) > 0) {
+	if s3, ok := backend.(*cloud.S3); ok && v != nil && (len(v.listed) > 0 || v.related != nil || v.manual && len(v.versions) > 0) {
 		stats, requests, err := s3.GetSyncObjectsChecked(ids, v.checkListed)
 		traffic.APIGet += requests
 		if err == cloud.ErrCloudObjectChanged {
@@ -38,6 +67,9 @@ func (repo *Repo) lookupUploadObjects(backend cloud.SyncObjectLookup, ids []stri
 
 func (v *s3LegacyVerification) checkListed(id string, stat cloud.SyncObjectStat) bool {
 	prior, listed := v.listed[id]
+	if !listed {
+		prior, listed = v.related[id]
+	}
 	// 自动同步可沿用历史缓存，不能将上次的密文版本当成本轮实际观察值。单向上传还核对列表外直接 GET 的记录。
 	if !listed && !v.manual {
 		return true

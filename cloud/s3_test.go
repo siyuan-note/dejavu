@@ -368,7 +368,16 @@ func TestS3LegacyObjectVersionsShortPages(t *testing.T) {
 	if versions, _, err := s3.LookupLegacyObjectVersions(ids, false, true); !errors.Is(err, ErrCloudObjectChanged) || len(versions) != 0 {
 		t.Fatalf("accepted inconsistent root and shard: versions=%d err=%v", len(versions), err)
 	}
+	// 根目录和分片对同一分块返回了不同版本，即便旧文件本身全都一致也应拒绝。
+	related := map[string]SyncObjectStat{ids[0]: {}}
+	if _, _, err := s3.LookupLegacyObjectVersionsWithRelated(ids[1:], false, true, related); !errors.Is(err, ErrCloudObjectChanged) {
+		t.Fatalf("accepted inconsistent related object: %v", err)
+	}
 	inconsistent.Store(false)
+	related = map[string]SyncObjectStat{ids[0]: {}}
+	if versions, requests, err := s3.LookupLegacyObjectVersionsWithRelated(ids[1:], false, true, related); err != nil || len(versions) != len(ids)-1 || requests != 4 || related[ids[0]].Size != 100 {
+		t.Fatalf("related object changed pagination: %d requests=%d related=%v err=%v", len(versions), requests, related, err)
+	}
 	short.Store(true)
 	if versions, requests, err := s3.LookupLegacyObjectVersions(ids, false, true); err != nil || len(versions) != len(ids) || requests != 7 {
 		t.Fatalf("short page: %d/%d requests=%d err=%v", len(versions), len(ids), requests, err)

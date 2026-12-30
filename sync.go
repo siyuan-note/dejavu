@@ -2502,11 +2502,12 @@ func (repo *Repo) missingSyncObjects(ids, chunks []string, trafficStat *TrafficS
 		if trafficStat.s3Legacy != nil && trafficStat.s3Legacy.manual {
 			start, reads, bytes := time.Now(), trafficStat.APIGet, trafficStat.DownloadBytes
 			defer func() {
-				logging.LogInfof("S3 sync object verification [objects=%d, chunks=%d, reused=%d, requests=%d, downloaded=%d, cost=%s]", len(ids), len(chunks), trafficStat.s3Legacy.reusedObjects, trafficStat.APIGet-reads, trafficStat.DownloadBytes-bytes, time.Since(start))
+				logging.LogInfof("S3 sync object verification [objects=%d, chunks=%d, reused=%d, prefetched=%d, requests=%d, downloaded=%d, cost=%s]",
+					len(ids), len(chunks), trafficStat.s3Legacy.reusedObjects, trafficStat.s3Legacy.prefetchedObjects, trafficStat.APIGet-reads, trafficStat.DownloadBytes-bytes, time.Since(start))
 			}()
 			eventbus.Publish(eventbus.EvtCloudBeforeFixObjects, context, 0, len(ids))
 		}
-		objects, err := repo.lookupUploadObjects(backend, ids, trafficStat)
+		objects, err := repo.lookupPendingObjects(backend, ids, trafficStat)
 		if err != nil {
 			return nil, err
 		}
