@@ -3,6 +3,7 @@ package dejavu
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -342,18 +343,13 @@ func TestPurgeVerifiesAvailableLegacyCheckIndex(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			manifest := newCloudCheckIndex(index.ID, []*entity.File{file})
 			head := *index
-			head.CheckIndexID = manifest.ID
+			if source != "full" {
+				writePurgeCheckIndex(t, repo, &head, file)
+			} else {
+				head.CheckIndexID = util.RandHash()
+			}
 			if err := repo.UpdateLatest(&head); err != nil {
-				t.Fatal(err)
-			}
-			raw, err := json.Marshal(manifest)
-			if err != nil {
-				t.Fatal(err)
-			}
-			name := filepath.Join(repo.Path, "check", "indexes", manifest.ID)
-			if err := os.MkdirAll(filepath.Dir(name), 0755); err != nil {
 				t.Fatal(err)
 			}
 			if source == "tag" {
@@ -368,9 +364,6 @@ func TestPurgeVerifiesAvailableLegacyCheckIndex(t *testing.T) {
 				}
 			}
 			if source != "full" {
-				if err := os.WriteFile(name, repo.store.compressEncoder.EncodeAll(raw, nil), 0644); err != nil {
-					t.Fatal(err)
-				}
 				if err := os.Remove(filepath.Join(repo.Path, "full-latest.json")); err != nil {
 					t.Fatal(err)
 				}
@@ -405,8 +398,26 @@ func TestPurgeVerifiesAvailableLegacyCheckIndex(t *testing.T) {
 	}
 }
 
+func writePurgeCheckIndex(t *testing.T, repo *Repo, index *entity.Index, files ...*entity.File) {
+	t.Helper()
+	manifest := newCloudCheckIndex(index.ID, files)
+	index.CheckIndexID = manifest.ID
+	raw, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Join(repo.Path, "check", "indexes", manifest.ID)
+	if err = os.MkdirAll(filepath.Dir(name), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(name, repo.store.compressEncoder.EncodeAll(raw, nil), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPurgeLegacySnapshotSize(t *testing.T) {
-	for _, mode := range []string{"tag", "retention", "latest", "baseline", "content ID", "missing file", "wrong count"} {
+	for _, mode := range []string{"tag", "retention", "latest", "baseline", "content ID", "missing file", "wrong count",
+		"no manifest", "missing manifest", "missing chunk", "wrong chunk", "wrong file size", "changed after mark"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
 			repo := newAssetTestRepo(t, root, filepath.Join(root, "cloud"), "size", false)
@@ -426,6 +437,14 @@ func TestPurgeLegacySnapshotSize(t *testing.T) {
 			if mode == "wrong count" {
 				damaged.Count++
 			}
+			switch mode {
+			case "no manifest":
+				damaged.CheckIndexID = ""
+			case "missing manifest":
+				damaged.CheckIndexID = util.RandHash()
+			default:
+				writePurgeCheckIndex(t, repo, &damaged, file)
+			}
 			if err = repo.PutIndex(&damaged); err != nil {
 				t.Fatal(err)
 			}
@@ -439,10 +458,33 @@ func TestPurgeLegacySnapshotSize(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if mode == "missing file" {
-				if err = repo.store.Remove(file.ID); err != nil {
-					t.Fatal(err)
+			replaceChunk := func() {
+				t.Helper()
+				_, target := repo.store.AbsPath(file.Chunks[0])
+				wrong, encodeErr := repo.store.encodeData([]byte("forged"))
+				if encodeErr != nil {
+					t.Fatal(encodeErr)
 				}
+				if writeErr := os.WriteFile(target, wrong, 0644); writeErr != nil {
+					t.Fatal(writeErr)
+				}
+			}
+			switch mode {
+			case "missing file":
+				err = repo.store.Remove(file.ID)
+			case "missing chunk":
+				err = repo.store.Remove(file.Chunks[0])
+			case "wrong chunk":
+				replaceChunk()
+			case "wrong file size":
+				changed := *file
+				changed.Size++
+				if err = repo.store.Remove(file.ID); err == nil {
+					err = repo.store.PutFile(&changed)
+				}
+			}
+			if err != nil {
+				t.Fatal(err)
 			}
 			before := purgeRepoFiles(t, repo)
 			var stat *entity.PurgeStat
@@ -453,6 +495,13 @@ func TestPurgeLegacySnapshotSize(t *testing.T) {
 					t.Fatal(err)
 				}
 				stat, err = repo.PurgeWithRetention(t.Context(), 90, 8)
+			} else if mode == "changed after mark" {
+				stat, err = repo.store.purge(t.Context(), nil, nil, nil, func(context.Context, map[string]bool) error {
+					// 分块路径、明文长度都没变，必须复核标记时读到的版本。
+					replaceChunk()
+					before = purgeRepoFiles(t, repo)
+					return nil
+				})
 			} else {
 				stat, err = repo.Purge(t.Context())
 			}
@@ -467,7 +516,8 @@ func TestPurgeLegacySnapshotSize(t *testing.T) {
 			}
 			after := purgeRepoFiles(t, repo)
 			for path, data := range before {
-				if mode == "retention" || strings.HasSuffix(path, old.ID) || strings.HasSuffix(path, ".siyuan-appearance-v1") {
+				if mode == "retention" || strings.HasSuffix(path, old.ID) || strings.HasSuffix(path, damaged.CheckIndexID) ||
+					strings.HasSuffix(path, ".siyuan-appearance-v1") {
 					if after[path] != data {
 						t.Fatalf("changed %s", path)
 					}
@@ -476,9 +526,84 @@ func TestPurgeLegacySnapshotSize(t *testing.T) {
 			if _, err = repo.store.Stat(file.ID); err != nil {
 				t.Fatal(err)
 			}
-			chunk, err := repo.store.GetChunk(file.Chunks[0])
-			if err != nil || string(chunk.Data) != "tagged" {
-				t.Fatalf("lost tagged data: %v, %v", chunk, err)
+			indexCache.Clear()
+			fileCache.Clear()
+			if _, _, err = repo.Checkout(old.ID, nil); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(repo.absPath(file.Path))
+			if err != nil || string(data) != "tagged" {
+				t.Fatalf("lost tagged data: %q, %v", data, err)
+			}
+		})
+	}
+}
+
+// 清理前，旧 ID 已指向同路径同秒的另一版。原分块仍能从待清理的快照恢复。
+// 没有独立清单时，不能将剩余文件记录自洽误作历史版本完整。
+func TestPurgeKeepsRecoverySourceAfterLegacyFileReplacement(t *testing.T) {
+	for _, mode := range []string{"tag", "retention"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			repo := newAssetTestRepo(t, root, filepath.Join(root, "cloud"), "replaced", false)
+			original, err := repo.Latest()
+			if err != nil {
+				t.Fatal(err)
+			}
+			file := useLegacySyncUploadFile(t, repo, assetTestFile(t, repo, "/seed.txt"))
+			retained, err := repo.Latest()
+			if err != nil {
+				t.Fatal(err)
+			}
+			current := indexSyncUploadFile(t, repo, file.Path, "updated", 3)
+			other := entity.NewFile(file.Path, current.Size, file.Updated+1)
+			other.Chunks = current.Chunks
+			if other.ID != file.ID || other.Size == file.Size {
+				t.Fatal("expected different versions under the same legacy ID")
+			}
+			if err = repo.store.Remove(file.ID); err != nil {
+				t.Fatal(err)
+			}
+			if err = repo.store.PutFile(other); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "tag" {
+				if err = repo.AddTag(retained.ID, "keep"); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				expired := *original
+				expired.Created = 1
+				if err = repo.PutIndex(&expired); err != nil {
+					t.Fatal(err)
+				}
+				head, err := repo.Latest()
+				if err != nil {
+					t.Fatal(err)
+				}
+				extra := *head
+				extra.ID = util.RandHash()
+				if err = repo.PutIndex(&extra); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := purgeRepoFiles(t, repo)
+			if mode == "tag" {
+				_, err = repo.Purge(t.Context())
+			} else {
+				_, err = repo.PurgeWithRetention(t.Context(), 90, 8)
+			}
+			if !errors.Is(err, ErrInvalidSnapshotIndex) || !reflect.DeepEqual(before, purgeRepoFiles(t, repo)) {
+				t.Fatalf("purge did not protect the original version: %v", err)
+			}
+			fileCache.Clear()
+			indexCache.Clear()
+			if _, _, err = repo.Checkout(original.ID, nil); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(repo.absPath(file.Path))
+			if err != nil || string(data) != "seed" {
+				t.Fatalf("lost original: %q, %v", data, err)
 			}
 		})
 	}

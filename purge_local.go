@@ -60,6 +60,7 @@ type purgeRecordKind uint8
 const (
 	purgeIndex purgeRecordKind = iota
 	purgeLegacyFile
+	purgeVerifiedChunk
 	purgeCheckIndex
 	purgeFullLatest
 )
@@ -87,7 +88,7 @@ func (versions purgeVersions) check(ctx context.Context, store *Store) error {
 		}
 		var name string
 		switch key.kind {
-		case purgeLegacyFile:
+		case purgeLegacyFile, purgeVerifiedChunk:
 			_, name = store.AbsPath(key.id)
 		case purgeCheckIndex:
 			name = filepath.Join(store.Path, "check", "indexes", key.id)
@@ -198,6 +199,7 @@ func (store *Store) markPurgeObjects(ctx context.Context, refs []string, sources
 	}
 	var packed bytes.Buffer
 	files := map[string]*entity.File{}
+	verifiedChunks := map[string]int64{}
 	seen := map[string]bool{}
 	for _, id := range refs {
 		if isCancelled(ctx) {
@@ -293,16 +295,66 @@ func (store *Store) markPurgeObjects(ctx context.Context, refs []string, sources
 		}
 		if (index.Size != 0 || index.AesKeyVerifyVal != "") && size != index.Size {
 			detail := fmt.Sprintf("%s (%s): index size %d, file total %d", id, ref.name, index.Size, size)
-			// 旧版按路径和秒级时间生成文件 ID，同 ID 记录的大小可能与历史汇总不同。
-			// 仅在已完整标记旧快照的文件和分块后容忍汇总差异。不改写索引或放宽当前快照、同步基点的校验。
 			if !ref.historical || !allLegacy || index.Count != len(index.Files) ||
 				len(index.FileVersionsMAC) != 0 || len(index.LegacyObjectsMAC) != 0 {
 				return nil, fmt.Errorf("%w: %s", ErrInvalidSnapshotIndex, detail)
 			}
-			logging.LogWarnf("retaining legacy snapshot during local purge: %s", detail)
+			// 旧版同路径同秒的另一版文件也能通过 ID 校验。仅当该快照的独立清单已逐项核对分块，
+			// 且本地可恢复所有文件时，才把差异视为汇总错误。缺少清单时保留其他快照和散落的原分块。
+			if expected == nil {
+				return nil, fmt.Errorf("%w: %s, cannot verify legacy file versions without a local check index", ErrInvalidSnapshotIndex, detail)
+			}
+			for _, fileID := range index.Files {
+				file := files[fileID]
+				if !validRecoveryFile(file, fileID) {
+					return nil, fmt.Errorf("%w: %s, invalid legacy file %s", ErrInconsistentIndexedFile, detail, fileID)
+				}
+				err = store.verifyPurgeFileChunks(ctx, file, verifiedChunks, versions)
+				if isCancelled(ctx) {
+					return nil, nil
+				}
+				if err != nil {
+					return nil, fmt.Errorf("%s: %w", detail, err)
+				}
+			}
+			logging.LogWarnf("retaining verified legacy snapshot during local purge: %s", detail)
 		}
 	}
+	for id := range verifiedChunks {
+		plan.requiredChunks[id] = true
+	}
 	return plan, nil
+}
+
+// 仅用于总大小异常的历史快照。共享分块只解码一次，删除前与文件记录、校验清单一起复核磁盘版本。
+func (store *Store) verifyPurgeFileChunks(ctx context.Context, file *entity.File, verified map[string]int64, versions purgeVersions) error {
+	remaining := file.Size
+	for _, id := range file.Chunks {
+		if isCancelled(ctx) {
+			return ctx.Err()
+		}
+		size, ok := verified[id]
+		if !ok {
+			chunk, encoded, err := store.readChunk(id)
+			if errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("%w: %s", ErrMissingSnapshotChunk, id)
+			}
+			if err != nil {
+				return fmt.Errorf("%w: cannot verify chunk %s: %w", ErrInconsistentIndexedFile, id, err)
+			}
+			size = int64(len(chunk.Data))
+			verified[id] = size
+			versions[purgeRecord{id: id, kind: purgeVerifiedChunk}] = sha256.Sum256(encoded)
+		}
+		remaining -= size
+		if remaining < 0 {
+			break
+		}
+	}
+	if remaining != 0 {
+		return fmt.Errorf("%w: chunk sizes disagree with file %s", ErrInconsistentIndexedFile, file.ID)
+	}
+	return nil
 }
 
 // 官方云发布后本地可能留有同一快照的校验清单。其他后端也可能记录清单 ID，
