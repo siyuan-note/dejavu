@@ -61,6 +61,8 @@ type cloudSyncLease struct {
 	record cloudLockRecord
 	stop   chan struct{}
 	done   chan struct{}
+	// 仅发布主引用和历史清单的同步流程读写，释放锁后不跨轮次沿用探测结论。
+	zosFallback *cloud.ZOSFallback
 }
 
 // cloudLockError 保留错误链供调用方分类，默认文本不包含请求凭据或签名地址。

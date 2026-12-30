@@ -138,13 +138,17 @@ func (repo *Repo) checkCloudSyncBase(base cloudSyncBase, context map[string]inte
 			return ErrCloudSyncChanged
 		}
 	}
+	return repo.checkCloudSyncRefAndLease(base.ref, context, stage)
+}
+
+func (repo *Repo) checkCloudSyncRefAndLease(expected cloudSyncRef, context map[string]interface{}, stage string) error {
 	ref, err := repo.readCloudSyncRef(context, true)
 	if err != nil {
 		return err
 	}
-	if ref != base.ref {
+	if ref != expected {
 		logging.LogWarnf("cloud sync validation failed [stage=%s, reason=reference-changed, existence_changed=%t, snapshot_changed=%t, etag_changed=%t]",
-			stage, ref.exists != base.ref.exists, ref.id != base.ref.id, ref.etag != base.ref.etag)
+			stage, ref.exists != expected.exists, ref.id != expected.id, ref.etag != expected.etag)
 		return ErrCloudSyncChanged
 	}
 	return repo.checkCloudLease(stage)
@@ -186,8 +190,9 @@ func (repo *Repo) publishCloudSyncRef(base cloudSyncBase, id string, context map
 }
 
 // 条件写入的成功响应可能丢失，SDK 重发同一请求后会遇到冲突。先核对主引用和独立的对象列表，
-// 只有它们与同步基点一致且仍持有锁时才允许按原条件重试，冲突后禁止转入普通 PUT。
+// 只有它们与同步基点一致且仍持有锁时才允许按原条件重试。冲突本身不能授权普通覆盖。
 func (repo *Repo) resolveS3PublishConflict(s3 *cloud.S3, base cloudSyncBase, id string, context map[string]interface{}, writeErr error) (int64, error) {
+	probeZOS := false
 	for attempt := range 2 {
 		retry := attempt == 0 && errors.Is(writeErr, cloud.ErrS3WriteRetryable)
 		if retry {
@@ -213,7 +218,7 @@ func (repo *Repo) resolveS3PublishConflict(s3 *cloud.S3, base cloudSyncBase, id 
 		if sequenceChanged || sequence.listedLatest != ref.exists {
 			break
 		}
-		if !published && (!retry || ref != base.ref) {
+		if !published && ((!retry && !probeZOS) || ref != base.ref) {
 			break
 		}
 		if ref.exists {
@@ -227,8 +232,28 @@ func (repo *Repo) resolveS3PublishConflict(s3 *cloud.S3, base cloudSyncBase, id 
 		if published {
 			return int64(len(id)), nil
 		}
+		if probeZOS {
+			if !matchesZOSBase(sequence, base) {
+				break
+			}
+			length, err := repo.uploadZOSFallback(s3, cloudLatestRef, []byte(id), base.ref.etag, func() error {
+				current := repo.getSeqNumLatest()
+				if current.err != nil {
+					return current.err
+				}
+				if !matchesZOSBase(current, base) {
+					return ErrCloudSyncChanged
+				}
+				return repo.checkCloudSyncRefAndLease(base.ref, context, "before-zos-publish")
+			})
+			if err != nil {
+				return length, err
+			}
+			return length, repo.verifyPublishedCloudSyncRef(base.ref, id)
+		}
 		etag := base.ref.etag
-		if unquoted, ok := errors.AsType[*cloud.S3UnquotedETagError](writeErr); ok {
+		unquoted, ok := errors.AsType[*cloud.S3UnquotedETagError](writeErr)
+		if ok {
 			etag = unquoted.ETag
 			logging.LogInfof("retrying S3 conditional write with unquoted If-Match [stage=publish]")
 		}
@@ -242,9 +267,37 @@ func (repo *Repo) resolveS3PublishConflict(s3 *cloud.S3, base cloudSyncBase, id 
 		if !errors.Is(err, cloud.ErrCloudObjectChanged) {
 			return length, err
 		}
+		probeZOS = ok && errors.Is(err, cloud.ErrS3UnquotedETagRejected)
 	}
 	logging.LogWarnf("cloud sync validation failed [stage=publish, reason=conditional-write-conflict]")
 	return 0, ErrCloudSyncChanged
+}
+
+// 兼容覆盖要求列表明确给出与原始 GET 一致的强版本，不能仅凭序号未变就确认原版本。
+func matchesZOSBase(sequence cloudSyncSequence, base cloudSyncBase) bool {
+	return sequence.listedLatest && sequence.number == base.sequence.number && sequence.id == base.sequence.id &&
+		(sequence.latestETag == base.ref.etag || sequence.latestETag == strings.Trim(base.ref.etag, "\""))
+}
+
+func (repo *Repo) uploadZOSFallback(s3 *cloud.S3, key string, data []byte, etag string, check func() error) (int64, error) {
+	lease := repo.cloudLease
+	if lease == nil {
+		return 0, ErrCloudSyncChanged
+	}
+	if lease.zosFallback == nil {
+		lease.zosFallback = s3.ProbeZOSIfMatch()
+	}
+	if err := s3.Context().Err(); err != nil {
+		return 0, err
+	}
+	if lease.zosFallback == nil {
+		return 0, ErrCloudSyncChanged
+	}
+	length, err := lease.zosFallback.UploadBytes(key, data, etag, check)
+	if errors.Is(err, cloud.ErrCloudObjectChanged) {
+		return 0, ErrCloudSyncChanged
+	}
+	return length, err
 }
 
 func (repo *Repo) verifyPublishedCloudSyncRef(base cloudSyncRef, id string) error {
@@ -423,6 +476,7 @@ func (repo *Repo) writeCloudHistory(indexes *cloud.Indexes, prior cloudHistoryVe
 	var length int64
 	var tag string
 	writer, conditional := repo.cloud.(conditionalCloudRef)
+	zosFallback := false
 	if conditional && (!exists || prior.etag != "") {
 		if err = repo.checkCloudLease("before-history-publish"); err != nil {
 			return err
@@ -436,6 +490,20 @@ func (repo *Repo) writeCloudHistory(indexes *cloud.Indexes, prior cloudHistoryVe
 			logging.LogInfof("retrying S3 conditional write with unquoted If-Match [stage=history]")
 			traffic.APIPut++
 			length, tag, err = uploadConditionalBytes(writer, cloudHistoryKey, data, unquoted.ETag, true)
+			if s3, ok := writer.(*cloud.S3); ok && errors.Is(err, cloud.ErrS3UnquotedETagRejected) {
+				check := func() error { return repo.checkCloudHistoryRetry(prior, traffic) }
+				if err = check(); err != nil {
+					return err
+				}
+				length, err = repo.uploadZOSFallback(s3, cloudHistoryKey, data, prior.etag, check)
+				if err != nil {
+					return err
+				}
+				traffic.APIPut++
+				// 强制回读清单内容，不能仅依靠服务端对条件请求的响应。
+				tag = ""
+				zosFallback = true
+			}
 			if errors.Is(err, cloud.ErrCloudConditionalWriteUnsupported) {
 				return ErrCloudSyncChanged
 			}
@@ -479,6 +547,9 @@ func (repo *Repo) writeCloudHistory(indexes *cloud.Indexes, prior cloudHistoryVe
 	}
 	if err = repo.confirmCloudMetadata(cloudHistoryKey, data, tag, traffic); err != nil {
 		return fmt.Errorf("%w: %w", ErrCloudSyncChanged, err)
+	}
+	if zosFallback {
+		return repo.checkCloudLease("after-zos-history")
 	}
 	return nil
 }

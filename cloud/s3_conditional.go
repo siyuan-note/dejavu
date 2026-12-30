@@ -24,6 +24,8 @@ var (
 	ErrCloudConditionalWriteUnsupported = errors.New("cloud conditional write unsupported")
 	// ErrS3WriteRetryable 仅允许在重新校验同步基点和锁后按原条件重试。
 	ErrS3WriteRetryable = fmt.Errorf("transient S3 conditional write conflict: %w", ErrCloudObjectChanged)
+	// ErrS3UnquotedETagRejected 只表示 ZOS 明确拒绝了无引号条件，不能据此判定不支持条件写入。
+	ErrS3UnquotedETagRejected = fmt.Errorf("ZOS rejected unquoted If-Match: %w", ErrCloudObjectChanged)
 )
 
 // S3UnquotedETagError 允许在重新核对云端版本和锁后，用同一 ETag 的无引号格式重试一次。
@@ -127,8 +129,11 @@ func (s3 *S3) conditionalWriteError(err error, status int, etag string, exists, 
 				return ErrS3WriteRetryable
 			}
 			// 天翼云 ZOS 更新已有对象时可能不接受带引号的 If-Match。由发布方核对是否真的发生冲突。
-			if tag := unquotedWriteETag(s3.Conf.S3.Endpoint, etag, ".zos.ctyun.cn"); tag != "" {
+			if tag := unquotedWriteETag(s3.Conf.S3.Endpoint, etag, zosHostSuffix); tag != "" {
 				return &S3UnquotedETagError{ETag: tag}
+			}
+			if !quoted && isS3Endpoint(s3.Conf.S3.Endpoint, zosHostSuffix) {
+				return ErrS3UnquotedETagRejected
 			}
 		}
 		return ErrCloudObjectChanged
@@ -161,6 +166,13 @@ func (s3 *S3) conditionalWriteError(err error, status int, etag string, exists, 
 
 // 仅为指定服务转换单个强 ETag，避免去掉引号后变成通配符或多个版本。
 func unquotedWriteETag(endpoint, etag, hostSuffix string) string {
+	if !isS3Endpoint(endpoint, hostSuffix) {
+		return ""
+	}
+	return unquoteSingleETag(etag)
+}
+
+func unquoteSingleETag(etag string) string {
 	if len(etag) < 3 || etag[0] != '"' || etag[len(etag)-1] != '"' {
 		return ""
 	}
@@ -171,11 +183,12 @@ func unquotedWriteETag(endpoint, etag, hostSuffix string) string {
 			return ""
 		}
 	}
-	parsed, err := url.Parse(endpoint)
-	if err != nil || parsed.Scheme != "https" || !strings.HasSuffix(strings.ToLower(parsed.Hostname()), hostSuffix) {
-		return ""
-	}
 	return unquoted
+}
+
+func isS3Endpoint(endpoint, hostSuffix string) bool {
+	parsed, err := url.Parse(endpoint)
+	return err == nil && parsed.Scheme == "https" && strings.HasSuffix(strings.ToLower(parsed.Hostname()), hostSuffix)
 }
 
 // DownloadObjectIfChanged 原样回传 ETag，304 返回 notModified，不把 ETag 当作内容校验和。
