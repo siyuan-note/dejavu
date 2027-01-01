@@ -27,13 +27,24 @@ type purgeCache struct {
 }
 
 type purgeFile struct {
-	Version string
-	Stamp   cloudSnapshotStamp
-	Chunks  []string
-	Path    string `json:",omitempty"`
-	Size    int64  `json:",omitempty"`
-	Updated int64  `json:",omitempty"`
-	recheck bool
+	Version    string
+	Checksum   bool `json:",omitempty"`
+	Stamp      cloudSnapshotStamp
+	Chunks     []string
+	Path       string `json:",omitempty"`
+	Size       int64  `json:",omitempty"`
+	Updated    int64  `json:",omitempty"`
+	recheck    bool
+	downloaded int64
+}
+
+func (cache purgeCache) hasVersions() bool {
+	for _, file := range cache.Files {
+		if file.Version != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func purgeIndexDigest(index *entity.Index) string {
@@ -111,10 +122,13 @@ func (repo *Repo) writePurgeCache(key []byte, next purgeCache) {
 	}
 }
 
-// 即使本机有相同 ID 的文件，也只采用云端 GET 核实过的分块。只将同次响应提供的非空版本号用于后续清理。
+// 即使本机有相同 ID 的文件，也只采用云端 GET 核实过的分块。未开版本控制时要求列表、响应和密文摘要一致。
 func (repo *Repo) purgeFileChunks(id string, total int, info *entity.ObjectInfo, version string, previous purgeFile, needProof bool, ctx map[string]interface{}) (purgeFile, error) {
 	stamp := cloudSnapshotObjectStamp(info)
-	if version != "" && previous.Version == version && previous.Stamp == stamp && len(previous.Chunks) > 0 && (!needProof || previous.Path != "") {
+	_, isS3 := repo.cloud.(*cloud.S3)
+	sameVersion := version != "" && previous.Version == version
+	sameChecksum := isS3 && version == "" && previous.Checksum && !stamp.Modified.IsZero() && cloud.MayHaveSyncChecksum(stamp.ETag)
+	if (sameVersion || sameChecksum) && previous.Stamp == stamp && len(previous.Chunks) > 0 && (!needProof || previous.Path != "") {
 		return previous, nil
 	}
 	var file *entity.File
@@ -140,7 +154,10 @@ func (repo *Repo) purgeFileChunks(id string, total int, info *entity.ObjectInfo,
 		}
 		if actual != "" && stamp.ETag != "" && !strings.HasPrefix(stamp.ETag, "W/") {
 			result.Version, result.Stamp = actual, stamp
+		} else if !stamp.Modified.IsZero() && stamp.Size == int64(len(data)) && strongFileETag(tag) == stamp.ETag && matchesSyncChecksum(tag, data) {
+			result.Checksum, result.Stamp = true, stamp
 		}
+		result.downloaded = int64(len(data))
 		data, err = repo.decodeDownloadedData(key, data)
 		if err != nil {
 			return result, err
@@ -156,6 +173,7 @@ func (repo *Repo) purgeFileChunks(id string, total int, info *entity.ObjectInfo,
 			return result, err
 		}
 		responseTag = data.etag
+		result.downloaded = int64(len(data.encoded))
 		if repo.isCloudWebDAV() && info != nil && info.Size > 0 && info.Size != int64(len(data.encoded)) {
 			return result, ErrCloudSyncChanged
 		}

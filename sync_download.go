@@ -185,7 +185,9 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 	manual := traffic.s3Legacy != nil && traffic.s3Legacy.manual
 	reusable := (!hasProof && saved.Head == head) || matched
 	// 不能把本轮与摘要不符的记录写成该快照的续传依据。
-	cache = cache && (!hasProof || matched)
+	backup := manual && traffic.s3Legacy.backup
+	// 独立备份可以用当前列表重新核对同步缓存，但不能替换正在续传的同步进度。
+	cache = cache && !backup && (!hasProof || matched)
 	current := make(map[string]syncObjectVersion)
 	var conflicts legacySyncConflicts
 	if recovery != nil {
@@ -202,6 +204,9 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 				return err
 			}
 		} else if len(exactTimes) > 0 {
+			if backup && !hasProof {
+				return fmt.Errorf("%w: legacy backup timestamp mismatch", ErrCloudHistoryMismatch)
+			}
 			// 同秒同内容也必须先按云端原始毫秒时间核验摘要。独立备份由调用方核对，不能复用同步缓存。
 			if hasProof {
 				if err := repo.checkFileVersions(index, files, exactTimes); err != nil {
@@ -283,9 +288,9 @@ func (repo *Repo) verifyLegacySyncFiles(files []*entity.File, downloaded map[str
 	var fromList bool
 	var requests, reads, localMatches, missing, batchMatches int
 	if total > 0 {
-		reused := len(current)
+		reused, downloadedBefore := len(current), traffic.DownloadBytes
 		defer func() {
-			logging.LogInfof("legacy sync file verification [total=%d, reused=%d, batch=%d, local=%d, lists/stats=%d, gets=%d, missing=%d, cost=%s]", total, reused, batchMatches, localMatches, requests, reads, missing, time.Since(start))
+			logging.LogInfof("legacy sync file verification [total=%d, reused=%d, batch=%d, local=%d, lists/stats=%d, gets=%d, missing=%d, downloaded=%d, cost=%s]", total, reused, batchMatches, localMatches, requests, reads, missing, traffic.DownloadBytes-downloadedBefore, time.Since(start))
 		}()
 	}
 	if len(pending) > 0 {

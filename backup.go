@@ -23,6 +23,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/88250/gulu"
 	"github.com/siyuan-note/dejavu/cloud"
@@ -195,6 +196,7 @@ func (repo *Repo) UploadTagIndex(tag, id string, context map[string]interface{})
 }
 
 func (repo *Repo) uploadTagIndex(tag, id string, context map[string]interface{}) (uploadFileCount, uploadChunkCount int, uploadBytes int64, err error) {
+	start := time.Now()
 	index, encoded, err := repo.store.readIndex(id, false)
 	if err != nil {
 		return
@@ -243,25 +245,32 @@ func (repo *Repo) uploadTagIndex(tag, id string, context map[string]interface{})
 			err = fmt.Errorf("%w: inconsistent existing cloud index %s", cloud.ErrCloudCheckFailed, id)
 			return
 		}
-		if !bytes.Equal(stored.FileVersionsMAC, index.FileVersionsMAC) {
+		if !repo.isCloudS3() && !bytes.Equal(stored.FileVersionsMAC, index.FileVersionsMAC) {
 			if err = repo.checkFileVersions(stored, files, nil); err != nil {
-				if !repo.isCloudS3() {
-					return
-				}
-				// 恢复过的快照可能保留了本机旧记录的毫秒时间。再次备份时必须以云端原件核对已发布的摘要。
-				traffic.s3Legacy = &s3LegacyVerification{manual: true}
-				if err = repo.verifyLegacySyncFiles(files, nil, traffic, context, nil, stored, nil); err != nil {
-					return
-				}
+				return
 			}
 		}
 	} else if !errors.Is(readErr, cloud.ErrCloudObjectNotFound) {
 		err = readErr
 		return
 	}
+	logging.LogInfof("cloud tag preparation [files=%d, index bytes=%d, cost=%s]", len(files), readBytes, time.Since(start))
+	verifyStart := time.Now()
+	if repo.isCloudS3() {
+		// 与单向上传一样，重新列举旧记录和分块。恢复过的快照须按云端原始毫秒时间核对已发布的摘要。
+		traffic.s3Legacy = &s3LegacyVerification{manual: true, repairMissing: true, backup: true}
+		if len(stored.FileVersionsMAC) != 0 {
+			if err = repo.verifyLegacySyncFiles(files, nil, traffic, context, nil, stored, nil); err != nil {
+				return
+			}
+		}
+	}
 	if err = repo.uploadSyncObjects(files, traffic, context, syncUploadOptions{backup: true, existing: stored}); err != nil {
 		return
 	}
+	logging.LogInfof("cloud tag objects [reads=%d, writes=%d, downloaded=%d, uploaded=%d, cost=%s]", traffic.APIGet-2, traffic.APIPut, traffic.DownloadBytes-readBytes, traffic.UploadBytes, time.Since(verifyStart))
+	publishStart := time.Now()
+	reads, writes, downloaded := traffic.APIGet, traffic.APIPut, traffic.DownloadBytes
 	uploadFileCount, uploadChunkCount, uploadBytes = traffic.UploadFileCount, traffic.UploadChunkCount, traffic.UploadBytes
 	// 复用已核实的云端索引。部分后端即使指定不覆盖也会写入，重传本地副本会抹掉摘要或校验清单。
 	switch {
@@ -306,6 +315,7 @@ func (repo *Repo) uploadTagIndex(tag, id string, context map[string]interface{})
 		return
 	}
 	repo.rememberCloudTag("tags/" + tag)
+	logging.LogInfof("cloud tag publication [reads=%d, writes=%d, downloaded=%d, cost=%s, total=%s]", traffic.APIGet-reads+1, traffic.APIPut-writes+1, traffic.DownloadBytes-downloaded+int64(len(got)), time.Since(publishStart), time.Since(start))
 	uploadFileCount, uploadBytes = traffic.UploadFileCount+1, traffic.UploadBytes+length
 	go repo.cloud.AddTraffic(&cloud.Traffic{
 		UploadBytes: uploadBytes, DownloadBytes: traffic.DownloadBytes + int64(len(got)),

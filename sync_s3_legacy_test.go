@@ -55,6 +55,59 @@ func seedS3LegacyFiles(t *testing.T, r *Repo, count int) []*entity.File {
 	return files
 }
 
+func TestUploadTagS3LegacyVerification(t *testing.T) {
+	backend, a, _ := newSyncUploadS3Repos(t)
+	files := seedS3LegacyFiles(t, a, 20)
+	if _, err := a.SyncUpload(nil); err != nil {
+		t.Fatal(err)
+	}
+	head := requireSyncBaseline(t, a)
+	tag := func(name string) error {
+		t.Helper()
+		if err := a.AddTag(head.ID, name); err != nil {
+			t.Fatal(err)
+		}
+		_, _, _, err := a.UploadTagIndex(name, head.ID, nil)
+		return err
+	}
+	counts := func() (int, int) {
+		backend.mu.Lock()
+		defer backend.mu.Unlock()
+		return backend.objectChecks, backend.objectReads
+	}
+	before, reads := counts()
+	if err := tag("fast"); err != nil {
+		t.Fatal(err)
+	}
+	if checks, got := counts(); checks-before != 1 || got != reads {
+		t.Fatalf("checks=%d GET=%d", checks-before, got-reads)
+	}
+	key, _ := objectKey(files[0].ID)
+	backend.mu.Lock()
+	delete(backend.objects, "repo/"+key)
+	backend.mu.Unlock()
+	if err := tag("repair"); err != nil {
+		t.Fatal(err)
+	}
+	if _, got := counts(); got-reads != 1 {
+		t.Fatalf("missing file GET=%d", got-reads)
+	}
+	changed := *files[0]
+	changed.Chunks = files[1].Chunks
+	data := encodeS3LegacyFile(t, a, &changed)
+	backend.mu.Lock()
+	backend.objects["repo/"+key] = data
+	backend.mu.Unlock()
+	if err := tag("conflict"); !errors.Is(err, ErrCloudHistoryMismatch) {
+		t.Fatalf("accepted changed file: %v", err)
+	}
+	backend.mu.Lock()
+	defer backend.mu.Unlock()
+	if len(backend.objects["repo/refs/tags/conflict"]) != 0 {
+		t.Fatal("published conflicting tag")
+	}
+}
+
 func TestSyncLegacyS3ManualRoundTrip(t *testing.T) {
 	backend, a, b := newSyncUploadS3Repos(t)
 	const count = 20

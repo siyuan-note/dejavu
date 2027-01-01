@@ -14,13 +14,13 @@ import (
 // 仅在本轮持锁期间传递校验结果。自动同步可以把已认证的密文摘要绑定到新快照，
 // 但不能据此跳过上传核验，也不能用它证明旧文件引用的分块仍可恢复。
 type s3LegacyVerification struct {
-	manual, repairMissing bool
-	reusedObjects         int
-	prefetchedObjects     int
-	versions              map[string]syncObjectVersion
-	listed                map[string]cloud.SyncObjectStat
-	related               map[string]cloud.SyncObjectStat
-	missing               map[string]bool
+	manual, repairMissing, backup bool
+	reusedObjects                 int
+	prefetchedObjects             int
+	versions                      map[string]syncObjectVersion
+	listed                        map[string]cloud.SyncObjectStat
+	related                       map[string]cloud.SyncObjectStat
+	missing                       map[string]bool
 }
 
 // 只在上传前复用本轮旧文件列表中明确返回的对象。漏列和不确定的版本仍单独查询，上传后回执必须重新查询。

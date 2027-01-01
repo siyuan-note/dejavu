@@ -208,6 +208,7 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 	}
 	defer repo.unlockCloud(lockCtx)
 
+	start := time.Now()
 	logging.LogInfof("purging cloud...")
 	context := map[string]interface{}{eventbus.CtxPushMsg: eventbus.CtxPushMsgToStatusBarAndProgress}
 	eventbus.Publish(eventbus.EvtCloudPurgeListObjects, context)
@@ -300,13 +301,28 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 	referencedFileIDs := map[string]bool{}
 	var protectedIndexes []*entity.Index
 	referencedObjIDs := map[string]bool{}
-	for refID := range refIndexIDs {
-		_, index, getErr := repo.readPurgeIndex(refID, indexIDs[refID], context)
-		if nil != getErr {
-			logging.LogWarnf("get index [%s] failed: %s", refID, getErr)
-			return nil, getErr
+	ids := slices.Sorted(maps.Keys(refIndexIDs))
+	indexesStart := time.Now()
+	retained := make([]*entity.Index, len(ids))
+	var indexBytes atomic.Int64
+	if err = cloud.ReadMetadataBatch(repo.cloud, len(ids), func(i int) error {
+		if err := repo.checkoutCanceled(); err != nil {
+			return err
 		}
-
+		id := ids[i]
+		n, index, err := repo.readPurgeIndex(id, indexIDs[id], context)
+		if err != nil {
+			return fmt.Errorf("read purge index %s: %w", id, err)
+		}
+		retained[i] = index
+		indexBytes.Add(n)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	logging.LogInfof("cloud purge indexes [gets=%d, downloaded=%d, cost=%s]", len(ids), indexBytes.Load(), time.Since(indexesStart))
+	for i, index := range retained {
+		refID := ids[i]
 		indexDigests[refID] = purgeIndexDigest(index)
 		if len(index.Files) == 0 || index.Count != len(index.Files) {
 			return nil, fmt.Errorf("%w: incomplete cloud index %s", cloud.ErrCloudCheckFailed, refID)
@@ -369,11 +385,12 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 		}
 	}
 
+	filesStart := time.Now()
 	next := purgeCache{Files: make(map[string]purgeFile)}
 	legacyFiles := make(map[string][]string)
 	s3, _ := repo.cloud.(*cloud.S3)
 	var versions map[string]string
-	if s3 != nil && len(saved.Files) > 0 && len(unreferencedObjPaths) == 0 {
+	if s3 != nil && len(unreferencedObjPaths) == 0 && saved.hasVersions() {
 		// 不具备版本列举权限或历史过多时，仍然可以全量回读文件。
 		versions, listErr = s3.PurgeObjectVersions(objInfos)
 		if listErr != nil {
@@ -392,6 +409,8 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 	group, groupCtx := errgroup.WithContext(purgeContext)
 	group.SetLimit(max(1, repo.cloud.GetConcurrentReqs()))
 	var retainedMu sync.Mutex
+	var fileGets int
+	var fileBytes int64
 	for fileID, needProof := range referencedFileIDs {
 		if groupCtx.Err() != nil {
 			break
@@ -411,7 +430,11 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 				}
 			}
 			retainedMu.Lock()
-			if file.Version != "" || needProof {
+			if file.downloaded > 0 {
+				fileGets++
+				fileBytes += file.downloaded
+			}
+			if file.Version != "" || file.Checksum || needProof {
 				next.Files[fileID] = file
 			}
 			if file.recheck {
@@ -431,7 +454,8 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 		return nil, err
 	}
 
-	// 文件并发读取，按各快照原有顺序校验。没有可靠版本号的记录仅在本次清理中使用。
+	logging.LogInfof("cloud purge files [gets=%d, reused=%d, downloaded=%d, cost=%s]", fileGets, len(referencedFileIDs)-fileGets, fileBytes, time.Since(filesStart))
+	// 文件并发读取，按各快照原有顺序校验。没有可靠版本号或密文摘要的记录仅在本次清理中使用。
 	for _, index := range protectedIndexes {
 		digest := repo.store.newFileVersionsDigest(index.ID)
 		if digest.mac != nil {
@@ -445,7 +469,7 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 		}
 	}
 	if len(protectedIndexes) > 0 {
-		maps.DeleteFunc(next.Files, func(_ string, file purgeFile) bool { return file.Version == "" })
+		maps.DeleteFunc(next.Files, func(_ string, file purgeFile) bool { return file.Version == "" && !file.Checksum })
 	}
 
 	ret = &entity.PurgeStat{Indexes: len(unreferencedIndexIDs), Size: probeSize}
@@ -573,7 +597,7 @@ func (repo *Repo) PurgeCloud() (ret *entity.PurgeStat, err error) {
 		next.Summary = purgeSummary(refs, indexDigests, objInfos)
 		repo.writePurgeCache(cacheKey, next)
 	}
-	logging.LogInfof("purged cloud, [%d] indexes, [%d] objects, [%d] bytes", ret.Indexes, ret.Objects, ret.Size)
+	logging.LogInfof("purged cloud, [%d] indexes, [%d] objects, [%d] bytes, cost=%s", ret.Indexes, ret.Objects, ret.Size, time.Since(start))
 	return
 }
 

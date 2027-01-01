@@ -125,7 +125,7 @@ func (s *purgeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, k := range keys {
 			data := s.objects[k]
-			fmt.Fprintf(w, "<%s><Key>%s</Key><ETag>\"%x\"</ETag><LastModified>2026-01-01T00:00:00Z</LastModified><Size>%d</Size>", entry, k, sha256.Sum256(data), len(data))
+			fmt.Fprintf(w, "<%s><Key>%s</Key><ETag>%s</ETag><LastModified>2026-01-01T00:00:00Z</LastModified><Size>%d</Size>", entry, k, s.tag(k, data), len(data))
 			if versioned {
 				version := fmt.Sprintf("v%x", sha256.Sum256(data))
 				if s.fault == "changed" && round == 2 {
@@ -213,7 +213,7 @@ func TestPurgeS3VersionAndLegacyColdRecovery(t *testing.T) {
 			if err != nil || stat.Objects != 3 || s.batches.Load() != 1 {
 				t.Fatalf("changed: %+v %v batches=%d", stat, err, s.batches.Load())
 			}
-			if gets := s.gets.Load(); (versioned && gets != 1) || (!versioned && gets < 3) {
+			if gets := s.gets.Load(); gets != 1 {
 				t.Fatalf("changed GET=%d", gets)
 			}
 			cold := newAssetTestRepo(t, t.TempDir(), t.TempDir(), "cold", false)
@@ -231,6 +231,51 @@ func TestPurgeS3VersionAndLegacyColdRecovery(t *testing.T) {
 			_, chunk, err := cold.downloadCloudChunk(file.Chunks[0], 0, 1, nil)
 			if err != nil || string(chunk.Data) != "tagged" {
 				t.Fatalf("lost tagged data: %v %v", chunk, err)
+			}
+		})
+	}
+}
+
+func TestPurgeS3UnversionedCache(t *testing.T) {
+	for _, mode := range []string{"checksum", "opaque", "multipart", "weak", "wrong checksum"} {
+		t.Run(mode, func(t *testing.T) {
+			s, a, _ := newPurgeS3(t, false)
+			seedS3LegacyFiles(t, a, 20)
+			syncAssetTestRepo(t, a)
+			s.mu.Lock()
+			s.objectTag = func(data []byte) string {
+				switch mode {
+				case "opaque":
+					return `"fixed"`
+				case "multipart":
+					return fmt.Sprintf(`"%x-2"`, md5.Sum(data))
+				case "weak":
+					return fmt.Sprintf(`W/"%x"`, md5.Sum(data))
+				case "wrong checksum":
+					return fmt.Sprintf(`"%x"`, md5.Sum(nil))
+				default:
+					return fmt.Sprintf(`"%x"`, md5.Sum(data))
+				}
+			}
+			s.mu.Unlock()
+			if _, err := a.PurgeCloud(); err != nil {
+				t.Fatal(err)
+			}
+			s.garbage(1, "")
+			stat, err := a.PurgeCloud()
+			if err != nil || stat.Objects != 1 || s.versions.Load() != 0 {
+				t.Fatalf("warm purge: %+v %v versions=%d", stat, err, s.versions.Load())
+			}
+			if gets := s.gets.Load(); mode == "checksum" && gets != 0 || mode != "checksum" && gets < 20 {
+				t.Fatalf("warm GET=%d", gets)
+			}
+			if mode == "checksum" {
+				indexSyncUploadFile(t, a, "/added.txt", "next", 4)
+				syncAssetTestRepo(t, a)
+				s.garbage(1, "")
+				if _, err := a.PurgeCloud(); err != nil || s.gets.Load() != 1 {
+					t.Fatalf("advanced head: %v GET=%d", err, s.gets.Load())
+				}
 			}
 		})
 	}
