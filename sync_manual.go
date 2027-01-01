@@ -123,7 +123,7 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 	}
 	linkDownloadPathAliases(linked, downloadPaths)
 	links := buildSyncLinkView(cloudLatestFiles, linked)
-	if err = repo.downloadSyncChunks(originalCloudFiles, links, trafficStat, context); err != nil {
+	if err = repo.downloadSyncChunks(originalCloudFiles, links, trafficStat, context, nil); err != nil {
 		return
 	}
 	interrupted, removed, err := repo.interruptedCheckout(latestSync.ID)
@@ -227,7 +227,7 @@ func (repo *Repo) SyncDownload(context map[string]interface{}) (mergeResult *Mer
 					mergeResult.Conflicts = append(mergeResult.Conflicts, atRisk[file.Path])
 				}
 			} else {
-				inherited, checkErr := repo.legacyBaselineConflicts(latestSync, latestSyncFiles, pending, nil, sizeErr, trafficStat, context)
+				inherited, _, checkErr := repo.legacyBaselineConflicts(latestSync, latestSyncFiles, pending, nil, sizeErr, nil, trafficStat, context)
 				if checkErr != nil {
 					return mergeResult, trafficStat, checkErr
 				}

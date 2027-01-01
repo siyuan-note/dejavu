@@ -611,7 +611,7 @@ func (repo *Repo) fetchFileChunks(file *entity.File, context map[string]interfac
 		if repo.cloud == nil {
 			return ErrAssetNotDownloaded
 		}
-		stat, downloadErr := repo.downloadChunksPut(missing, context, notFound)
+		stat, downloadErr := repo.downloadChunksPut(missing, context, notFound, nil)
 		traffic := &cloud.Traffic{DownloadBytes: stat.CloudBytes, APIGet: stat.CloudCount}
 		if total, ok := context[assetTrafficContextKey].(*cloud.Traffic); ok {
 			total.DownloadBytes += traffic.DownloadBytes

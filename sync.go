@@ -396,13 +396,16 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 	}
 	// 先确定本机保留的云端路径。复查时仅此前跳过了云端文件才需再检查缺失分块。
 	if previous == nil || len(previous.cloud) > 0 {
-		if err = repo.downloadSyncChunks(cloudLatestFiles, links, trafficStat, context); err != nil {
+		if previous == nil && (recovery.sizeMismatch != nil || baselineSizeErr != nil && len(baselineVersions) == 0 && repo.isCloudSiYuan()) {
+			recovery.verifiedChunks = make(map[string]int64, len(cloudLatestFiles))
+		}
+		if err = repo.downloadSyncChunks(cloudLatestFiles, links, trafficStat, context, recovery.verifiedChunks); err != nil {
 			return err
 		}
 	}
 	// 先按正常同步规则补齐分块，再验证旧快照。复查本地编辑时仍使用本轮已核实的云端文件。
 	if previous == nil && recovery.sizeMismatch != nil {
-		if err = repo.verifyLegacySnapshotSize(cloudLatestFiles, trafficStat, context); err != nil {
+		if err = repo.verifyLegacySnapshotSize(cloudLatestFiles, recovery, trafficStat, context); err != nil {
 			return fmt.Errorf("%w: %w", recovery.sizeMismatch, err)
 		}
 		logging.LogWarnf("rebuilding verified legacy sync snapshot: %s", recovery.sizeMismatch)
@@ -421,20 +424,8 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 	}
 	versionsList := classifySyncFileVersions(interrupted.overlay(baseDownloadPaths.files), latestFiles, cloudMergeFiles)
 	var inherited map[string]bool
-	// 另一台设备可能已经发布修复后的快照。此时须用旧同步点自己的清单核对，不能用新快照代替。
-	recoveredBaseline := false
-	if baselineSizeErr != nil && len(baselineVersions) == 0 && repo.isCloudSiYuan() {
-		check := repo.newLegacyFileCheck(latestSync, false)
-		defer check.addTraffic(trafficStat)
-		if check.matchesLegacySnapshot(latestSync, latestSyncFiles) {
-			if err = repo.verifyLegacySnapshotSize(latestSyncFiles, trafficStat, context); err != nil {
-				return fmt.Errorf("%w: %w", baselineSizeErr, err)
-			}
-			logging.LogWarnf("using verified legacy sync baseline: %s", baselineSizeErr)
-			recoveredBaseline = true
-		}
-	}
-	if !recoveredBaseline && (baselineSizeErr != nil || latestSync.ID != "" && latestSync.ID != cloudLatest.ID && base.verifiedHead != syncHeadKey(latestSync)) {
+	var recoveredBaseline bool
+	if baselineSizeErr != nil || latestSync.ID != "" && latestSync.ID != cloudLatest.ID && base.verifiedHead != syncHeadKey(latestSync) {
 		var pending []*entity.File
 		for _, v := range versionsList {
 			if v.Base == nil || interrupted[v.Path] != nil || v.Local == nil || v.LocalDelta.contentChanged() || !v.CloudDelta.contentChanged() ||
@@ -443,7 +434,7 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 			}
 			pending = append(pending, v.Base)
 		}
-		inherited, err = repo.legacyBaselineConflicts(latestSync, latestSyncFiles, pending, baselineVersions, baselineSizeErr, trafficStat, context)
+		inherited, recoveredBaseline, err = repo.legacyBaselineConflicts(latestSync, latestSyncFiles, pending, baselineVersions, baselineSizeErr, recovery, trafficStat, context)
 		if err != nil {
 			return err
 		}
@@ -1228,17 +1219,17 @@ func (repo *Repo) getSyncCloudFiles(cloudLatest *entity.Index, preview bool, con
 	return
 }
 
-func (repo *Repo) downloadSyncChunks(files []*entity.File, links syncLinkView, traffic *TrafficStat, context map[string]interface{}) error {
+func (repo *Repo) downloadSyncChunks(files []*entity.File, links syncLinkView, traffic *TrafficStat, context map[string]interface{}, verified map[string]int64) error {
 	downloads := repo.downloadedCloudFiles(links.unlinked(files))
 	ids, err := repo.localNotFoundChunks(repo.getChunks(downloads))
 	if err != nil {
 		return err
 	}
-	return repo.downloadSyncChunkIDs(ids, traffic, context)
+	return repo.downloadSyncChunkIDs(ids, traffic, context, verified)
 }
 
-func (repo *Repo) downloadSyncChunkIDs(ids []string, traffic *TrafficStat, context map[string]interface{}) error {
-	stat, err := repo.downloadCloudChunksPut(ids, context)
+func (repo *Repo) downloadSyncChunkIDs(ids []string, traffic *TrafficStat, context map[string]interface{}, verified map[string]int64) error {
+	stat, err := repo.downloadChunksPut(ids, context, nil, verified)
 	if err != nil {
 		return err
 	}
@@ -1252,11 +1243,11 @@ func (repo *Repo) downloadSyncChunkIDs(ids []string, traffic *TrafficStat, conte
 }
 
 func (repo *Repo) downloadCloudChunksPut(chunkIDs []string, context map[string]interface{}) (stat *chunkDownloadStat, err error) {
-	return repo.downloadChunksPut(chunkIDs, context, nil)
+	return repo.downloadChunksPut(chunkIDs, context, nil, nil)
 }
 
 // 仅核对清单未选中的旧版本时收集逐个下载明确返回的缺失 ID。其他分块仍须下载并校验，不能掩盖并发错误。
-func (repo *Repo) downloadChunksPut(chunkIDs []string, context map[string]interface{}, notFound map[string]bool) (stat *chunkDownloadStat, err error) {
+func (repo *Repo) downloadChunksPut(chunkIDs []string, context map[string]interface{}, notFound map[string]bool, verified map[string]int64) (stat *chunkDownloadStat, err error) {
 	stat = &chunkDownloadStat{}
 	if 1 > len(chunkIDs) {
 		return
@@ -1352,6 +1343,12 @@ func (repo *Repo) downloadChunksPut(chunkIDs []string, context map[string]interf
 			}
 			downloadErrLock.Unlock()
 			return
+		}
+		// 直接从云端下载的分块已经核对过内容和 ID。局域网副本不能证明云端对象存在。
+		if verified != nil && downloaded.encoded != nil {
+			downloadErrLock.Lock()
+			verified[chunkID] = int64(len(chunk.Data))
+			downloadErrLock.Unlock()
 		}
 	})
 	if nil != err {

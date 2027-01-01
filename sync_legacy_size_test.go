@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,20 +38,34 @@ func legacySizeFixture(t *testing.T, repo *Repo, mode string) (*entity.Index, []
 	if err != nil {
 		t.Fatal(err)
 	}
-	head.Size += 42
+	if mode != "healthy" {
+		head.Size += 42
+	}
 	manifest := newCloudCheckIndex(head.ID, files)
 	head.CheckIndexID = manifest.ID
+	chunkKey, _ := objectKey(file.Chunks[0])
+	var encoded []byte
 	switch mode {
 	case "no manifest":
 		head.CheckIndexID = ""
-	case "wrong manifest":
+	case "wrong manifest", "wrong baseline":
 		manifest.Files[0].Chunks = []string{util.RandHash()}
 	case "proof":
 		head.FileVersionsMAC = repo.fileVersionsMAC(head.ID, files)
 	case "bad chunk":
-		key, _ := objectKey(file.Chunks[0])
-		if err = os.WriteFile(filepath.Join(repo.Path, key), []byte("bad"), 0600); err != nil {
+		if err = os.WriteFile(filepath.Join(repo.Path, chunkKey), []byte("bad"), 0600); err != nil {
 			t.Fatal(err)
+		}
+	case "cloud chunk", "peer chunk":
+		name := filepath.Join(repo.Path, chunkKey)
+		if encoded, err = os.ReadFile(name); err != nil {
+			t.Fatal(err)
+		}
+		if err = os.Remove(name); err != nil {
+			t.Fatal(err)
+		}
+		if mode == "peer chunk" {
+			repo.SetChunkSource(&testChunkSource{chunks: map[string][]byte{file.Chunks[0]: encoded}})
 		}
 	}
 	if err = repo.UpdateLatest(head); err != nil {
@@ -64,6 +79,7 @@ func legacySizeFixture(t *testing.T, repo *Repo, mode string) (*entity.Index, []
 		t.Fatal(err)
 	}
 	packed := repo.store.compressEncoder.EncodeAll(raw, nil)
+	var manifests, batches, downloads atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key := strings.TrimPrefix(r.URL.Path, "/siyuan/test/repo/main/")
 		switch key {
@@ -71,12 +87,17 @@ func legacySizeFixture(t *testing.T, repo *Repo, mode string) (*entity.Index, []
 			_, _ = w.Write([]byte(head.ID))
 		case "indexes/" + head.ID:
 			http.ServeFile(w, r, filepath.Join(repo.Path, key))
+		case chunkKey:
+			downloads.Add(1)
+			_, _ = w.Write(encoded)
 		case "check/indexes/" + manifest.ID:
+			manifests.Add(1)
 			_, _ = w.Write(packed)
 		case "/apis/siyuan/dejavu/listRepoObjects":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"code":0,"data":{"objects":[{"Path":"latest","Size":40}]}}`))
 		case "/apis/siyuan/dejavu/getRepoUploadChunks":
+			batches.Add(1)
 			var request struct{ Chunks []string }
 			if json.NewDecoder(r.Body).Decode(&request) != nil || !slices.Equal(request.Chunks, file.Chunks) {
 				t.Error("unexpected chunk query")
@@ -97,6 +118,22 @@ func legacySizeFixture(t *testing.T, repo *Repo, mode string) (*entity.Index, []
 			http.NotFound(w, r)
 		}
 	}))
+	t.Cleanup(func() {
+		var wantBatches, wantDownloads int32
+		switch mode {
+		case "healthy", "wrong baseline":
+		case "advanced", "peer chunk":
+			wantBatches = 1
+		case "cloud chunk":
+			wantDownloads = 1
+		default:
+			return
+		}
+		if manifests.Load() != 1 || batches.Load() != wantBatches || downloads.Load() != wantDownloads {
+			t.Errorf("manifest reads, chunk batches, chunk downloads = %d, %d, %d, want 1, %d, %d",
+				manifests.Load(), batches.Load(), downloads.Load(), wantBatches, wantDownloads)
+		}
+	})
 	t.Cleanup(server.Close)
 	repo.cloud = cloud.NewSiYuan(&cloud.BaseCloud{Conf: &cloud.Conf{
 		Server: server.URL, Endpoint: server.URL + "/", UserID: "test", Dir: "main", RepoPath: repo.Path,
@@ -105,8 +142,8 @@ func legacySizeFixture(t *testing.T, repo *Repo, mode string) (*entity.Index, []
 }
 
 func TestLegacySyncSizeRecovery(t *testing.T) {
-	for _, mode := range []string{"same head", "on demand", "edited", "advanced", "no manifest", "wrong manifest", "proof",
-		"mixed", "manual", "bad chunk", "missing chunk", "bad file size"} {
+	for _, mode := range []string{"healthy", "same head", "on demand", "edited", "advanced", "wrong baseline", "cloud chunk", "peer chunk",
+		"no manifest", "wrong manifest", "proof", "mixed", "manual", "bad chunk", "missing chunk", "bad file size"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
 			dir := filepath.Join(root, "remote")
@@ -115,6 +152,14 @@ func TestLegacySyncSizeRecovery(t *testing.T) {
 			head, records := legacySizeFixture(t, repo, mode)
 			traffic := &TrafficStat{m: &sync.Mutex{}}
 			switch mode {
+			case "healthy":
+				// 总大小正确的旧快照只在第一次核实清单，不进入分块恢复流程。
+				for range 2 {
+					if _, _, err := repo.sync(nil, ""); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return
 			case "bad chunk", "missing chunk", "bad file size":
 				// 本地与云端 ID 相同也须核实分块，不能走快速路径确认同步点。
 				_, _, err := repo.sync(nil, "")
@@ -126,11 +171,18 @@ func TestLegacySyncSizeRecovery(t *testing.T) {
 				}
 				requireSyncText(t, repo, "/seed.txt", "seed")
 				return
-			case "advanced":
+			case "advanced", "wrong baseline", "cloud chunk", "peer chunk":
 				// 另一端已修复总大小，本机仍保留旧快照和同步点。无内容修改时直接采用修复版。
 				fixed := repo.newSyncMergeIndex(filesByPath(records))
 				recovery := &legacySyncRecovery{versions: legacySyncConflicts{}}
-				if err := repo.sync0(nil, cloudSyncBase{}, fixed, head, records, recovery, &MergeResult{Time: time.Now()}, traffic, nil); err != nil {
+				err := repo.sync0(nil, cloudSyncBase{}, fixed, head, records, recovery, &MergeResult{Time: time.Now()}, traffic, nil)
+				if mode == "wrong baseline" {
+					if !errors.Is(err, ErrCloudHistoryMismatch) || requireSyncBaseline(t, repo).ID != head.ID {
+						t.Fatalf("accepted an inconsistent baseline: %v", err)
+					}
+					return
+				}
+				if err != nil {
 					t.Fatal(err)
 				}
 				if requireSyncBaseline(t, repo).ID != fixed.ID {
@@ -219,5 +271,33 @@ func TestLegacySyncSizeRecovery(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestLegacySyncSizeSharedChunks(t *testing.T) {
+	root := t.TempDir()
+	repo := newAssetTestRepo(t, root, filepath.Join(root, "remote"), "a", false)
+	_, files := legacySizeFixture(t, repo, "shared")
+	traffic := &TrafficStat{m: &sync.Mutex{}}
+	recovery := &legacySyncRecovery{}
+	if err := repo.verifyLegacySnapshotSize(files, recovery, traffic, nil); err != nil {
+		t.Fatal(err)
+	}
+	// 另一份快照复用相同分块，仍须按每个文件自己的记录核对大小。
+	other := *files[0]
+	other.Path = "/copy.txt"
+	other.Size++
+	other.ID = entity.NewFile(other.Path, other.Size, other.Updated).ID
+	if err := repo.store.PutFile(&other); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.verifyLegacySnapshotSize([]*entity.File{&other}, recovery, traffic, nil); err == nil || !strings.Contains(err.Error(), "resource size mismatch") {
+		t.Fatalf("shared chunks bypassed file size validation: %v", err)
+	}
+	if traffic.APIGet != 1 {
+		t.Fatalf("queried a shared chunk %d times", traffic.APIGet)
+	}
+	if err := repo.verifyLegacySnapshotSize(files, &legacySyncRecovery{}, traffic, nil); err != nil || traffic.APIGet != 2 {
+		t.Fatalf("new sync must recheck chunk presence: %d, %v", traffic.APIGet, err)
 	}
 }

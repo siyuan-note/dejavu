@@ -19,10 +19,11 @@ type legacySyncConflicts map[string]*entity.File
 
 // 仅双向合并允许恢复分歧。官方云的旧对象可能早于快照清单所指的版本，单独保留它用于归档。
 type legacySyncRecovery struct {
-	versions     legacySyncConflicts
-	displaced    map[string]*entity.File
-	incomplete   map[string]bool
-	sizeMismatch error
+	versions       legacySyncConflicts
+	displaced      map[string]*entity.File
+	incomplete     map[string]bool
+	sizeMismatch   error
+	verifiedChunks map[string]int64
 }
 
 // 3.9.0 及更早版本可能按磁盘文件汇总大小，却复用同路径同秒的旧记录。只有官方云独立清单
@@ -40,7 +41,7 @@ func (check *legacyFileCheck) matchesLegacySnapshot(index *entity.Index, files [
 }
 
 // 只在汇总异常时回读文件记录，批量核对云端分块，并按解码后的长度逐个核实文件大小。
-func (repo *Repo) verifyLegacySnapshotSize(files []*entity.File, traffic *TrafficStat, context map[string]interface{}) error {
+func (repo *Repo) verifyLegacySnapshotSize(files []*entity.File, recovery *legacySyncRecovery, traffic *TrafficStat, context map[string]interface{}) error {
 	for _, file := range files {
 		if err := repo.checkoutCanceled(); err != nil {
 			return err
@@ -49,18 +50,41 @@ func (repo *Repo) verifyLegacySnapshotSize(files []*entity.File, traffic *Traffi
 		if err != nil {
 			return err
 		}
-		if stored.ID != file.ID || stored.ContentID() != file.ContentID() {
+		if stored.ID != file.ID || stored.Updated != file.Updated || !equalSyncFileVersion(stored, file) {
 			return fmt.Errorf("%w: %s", ErrInconsistentIndexedFile, file.ID)
 		}
 	}
 	chunks := repo.getChunks(files)
-	verified := make(map[string]int64, len(chunks))
+	// 云端快照和旧同步点可能共用大部分分块。仅在本轮锁内复用已核实的长度，每个文件仍独立核对。
+	verified := recovery.verifiedChunks
+	if verified == nil {
+		verified = make(map[string]int64, len(chunks))
+	} else if len(verified) != 0 {
+		chunks = slices.DeleteFunc(chunks, func(id string) bool {
+			_, ok := verified[id]
+			return ok
+		})
+	}
 	missing, err := repo.missingSyncObjects(chunks, chunks, traffic, syncUploadOptions{checkAll: true, verifiedChunks: verified}, context)
 	if err != nil {
 		return err
 	}
 	if len(missing) != 0 {
 		return fmt.Errorf("%w: %d missing chunks", cloud.ErrCloudObjectNotFound, len(missing))
+	}
+	// 旧版官方云只返回缺失清单。按分块读取一次，避免共享同一分块的文件反复解码。
+	for _, id := range chunks {
+		if _, ok := verified[id]; ok {
+			continue
+		}
+		if err = repo.checkoutCanceled(); err != nil {
+			return err
+		}
+		chunk, getErr := repo.store.GetChunk(id)
+		if getErr != nil {
+			return getErr
+		}
+		verified[id] = int64(len(chunk.Data))
 	}
 	for _, file := range files {
 		if err = repo.checkoutCanceled(); err != nil {
@@ -70,6 +94,7 @@ func (repo *Repo) verifyLegacySnapshotSize(files []*entity.File, traffic *Traffi
 			return err
 		}
 	}
+	recovery.verifiedChunks = verified
 	return nil
 }
 
@@ -261,9 +286,9 @@ func (repo *Repo) putRecoveredFile(file *entity.File) error {
 // 旧客户端的同步点与本地快照可能指向同一份有分歧的旧对象。云端已改用其他 ID 或删除文件后，
 // 核对当前快照无法再发现这类分歧。只检查未经核实且合并时将丢弃本地内容的旧记录。
 func (repo *Repo) legacyBaselineConflicts(index *entity.Index, files, pending []*entity.File,
-	current legacySyncConflicts, sizeErr error, traffic *TrafficStat, context map[string]interface{}) (map[string]bool, error) {
+	current legacySyncConflicts, sizeErr error, recovery *legacySyncRecovery, traffic *TrafficStat, context map[string]interface{}) (map[string]bool, bool, error) {
 	if len(pending) == 0 && sizeErr == nil {
-		return nil, nil
+		return nil, false, nil
 	}
 	conflicts := map[string]bool{}
 	if sizeErr == nil && len(index.FileVersionsMAC) != 0 {
@@ -273,7 +298,7 @@ func (repo *Repo) legacyBaselineConflicts(index *entity.Index, files, pending []
 				conflicts[file.Path] = true
 			}
 		}
-		return conflicts, nil
+		return conflicts, false, nil
 	}
 	check := repo.newLegacyFileCheck(index, false)
 	if check != nil && index.CheckIndexID != "" {
@@ -285,11 +310,19 @@ func (repo *Repo) legacyBaselineConflicts(index *entity.Index, files, pending []
 					conflicts[file.Path] = true
 				}
 			}
-			return conflicts, nil
+			return conflicts, false, nil
+		}
+		// 另一台设备可能已经修复了云端快照。用旧同步点自己的清单核实大小，分歧检查也复用这份清单。
+		if err == nil && recovery != nil && len(current) == 0 && check.matchesLegacySnapshot(index, files) {
+			if err = repo.verifyLegacySnapshotSize(files, recovery, traffic, context); err != nil {
+				return nil, false, fmt.Errorf("%w: %w", sizeErr, err)
+			}
+			logging.LogWarnf("using verified legacy sync baseline: %s", sizeErr)
+			return nil, true, nil
 		}
 		// 旧同步点可能已被清理。缺少历史清单时继续核对仍在云端的旧对象。
 		if err != nil && !errors.Is(err, cloud.ErrCloudObjectNotFound) {
-			return nil, err
+			return nil, false, err
 		}
 	}
 	// 同秒旧 ID 不包含大小。仅在基点总大小不符时，额外核对所有未核实的旧对象，
@@ -352,17 +385,17 @@ func (repo *Repo) legacyBaselineConflicts(index *entity.Index, files, pending []
 		})
 	}
 	if err := group.Wait(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if sizeErr != nil {
 		if err := originals.checkSize(index, files); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if err := repo.checkFileVersions(index, files, originals); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
-	return conflicts, nil
+	return conflicts, false, nil
 }
 
 func decideLegacySyncFile(v *syncFileVersions, original *entity.File) syncFileDecision {

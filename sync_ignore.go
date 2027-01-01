@@ -127,7 +127,7 @@ func (repo *Repo) unconfiguredSyncFiles(merge *MergeResult, cloud []*entity.File
 		if allowed, specified := context[CtxAssetDownloadsAllowed].(bool); specified && !allowed && len(ids) > 0 {
 			return nil, ErrAssetNotDownloaded
 		}
-		if err = repo.downloadSyncChunkIDs(ids, traffic, context); err != nil {
+		if err = repo.downloadSyncChunkIDs(ids, traffic, context, nil); err != nil {
 			return nil, err
 		}
 	}
