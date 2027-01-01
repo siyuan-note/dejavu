@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -69,7 +70,7 @@ func (repo *Repo) readSyncIndexFiles(index *entity.Index) ([]*entity.File, error
 		if err != nil {
 			return nil, err
 		}
-		if file == nil || file.ID != id || file.Path == "" || paths[file.Path] || file.Size < 0 || len(file.Chunks) == 0 {
+		if file == nil || file.ID != id || file.Path == "" || paths[file.Path] || file.Size < 0 || file.Size > math.MaxInt64-size || len(file.Chunks) == 0 {
 			return nil, fmt.Errorf("%w: invalid sync file %s in index %s", cloud.ErrCloudCheckFailed, id, index.ID)
 		}
 		paths[file.Path] = true
@@ -82,7 +83,7 @@ func (repo *Repo) readSyncIndexFiles(index *entity.Index) ([]*entity.File, error
 
 func checkSyncIndexSize(index *entity.Index, size int64) error {
 	if (index.Size != 0 || index.AesKeyVerifyVal != "") && size != index.Size {
-		return fmt.Errorf("%w: inconsistent size in sync index %s", cloud.ErrCloudCheckFailed, index.ID)
+		return fmt.Errorf("%w %s (index size %d, file total %d)", ErrSyncIndexSizeMismatch, index.ID, index.Size, size)
 	}
 	return nil
 }
@@ -146,7 +147,11 @@ func (repo *Repo) fetchSyncFiles(index *entity.Index, traffic *TrafficStat, cont
 	}
 	if recovery == nil || len(recovery.versions) == 0 {
 		if sizeErr != nil {
-			return nil, sizeErr
+			if !check.matchesLegacySnapshot(index, files) {
+				return nil, sizeErr
+			}
+			// 只允许双向合并在下载分块后继续核实，不在此处修改索引或确认同步点。
+			recovery.sizeMismatch = sizeErr
 		}
 		return files, nil
 	}

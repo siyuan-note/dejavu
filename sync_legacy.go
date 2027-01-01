@@ -19,9 +19,58 @@ type legacySyncConflicts map[string]*entity.File
 
 // 仅双向合并允许恢复分歧。官方云的旧对象可能早于快照清单所指的版本，单独保留它用于归档。
 type legacySyncRecovery struct {
-	versions   legacySyncConflicts
-	displaced  map[string]*entity.File
-	incomplete map[string]bool
+	versions     legacySyncConflicts
+	displaced    map[string]*entity.File
+	incomplete   map[string]bool
+	sizeMismatch error
+}
+
+// 3.9.0 及更早版本可能按磁盘文件汇总大小，却复用同路径同秒的旧记录。只有官方云独立清单
+// 能逐项证明整份旧快照的分块版本。新版或混合索引、存在版本分歧的快照仍须严格核对总大小。
+func (check *legacyFileCheck) matchesLegacySnapshot(index *entity.Index, files []*entity.File) bool {
+	if index.Count != len(files) || len(index.FileVersionsMAC) != 0 || len(index.LegacyObjectsMAC) != 0 || !check.hasManifest() {
+		return false
+	}
+	for _, file := range files {
+		if !validRecoveryFile(file, file.ID) || file.ID == file.ContentID() || check.verify(file, false) != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// 只在汇总异常时回读文件记录，批量核对云端分块，并按解码后的长度逐个核实文件大小。
+func (repo *Repo) verifyLegacySnapshotSize(files []*entity.File, traffic *TrafficStat, context map[string]interface{}) error {
+	for _, file := range files {
+		if err := repo.checkoutCanceled(); err != nil {
+			return err
+		}
+		stored, err := repo.store.readFile(file.ID)
+		if err != nil {
+			return err
+		}
+		if stored.ID != file.ID || stored.ContentID() != file.ContentID() {
+			return fmt.Errorf("%w: %s", ErrInconsistentIndexedFile, file.ID)
+		}
+	}
+	chunks := repo.getChunks(files)
+	verified := make(map[string]int64, len(chunks))
+	missing, err := repo.missingSyncObjects(chunks, chunks, traffic, syncUploadOptions{checkAll: true, verifiedChunks: verified}, context)
+	if err != nil {
+		return err
+	}
+	if len(missing) != 0 {
+		return fmt.Errorf("%w: %d missing chunks", cloud.ErrCloudObjectNotFound, len(missing))
+	}
+	for _, file := range files {
+		if err = repo.checkoutCanceled(); err != nil {
+			return err
+		}
+		if err = repo.checkFileChunkSizes(file, verified); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func isLegacySyncConflict(local, remote *entity.File) bool {

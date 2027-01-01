@@ -47,6 +47,7 @@ var (
 	ErrCloudBackupCountExceeded = errors.New("cloud backup count exceeded")
 
 	ErrCloudGenerateConflictHistory = errors.New("generate conflict history failed")
+	ErrSyncIndexSizeMismatch        = fmt.Errorf("%w: inconsistent size in sync index", cloud.ErrCloudCheckFailed)
 )
 
 type MergeResult struct {
@@ -300,7 +301,7 @@ func (repo *Repo) sync(context map[string]interface{}, pendingHistory string) (m
 			if fetchErr != nil {
 				return mergeResult, trafficStat, fetchErr
 			}
-			if len(recovery.versions) > 0 {
+			if len(recovery.versions) > 0 || recovery.sizeMismatch != nil {
 				err = repo.sync0(context, base, cloudLatest, latest, files, recovery, mergeResult, trafficStat, nil)
 				return
 			}
@@ -399,6 +400,13 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 			return err
 		}
 	}
+	// 先按正常同步规则补齐分块，再验证旧快照。复查本地编辑时仍使用本轮已核实的云端文件。
+	if previous == nil && recovery.sizeMismatch != nil {
+		if err = repo.verifyLegacySnapshotSize(cloudLatestFiles, trafficStat, context); err != nil {
+			return fmt.Errorf("%w: %w", recovery.sizeMismatch, err)
+		}
+		logging.LogWarnf("rebuilding verified legacy sync snapshot: %s", recovery.sizeMismatch)
+	}
 	cloudLatestFiles = downloadPaths.files
 
 	cloudMergeFiles := cloudLatestFiles
@@ -413,7 +421,20 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 	}
 	versionsList := classifySyncFileVersions(interrupted.overlay(baseDownloadPaths.files), latestFiles, cloudMergeFiles)
 	var inherited map[string]bool
-	if baselineSizeErr != nil || latestSync.ID != "" && latestSync.ID != cloudLatest.ID && base.verifiedHead != syncHeadKey(latestSync) {
+	// 另一台设备可能已经发布修复后的快照。此时须用旧同步点自己的清单核对，不能用新快照代替。
+	recoveredBaseline := false
+	if baselineSizeErr != nil && len(baselineVersions) == 0 && repo.isCloudSiYuan() {
+		check := repo.newLegacyFileCheck(latestSync, false)
+		defer check.addTraffic(trafficStat)
+		if check.matchesLegacySnapshot(latestSync, latestSyncFiles) {
+			if err = repo.verifyLegacySnapshotSize(latestSyncFiles, trafficStat, context); err != nil {
+				return fmt.Errorf("%w: %w", baselineSizeErr, err)
+			}
+			logging.LogWarnf("using verified legacy sync baseline: %s", baselineSizeErr)
+			recoveredBaseline = true
+		}
+	}
+	if !recoveredBaseline && (baselineSizeErr != nil || latestSync.ID != "" && latestSync.ID != cloudLatest.ID && base.verifiedHead != syncHeadKey(latestSync)) {
 		var pending []*entity.File
 		for _, v := range versionsList {
 			if v.Base == nil || interrupted[v.Path] != nil || v.Local == nil || v.LocalDelta.contentChanged() || !v.CloudDelta.contentChanged() ||
@@ -428,7 +449,7 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 		}
 	}
 	logSyncDiff(versionsList)
-	localChanged := len(conflicts) != 0
+	localChanged := len(conflicts) != 0 || recovery.sizeMismatch != nil
 	localRemoved := len(interrupted) != 0
 	var historyFiles []*entity.File
 	displaced := maps.Clone(recovery.displaced)
@@ -656,6 +677,11 @@ func (repo *Repo) sync0(context map[string]interface{}, base cloudSyncBase, clou
 		return
 	}
 
+	// 旧客户端可能将同一份错误汇总同时保存为本地最新快照和同步点。没有文件变更也要用新 ID
+	// 重建索引，保留原始快照和同步点，直到正常合并、发布流程完成。
+	if recovery.sizeMismatch != nil && latest.ID == cloudLatest.ID || recoveredBaseline && latest.ID == latestSync.ID {
+		latest = repo.newSyncMergeIndex(filesByPath(latestFiles))
+	}
 	if len(legacyTimes) != 0 {
 		latest, _, err = repo.adjustLegacyDownloadTimes(latest, latestFiles, legacyTimes)
 		if err != nil {
