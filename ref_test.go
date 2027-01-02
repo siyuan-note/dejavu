@@ -111,12 +111,28 @@ func TestTag(t *testing.T) {
 	}
 }
 
-func TestGetTagValidation(t *testing.T) {
-	repo := &Repo{Path: t.TempDir()}
-	if id, err := repo.GetTag("invalid?"); id != "" || err == nil || err.Error() != "invalid tag name" {
-		t.Fatalf("invalid tag returned ID %q and error %v", id, err)
+func TestTagNameValidation(t *testing.T) {
+	base := t.TempDir()
+	repo := newAssetTestRepo(t, base, filepath.Join(base, "cloud"), "tag-validation", false)
+	index, err := repo.Latest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tag := range []string{"", ".", "..", "a/b", `a\b`, "invalid?", "nul\x00byte"} {
+		if err := repo.AddTag(index.ID, tag); err == nil || err.Error() != "invalid tag name" {
+			t.Fatalf("add tag %q: %v", tag, err)
+		}
+		if id, err := repo.GetTag(tag); id != "" || err == nil || err.Error() != "invalid tag name" {
+			t.Fatalf("get tag %q: ID %q, error %v", tag, id, err)
+		}
+		if err := repo.RemoveTag(tag); err == nil || err.Error() != "invalid tag name" {
+			t.Fatalf("remove tag %q: %v", tag, err)
+		}
 	}
 	if id, err := repo.GetTag("missing"); id != "" || !os.IsNotExist(err) {
 		t.Fatalf("missing tag returned ID %q and error %v", id, err)
+	}
+	if err := repo.RemoveTag("missing"); err != nil {
+		t.Fatalf("remove missing tag: %v", err)
 	}
 }

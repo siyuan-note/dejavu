@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/88250/go-humanize"
@@ -174,9 +175,16 @@ func (repo *Repo) getFullLatest(latest *entity.Index) (ret *FullIndex) {
 	return
 }
 
+func validateTagName(tag string) error {
+	if tag == "." || !filepath.IsLocal(tag) || strings.ContainsRune(tag, 0) || !gulu.File.IsValidFilename(tag) {
+		return errors.New("invalid tag name")
+	}
+	return nil
+}
+
 func (repo *Repo) GetTag(tag string) (id string, err error) {
-	if !gulu.File.IsValidFilename(tag) {
-		return "", errors.New("invalid tag name")
+	if err = validateTagName(tag); err != nil {
+		return
 	}
 	tag = filepath.Join(repo.Path, "refs", "tags", tag)
 	data, err := filelock.ReadFile(tag)
@@ -195,8 +203,8 @@ func (repo *Repo) AddTag(id, tag string) (err error) {
 
 // 快照校验与标签写入共用调用方持有的仓库锁，避免清理穿插执行或下载完成后重复加锁。
 func (repo *Repo) addTagLocked(id, tag string) (err error) {
-	if !gulu.File.IsValidFilename(tag) {
-		return errors.New("invalid tag name")
+	if err = validateTagName(tag); err != nil {
+		return
 	}
 
 	_, err = repo.store.GetIndex(id)
@@ -214,6 +222,9 @@ func (repo *Repo) addTagLocked(id, tag string) (err error) {
 }
 
 func (repo *Repo) RemoveTag(tag string) (err error) {
+	if err = validateTagName(tag); err != nil {
+		return
+	}
 	lock.Lock()
 	defer lock.Unlock()
 	tag = filepath.Join(repo.Path, "refs", "tags", tag)
